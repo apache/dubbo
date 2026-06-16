@@ -130,6 +130,8 @@ public final class NettyConnectionClient extends AbstractNettyConnectionClient {
                 }
 
                 // set null but do not close this client, it will be reconnecting in the future
+                // onDisconnected CASes on the channel itself, so an old channel's close
+                // cannot wipe a newly-swapped channel (same goal as compareAndClearNettyChannel).
                 ch.closeFuture().addListener(channelFuture -> onDisconnected(ch));
                 // TODO support Socks5
 
