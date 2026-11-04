@@ -53,6 +53,7 @@ header:
     - '**/*.schemas'
     - '**/*.nojekyll'
     - '.git/'
+    - '.claude/skills'
     - '.github/**'
     - '**/.gitignore'
     - '**/.helmignore'
