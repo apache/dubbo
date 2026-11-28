@@ -222,6 +222,9 @@ class XdsPriorityTest {
                         .get();
                 connection =
                         (AbstractConnectionClient) invoker.getUrl().getAttribute(ConnectionStateProvider.ATTRIBUTE);
+                // Fixture availability only means TCP is connected. Settle the original HTTP/2
+                // handshake before replacing its server, so its timeout cannot affect this setup.
+                await(() -> connection.getConnectivityState() == State.READY);
                 // Hold transport negotiation independently from the short RPC deadlines below.
                 // A default 3s preface expiry can legitimately produce UNAVAILABLE before a later RPC.
                 connection.reset(
@@ -302,6 +305,7 @@ class XdsPriorityTest {
             AbstractConnectionClient connection =
                     (AbstractConnectionClient) original.getUrl().getAttribute(ConnectionStateProvider.ATTRIBUTE);
             assertNotNull(connection);
+            await(() -> connection.getConnectivityState() == State.READY);
             RemotingServer server = PortUnificationExchanger.getServers().values().stream()
                     .filter(candidate -> candidate.getUrl().getPort() == endpoint.getPort())
                     .findFirst()
