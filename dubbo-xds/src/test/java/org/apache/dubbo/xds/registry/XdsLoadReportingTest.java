@@ -161,7 +161,13 @@ class XdsLoadReportingTest {
             assertEquals(0, ended.getUpstreamLocalityStats(0).getTotalIssuedRequests());
             assertEquals(0, ended.getUpstreamLocalityStats(0).getTotalRequestsInProgress());
             assertEquals(0, ended.getTotalDroppedRequests());
+            // Issued and completed counts may legitimately land in separate reporting windows.
+            // Pause while this RPC runs so the following assertions inspect one complete window.
+            sink.interval(0);
+            await(() -> discovery.inspectLoadReporting().containsValue("PAUSED"));
+            sink.reports.clear();
             assertNotNull(metadata.fetch(endpoint, endpoint, options));
+            sink.interval(30_000_000);
             ClusterStats read = sink.report(stats -> stats.getUpstreamLocalityStatsCount() > 0
                     && stats.getUpstreamLocalityStats(0).getTotalSuccessfulRequests() == 1);
             assertEquals(1, read.getUpstreamLocalityStats(0).getTotalIssuedRequests());

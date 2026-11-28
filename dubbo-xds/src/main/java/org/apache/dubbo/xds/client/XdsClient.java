@@ -16,7 +16,7 @@
  */
 package org.apache.dubbo.xds.client;
 
-import org.apache.dubbo.common.logger.Logger;
+import org.apache.dubbo.common.logger.ErrorTypeAwareLogger;
 import org.apache.dubbo.common.logger.LoggerFactory;
 import org.apache.dubbo.xds.bootstrap.Bootstrapper.BootstrapInfo;
 import org.apache.dubbo.xds.bootstrap.Bootstrapper.ServerInfo;
@@ -52,9 +52,11 @@ import io.grpc.xds.shaded.io.envoyproxy.envoy.service.discovery.v3.AggregatedDis
 import io.grpc.xds.shaded.io.envoyproxy.envoy.service.discovery.v3.DiscoveryRequest;
 import io.grpc.xds.shaded.io.envoyproxy.envoy.service.discovery.v3.DiscoveryResponse;
 
+import static org.apache.dubbo.common.constants.LoggerCodeConstants.REGISTRY_FAILED_NOTIFY_EVENT;
+
 /** A shared SotW ADS session. All protocol state is confined to one executor; user callbacks run separately. */
 public final class XdsClient implements AutoCloseable {
-    private static final Logger LOGGER = LoggerFactory.getLogger(XdsClient.class);
+    private static final ErrorTypeAwareLogger LOGGER = LoggerFactory.getErrorTypeAwareLogger(XdsClient.class);
     private final XdsLoadStats loadStats = new XdsLoadStats();
     private final BootstrapInfo bootstrap;
     private final long fetchTimeoutMillis;
@@ -432,7 +434,7 @@ public final class XdsClient implements AutoCloseable {
                     try {
                         callback.run();
                     } catch (Throwable error) {
-                        LOGGER.warn("xDS resource watcher failed", error);
+                        LOGGER.warn(REGISTRY_FAILED_NOTIFY_EVENT, "", "", "xDS resource watcher failed", error);
                     }
                 }
             });

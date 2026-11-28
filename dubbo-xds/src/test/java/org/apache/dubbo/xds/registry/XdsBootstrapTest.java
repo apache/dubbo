@@ -166,15 +166,21 @@ class XdsBootstrapTest {
                     .metrics(metrics())
                     .reference(reference)
                     .start();
-            Business remote = reference.get();
+            // The default ReferenceCache shares interface/group/version keys across protocols.
+            // Explicit references can therefore initialize lazily; retain the normal bounded
+            // availability check while waiting for asynchronous ADS and metadata discovery.
+            Business remote = reference.get(false);
+            reference.checkOrDestroy(5000);
             assertEquals("sdk:sync", remote.echo("sync"));
             assertEquals("sdk:async", remote.asyncEcho("async").get(5, TimeUnit.SECONDS));
             assertEquals(2, calls.get());
             if (dual) {
-                assertEquals("sdk:binary", binary.get().echo("binary"));
+                Business binaryRemote = binary.get(false);
+                binary.checkOrDestroy(5000);
+                assertEquals("sdk:binary", binaryRemote.echo("binary"));
                 assertEquals(
                         "sdk:binary-async",
-                        binary.get().asyncEcho("binary-async").get(5, TimeUnit.SECONDS));
+                        binaryRemote.asyncEcho("binary-async").get(5, TimeUnit.SECONDS));
                 assertEquals(4, calls.get());
             }
             assertTrue(ads.names.get(XdsResourceType.LDS.getTypeUrl()).contains(inbound));

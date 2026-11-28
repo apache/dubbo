@@ -34,6 +34,7 @@ import com.google.protobuf.Duration;
 import io.grpc.Server;
 import io.grpc.Status;
 import io.grpc.netty.shaded.io.grpc.netty.NettyServerBuilder;
+import io.grpc.stub.ServerCallStreamObserver;
 import io.grpc.stub.StreamObserver;
 import io.grpc.xds.shaded.io.envoyproxy.envoy.config.cluster.v3.Cluster;
 import io.grpc.xds.shaded.io.envoyproxy.envoy.config.core.v3.AggregatedConfigSource;
@@ -218,7 +219,7 @@ class XdsLoadReportClientTest {
 
     @Test
     void identicalCdsOnFallbackUpdatesWatchersAndLateOldSnapshotCallsReportToTheirOwnOrigin() throws Exception {
-        try (Controller first = new Controller();
+        try (Controller first = new Controller(true);
                 Controller second = new Controller();
                 XdsClient client = new XdsClient(
                         Bootstrapper.parse(
@@ -266,6 +267,10 @@ class XdsLoadReportClientTest {
                     && client.getLoadReportingStates().values().stream().allMatch("PAUSED"::equals));
             first.interval(30_000_000, true);
             second.interval(30_000_000, true);
+            // Hold server reads until the retired reporter has sent its final batch and stopped.
+            // Cancellation here loses that batch; an ordered half-close must let it drain.
+            await(() -> !client.getLoadReportingStates().containsKey("server-0"));
+            ((ServerCallStreamObserver<LoadStatsResponse>) first.currentLrs()).request(1);
             LoadStatsRequest oldReport = awaitQueue(
                     first.lrsRequests,
                     request -> request.getClusterStatsCount() > 0
@@ -338,6 +343,10 @@ class XdsLoadReportClientTest {
         final Server server;
 
         Controller() throws Exception {
+            this(false);
+        }
+
+        Controller(boolean manualLrsReads) throws Exception {
             server = NettyServerBuilder.forPort(0)
                     .addService(new AggregatedDiscoveryServiceGrpc.AggregatedDiscoveryServiceImplBase() {
                         @Override
@@ -362,6 +371,12 @@ class XdsLoadReportClientTest {
                         @Override
                         public StreamObserver<LoadStatsRequest> streamLoadStats(
                                 StreamObserver<LoadStatsResponse> response) {
+                            if (manualLrsReads) {
+                                ServerCallStreamObserver<LoadStatsResponse> call =
+                                        (ServerCallStreamObserver<LoadStatsResponse>) response;
+                                call.disableAutoRequest();
+                                call.request(1);
+                            }
                             lrsResponses.add(response);
                             lrsStreams.incrementAndGet();
                             return new StreamObserver<LoadStatsRequest>() {

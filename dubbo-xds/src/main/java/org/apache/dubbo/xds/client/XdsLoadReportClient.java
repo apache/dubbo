@@ -71,7 +71,7 @@ final class XdsLoadReportClient implements AutoCloseable {
         if (closed) return;
         Set<ServerInfo> required = reports.servers();
         for (ServerInfo key : new ArrayList<>(reporters.keySet())) {
-            if (!required.contains(key)) reporters.remove(key).close();
+            if (!required.contains(key)) reporters.remove(key).stop(true);
         }
         required.forEach(server -> {
             if (!reporters.containsKey(server)) {
@@ -239,12 +239,30 @@ final class XdsLoadReportClient implements AutoCloseable {
 
         @Override
         public void close() {
+            stop(false);
+        }
+
+        void stop(boolean graceful) {
             stopped = true;
             ++generation;
             if (timer != null) timer.cancel(false);
-            if (stream != null) stream.cancel("LRS reporting released", null);
+            if (stream != null) {
+                if (graceful) {
+                    try {
+                        // onNext only queues a write. Canceling immediately after the final
+                        // batch discards it when the retired server has not read it yet.
+                        stream.onCompleted();
+                    } catch (RuntimeException error) {
+                        graceful = false;
+                    }
+                }
+                if (!graceful) stream.cancel("LRS reporting released", null);
+            }
             stream = null;
-            if (transport != null) transport.close();
+            if (transport != null) {
+                if (graceful) transport.closeGracefully();
+                else transport.close();
+            }
             transport = null;
         }
     }

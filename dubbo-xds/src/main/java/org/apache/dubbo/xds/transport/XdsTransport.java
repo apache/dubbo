@@ -29,6 +29,7 @@ import io.grpc.netty.shaded.io.netty.channel.epoll.Epoll;
 import io.grpc.netty.shaded.io.netty.channel.epoll.EpollDomainSocketChannel;
 import io.grpc.netty.shaded.io.netty.channel.epoll.EpollEventLoopGroup;
 import io.grpc.netty.shaded.io.netty.channel.unix.DomainSocketAddress;
+import io.grpc.netty.shaded.io.netty.util.concurrent.GlobalEventExecutor;
 
 /** Owns a control channel and its native event loop. Shaded Netty does not alter Dubbo's business transport. */
 public final class XdsTransport implements AutoCloseable {
@@ -86,6 +87,12 @@ public final class XdsTransport implements AutoCloseable {
 
     public ManagedChannel getChannel() {
         return channel;
+    }
+
+    /** Drain a half-closed stream, with bounded cleanup if the peer never finishes it. */
+    public void closeGracefully() {
+        channel.shutdown();
+        GlobalEventExecutor.INSTANCE.schedule(this::close, 5, TimeUnit.SECONDS);
     }
 
     @Override

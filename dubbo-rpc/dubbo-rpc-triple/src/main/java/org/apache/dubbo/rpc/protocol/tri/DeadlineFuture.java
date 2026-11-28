@@ -16,7 +16,7 @@
  */
 package org.apache.dubbo.rpc.protocol.tri;
 
-import org.apache.dubbo.common.logger.Logger;
+import org.apache.dubbo.common.logger.ErrorTypeAwareLogger;
 import org.apache.dubbo.common.logger.LoggerFactory;
 import org.apache.dubbo.common.resource.GlobalResourceInitializer;
 import org.apache.dubbo.common.timer.HashedWheelTimer;
@@ -37,9 +37,11 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
+import static org.apache.dubbo.common.constants.LoggerCodeConstants.PROTOCOL_STREAM_LISTENER;
+
 public class DeadlineFuture extends CompletableFuture<AppResponse> {
 
-    private static final Logger LOGGER = LoggerFactory.getLogger(DeadlineFuture.class);
+    private static final ErrorTypeAwareLogger LOGGER = LoggerFactory.getErrorTypeAwareLogger(DeadlineFuture.class);
     private final String serviceName;
     private final String methodName;
     private final String address;
@@ -143,7 +145,7 @@ public class DeadlineFuture extends CompletableFuture<AppResponse> {
                 try {
                     listener.run();
                 } catch (Throwable error) {
-                    LOGGER.warn("Failed to cancel an expired Triple call", error);
+                    LOGGER.warn(PROTOCOL_STREAM_LISTENER, "", "", "Failed to cancel an expired Triple call", error);
                 }
             }
         }
