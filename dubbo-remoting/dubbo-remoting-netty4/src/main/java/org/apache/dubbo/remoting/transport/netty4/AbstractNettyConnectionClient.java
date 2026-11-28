@@ -223,7 +223,8 @@ public abstract class AbstractNettyConnectionClient extends AbstractConnectionCl
                 () -> {
                     if (exponential) reconnectScheduled.set(false);
                     try {
-                        doConnect();
+                        // Serialize TCP and protocol negotiation, and skip retries that became stale.
+                        connect();
                     } catch (RemotingException e) {
                         logger.error(
                                 TRANSPORT_FAILED_RECONNECT,
@@ -373,7 +374,7 @@ public abstract class AbstractNettyConnectionClient extends AbstractConnectionCl
 
         if (init.compareAndSet(false, true)) {
             try {
-                doConnect();
+                connect();
             } catch (RemotingException e) {
                 logger.error(TRANSPORT_FAILED_RECONNECT, "", "", "Failed to connect to server: " + getConnectAddress());
             }
@@ -451,6 +452,8 @@ public abstract class AbstractNettyConnectionClient extends AbstractConnectionCl
                 return;
             }
             connectionFailed();
+            Promise<Object> connecting = connectingPromiseRef.get();
+            if (connecting != null) connecting.tryFailure(future.cause());
             AbstractNettyConnectionClient connectionClient = AbstractNettyConnectionClient.this;
             if (connectionClient.isClosed() || connectionClient.getCounter() == 0) {
                 if (logger.isDebugEnabled()) {

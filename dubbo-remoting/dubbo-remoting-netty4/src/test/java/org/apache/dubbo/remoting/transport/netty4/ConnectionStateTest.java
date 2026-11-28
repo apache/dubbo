@@ -25,11 +25,15 @@ import org.apache.dubbo.remoting.transport.ChannelHandlerAdapter;
 import org.apache.dubbo.rpc.model.ApplicationModel;
 import org.apache.dubbo.rpc.model.FrameworkModel;
 
+import java.net.ConnectException;
 import java.net.InetSocketAddress;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 
@@ -46,6 +50,62 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.*;
 
 class ConnectionStateTest {
+    @Test
+    void refusedTcpAttemptReleasesTheConnectLockBeforeItsTimeout() throws Exception {
+        FrameworkModel framework = new FrameworkModel();
+        ExecutorService retries = Executors.newSingleThreadExecutor();
+        Channel channel = channel();
+        CountDownLatch started = new CountDownLatch(1);
+        DefaultChannelPromise pending = new DefaultChannelPromise(channel, ImmediateEventExecutor.INSTANCE);
+        try {
+            URL url = url(framework)
+                    .addParameter("connect.timeout", 6000)
+                    .putAttribute(ConnectionStateProvider.ASYNC_CONNECT_ATTRIBUTE, true)
+                    .putAttribute("test.pending-connect", pending)
+                    .putAttribute("test.connect-started", started);
+            TestClient client = new TestClient(url);
+            try {
+                assertTrue(started.await(1, TimeUnit.SECONDS));
+                pending.setFailure(new ConnectException("refused"));
+                // A known TCP failure must release the first attempt before a retry takes the lock.
+                retries.submit(() -> assertThrows(RemotingException.class, client::reconnect))
+                        .get(2, TimeUnit.SECONDS);
+                assertEquals(State.TRANSIENT_FAILURE, client.getConnectivityState());
+            } finally {
+                client.close();
+            }
+        } finally {
+            retries.shutdownNow();
+            framework.destroy();
+        }
+    }
+
+    @Test
+    void queuedReconnectCannotReplaceAConnectionThatHasAlreadyRecovered() throws Exception {
+        FrameworkModel framework = new FrameworkModel();
+        ScheduledExecutorService reconnects = Executors.newSingleThreadScheduledExecutor();
+        try {
+            TestClient client = new TestClient(url(framework));
+            try {
+                Channel healthy = client.getChannel(true);
+                List<State> events = new ArrayList<>();
+                try (AutoCloseable watch = client.addConnectivityListener(events::add)) {
+                    client.scheduleReconnectOn(reconnects);
+                    // A queued retry can become stale while another attempt recovers the connection.
+                    reconnects.submit(() -> {}).get(2, TimeUnit.SECONDS);
+                    assertSame(healthy, client.getChannel(true));
+                    assertTrue(healthy.isActive());
+                    assertEquals(Arrays.asList(State.READY), events);
+                }
+            } finally {
+                client.close();
+            }
+        } finally {
+            reconnects.shutdownNow();
+            framework.destroy();
+        }
+    }
+
     @Test
     void asyncInitialConnectReturnsAndCloseReleasesAnUnfinishedAttemptWithoutWaitingForTimeout() throws Exception {
         FrameworkModel framework = new FrameworkModel();
@@ -192,6 +252,11 @@ class ConnectionStateTest {
 
         @Override
         protected void initBootstrap() {}
+
+        void scheduleReconnectOn(ScheduledExecutorService scheduler) {
+            connectivityExecutor = scheduler;
+            scheduleReconnect(0, TimeUnit.MILLISECONDS);
+        }
 
         @Override
         protected ChannelFuture performConnect() {
