@@ -23,6 +23,7 @@ import org.apache.dubbo.common.ssl.AuthPolicy;
 import org.apache.dubbo.common.ssl.Cert;
 import org.apache.dubbo.common.ssl.CertManager;
 import org.apache.dubbo.common.ssl.ProviderCert;
+import org.apache.dubbo.rpc.model.ApplicationModel;
 
 import javax.net.ssl.SSLException;
 
@@ -30,7 +31,9 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.security.Provider;
 import java.security.Security;
+import java.util.concurrent.Executor;
 
+import io.netty.buffer.ByteBufAllocator;
 import io.netty.handler.codec.http2.Http2SecurityUtil;
 import io.netty.handler.ssl.ApplicationProtocolConfig;
 import io.netty.handler.ssl.ApplicationProtocolNames;
@@ -38,6 +41,7 @@ import io.netty.handler.ssl.ClientAuth;
 import io.netty.handler.ssl.OpenSsl;
 import io.netty.handler.ssl.SslContext;
 import io.netty.handler.ssl.SslContextBuilder;
+import io.netty.handler.ssl.SslHandler;
 import io.netty.handler.ssl.SslProvider;
 import io.netty.handler.ssl.SupportedCipherSuiteFilter;
 
@@ -46,6 +50,15 @@ import static org.apache.dubbo.common.constants.LoggerCodeConstants.TRANSPORT_FA
 public class SslContexts {
 
     private static final ErrorTypeAwareLogger logger = LoggerFactory.getErrorTypeAwareLogger(SslContexts.class);
+
+    public static SslHandler newServerSslHandler(URL url, SslContext context, ByteBufAllocator allocator) {
+        ApplicationModel application = url.getOrDefaultApplicationModel();
+        Executor executor = application
+                .getBeanFactory()
+                .getOrRegisterBean(ServerTlsHandshakeExecutor.class)
+                .executor();
+        return executor == null ? context.newHandler(allocator) : context.newHandler(allocator, executor);
+    }
 
     public static SslContext buildServerSslContext(ProviderCert providerConnectionConfig) {
         SslContextBuilder sslClientContextBuilder;
