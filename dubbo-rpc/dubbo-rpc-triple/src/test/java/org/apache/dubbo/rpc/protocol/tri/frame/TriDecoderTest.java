@@ -48,5 +48,37 @@ class TriDecoderTest {
         Assertions.assertEquals(2, listener.dataCount);
         Assertions.assertEquals(2, listener.lastData.length);
         decoder.close();
+        Assertions.assertTrue(listener.close);
+    }
+
+    @Test
+    void disposeReleasesPendingAndLateDataWithoutClosingListener() {
+        RecordListener listener = new RecordListener();
+        TriDecoder decoder = new TriDecoder(DeCompressor.NONE, listener);
+        ByteBuf pendingData = Unpooled.directBuffer();
+        pendingData.writeByte(0);
+        pendingData.writeInt(2);
+        pendingData.writeByte(1);
+        pendingData.retain();
+
+        decoder.deframe(pendingData);
+        Assertions.assertEquals(2, pendingData.refCnt());
+
+        decoder.dispose();
+        Assertions.assertEquals(1, pendingData.refCnt());
+        Assertions.assertTrue(pendingData.release());
+        Assertions.assertFalse(listener.close);
+
+        ByteBuf lateData = Unpooled.directBuffer();
+        lateData.writeByte(1);
+        lateData.retain();
+        decoder.deframe(lateData);
+        Assertions.assertEquals(1, lateData.refCnt());
+        Assertions.assertTrue(lateData.release());
+
+        decoder.request(1);
+        decoder.close();
+        Assertions.assertFalse(listener.close);
+        Assertions.assertEquals(0, listener.dataCount);
     }
 }

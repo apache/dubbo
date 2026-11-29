@@ -19,6 +19,7 @@ package org.apache.dubbo.rpc.protocol.tri.stream;
 import org.apache.dubbo.common.constants.CommonConstants;
 import org.apache.dubbo.common.logger.ErrorTypeAwareLogger;
 import org.apache.dubbo.common.logger.LoggerFactory;
+import org.apache.dubbo.common.threadpool.ThreadlessExecutor;
 import org.apache.dubbo.remoting.Constants;
 import org.apache.dubbo.rpc.TriRpcStatus;
 import org.apache.dubbo.rpc.model.FrameworkModel;
@@ -32,7 +33,6 @@ import org.apache.dubbo.rpc.protocol.tri.command.EndStreamQueueCommand;
 import org.apache.dubbo.rpc.protocol.tri.command.HeaderQueueCommand;
 import org.apache.dubbo.rpc.protocol.tri.compressor.DeCompressor;
 import org.apache.dubbo.rpc.protocol.tri.compressor.Identity;
-import org.apache.dubbo.rpc.protocol.tri.frame.Deframer;
 import org.apache.dubbo.rpc.protocol.tri.frame.TriDecoder;
 import org.apache.dubbo.rpc.protocol.tri.transport.AbstractH2TransportListener;
 import org.apache.dubbo.rpc.protocol.tri.transport.H2TransportListener;
@@ -50,6 +50,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.Executor;
+import java.util.concurrent.RejectedExecutionException;
 
 import com.google.protobuf.Any;
 import com.google.rpc.DebugInfo;
@@ -81,11 +82,14 @@ public class TripleClientStream extends AbstractStream implements ClientStream {
 
     public final ClientStream.Listener listener;
     private final TripleWriteQueue writeQueue;
-    private Deframer deframer;
+    private final ThreadlessExecutor threadlessExecutor;
+    private TriDecoder deframer;
     private final Channel parent;
     private final TripleStreamChannelFuture streamChannelFuture;
     private boolean halfClosed;
     private boolean rst;
+    private boolean inboundClosed;
+    private volatile boolean cleanupOnlyExecution;
 
     private boolean isReturnTriException = false;
 
@@ -97,10 +101,13 @@ public class TripleClientStream extends AbstractStream implements ClientStream {
             ClientStream.Listener listener,
             Http2StreamChannel http2StreamChannel) {
         super(executor, frameworkModel);
+        this.threadlessExecutor = getThreadlessExecutor(executor);
         this.parent = http2StreamChannel.parent();
         this.listener = listener;
         this.writeQueue = writeQueue;
+        adaptThreadlessExecutor();
         this.streamChannelFuture = initHttp2StreamChannel(http2StreamChannel);
+        registerShutdownHook();
     }
 
     public TripleClientStream(
@@ -110,10 +117,45 @@ public class TripleClientStream extends AbstractStream implements ClientStream {
             ClientStream.Listener listener,
             TripleWriteQueue writeQueue) {
         super(executor, frameworkModel);
+        this.threadlessExecutor = getThreadlessExecutor(executor);
         this.parent = parent;
         this.listener = listener;
         this.writeQueue = writeQueue;
+        adaptThreadlessExecutor();
         this.streamChannelFuture = initHttp2StreamChannel(parent);
+        registerShutdownHook();
+    }
+
+    private void adaptThreadlessExecutor() {
+        if (threadlessExecutor == null) {
+            return;
+        }
+        setExecutor(command -> {
+            if (threadlessExecutor.isShutdown()) {
+                cleanupOnlyExecution = true;
+                command.run();
+                return;
+            }
+            try {
+                threadlessExecutor.execute(command);
+            } catch (RejectedExecutionException e) {
+                if (!threadlessExecutor.isShutdown()) {
+                    throw e;
+                }
+                cleanupOnlyExecution = true;
+                command.run();
+            }
+        });
+    }
+
+    private static ThreadlessExecutor getThreadlessExecutor(Executor executor) {
+        return executor instanceof ThreadlessExecutor ? (ThreadlessExecutor) executor : null;
+    }
+
+    private void registerShutdownHook() {
+        if (threadlessExecutor != null) {
+            threadlessExecutor.addShutdownHook(() -> executor.execute(this::disposeDeframer));
+        }
     }
 
     private TripleStreamChannelFuture initHttp2StreamChannel(Channel parent) {
@@ -163,6 +205,7 @@ public class TripleClientStream extends AbstractStream implements ClientStream {
         final CancelQueueCommand cmd = CancelQueueCommand.createCommand(streamChannelFuture, Http2Error.CANCEL);
 
         TripleClientStream.this.rst = true;
+        scheduleDeframerDisposal();
         return this.writeQueue.enqueue(cmd);
     }
 
@@ -236,6 +279,7 @@ public class TripleClientStream extends AbstractStream implements ClientStream {
         void handleH2TransportError(TriRpcStatus status) {
             writeQueue.enqueue(CancelQueueCommand.createCommand(streamChannelFuture, Http2Error.NO_ERROR));
             TripleClientStream.this.rst = true;
+            disposeDeframer();
             finishProcess(status, null, false);
         }
 
@@ -331,13 +375,16 @@ public class TripleClientStream extends AbstractStream implements ClientStream {
             }
             if (transportError != null) {
                 transportError = transportError.appendDescription("trailers: " + trailers);
+                disposeDeframer();
             } else {
                 this.trailers = trailers;
                 TriRpcStatus status = statusFromTrailers(trailers);
                 if (deframer == null) {
+                    inboundClosed = true;
                     finishProcess(status, trailers, false);
                 }
                 if (deframer != null) {
+                    inboundClosed = true;
                     deframer.close();
                 }
             }
@@ -428,7 +475,11 @@ public class TripleClientStream extends AbstractStream implements ClientStream {
 
         @Override
         public void onHeader(Http2Headers headers, boolean endStream) {
+            boolean submittedAfterShutdown = isThreadlessShutdown();
             executor.execute(() -> {
+                if (shouldDiscardInbound(submittedAfterShutdown)) {
+                    return;
+                }
                 if (endStream) {
                     if (!halfClosed) {
                         Http2StreamChannel channel = streamChannelFuture.getNow();
@@ -447,13 +498,20 @@ public class TripleClientStream extends AbstractStream implements ClientStream {
 
         @Override
         public void onData(ByteBuf data, boolean endStream) {
+            boolean submittedAfterShutdown = isThreadlessShutdown();
             try {
-                executor.execute(() -> doOnData(data, endStream));
+                executor.execute(() -> {
+                    if (shouldDiscardInbound(submittedAfterShutdown)) {
+                        ReferenceCountUtil.safeRelease(data);
+                    } else {
+                        doOnData(data, endStream);
+                    }
+                });
             } catch (Throwable t) {
                 // Tasks will be rejected when the thread pool is closed or full,
                 // ByteBuf needs to be released to avoid out of heap memory leakage.
                 // For example, ThreadLessExecutor will be shutdown when request timeout {@link AsyncRpcResult}
-                ReferenceCountUtil.release(data);
+                ReferenceCountUtil.safeRelease(data);
                 LOGGER.error(PROTOCOL_FAILED_RESPONSE, "", "", "submit onData task failed", t);
             }
         }
@@ -468,6 +526,7 @@ public class TripleClientStream extends AbstractStream implements ClientStream {
                 return;
             }
             if (!headerReceived) {
+                ReferenceCountUtil.safeRelease(data);
                 handleH2TransportError(TriRpcStatus.INTERNAL.withDescription("headers not received before payload"));
                 return;
             }
@@ -476,16 +535,55 @@ public class TripleClientStream extends AbstractStream implements ClientStream {
 
         @Override
         public void cancelByRemote(long errorCode) {
+            boolean submittedAfterShutdown = isThreadlessShutdown();
             executor.execute(() -> {
+                if (submittedAfterShutdown || isCleanupOnlyExecution()) {
+                    return;
+                }
                 transportError =
                         TriRpcStatus.CANCELLED.withDescription("Canceled by remote peer, errorCode=" + errorCode);
+                disposeDeframer();
                 finishProcess(transportError, null, false);
             });
         }
 
         @Override
         public void onClose() {
-            executor.execute(listener::onClose);
+            boolean submittedAfterShutdown = isThreadlessShutdown();
+            executor.execute(() -> {
+                if (submittedAfterShutdown || isCleanupOnlyExecution()) {
+                    return;
+                }
+                disposeDeframer();
+                listener.onClose();
+            });
+        }
+    }
+
+    private boolean shouldDiscardInbound(boolean submittedAfterShutdown) {
+        return inboundClosed || submittedAfterShutdown || isCleanupOnlyExecution();
+    }
+
+    private boolean isThreadlessShutdown() {
+        return threadlessExecutor != null && threadlessExecutor.isShutdown();
+    }
+
+    private boolean isCleanupOnlyExecution() {
+        return threadlessExecutor != null && cleanupOnlyExecution;
+    }
+
+    private void scheduleDeframerDisposal() {
+        try {
+            executor.execute(this::disposeDeframer);
+        } catch (Throwable t) {
+            LOGGER.error(PROTOCOL_FAILED_RESPONSE, "", "", "Failed to submit deframer disposal", t);
+        }
+    }
+
+    private void disposeDeframer() {
+        inboundClosed = true;
+        if (deframer != null) {
+            deframer.dispose();
         }
     }
 }

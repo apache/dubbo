@@ -21,6 +21,7 @@ import org.apache.dubbo.common.logger.LoggerFactory;
 
 import java.util.Collections;
 import java.util.List;
+import java.util.Objects;
 import java.util.Queue;
 import java.util.concurrent.AbstractExecutorService;
 import java.util.concurrent.ConcurrentLinkedQueue;
@@ -43,6 +44,9 @@ public class ThreadlessExecutor extends AbstractExecutorService {
     private static final Object SHUTDOWN = new Object();
 
     private final Queue<Runnable> queue = new ConcurrentLinkedQueue<>();
+    private final Queue<RunnableWrapper> shutdownHooks = new ConcurrentLinkedQueue<>();
+
+    private volatile boolean shutdownHooksExecuted;
 
     /**
      * Wait thread. It must be visible to other threads and does not need to be thread-safe
@@ -95,10 +99,27 @@ public class ThreadlessExecutor extends AbstractExecutorService {
     public void execute(Runnable runnable) {
         RunnableWrapper run = new RunnableWrapper(runnable);
         queue.add(run);
-        if (waiter.get() != SHUTDOWN) {
-            LockSupport.unpark((Thread) waiter.get());
+        Object currentWaiter = waiter.get();
+        if (currentWaiter != SHUTDOWN) {
+            LockSupport.unpark((Thread) currentWaiter);
         } else if (queue.remove(run)) {
             throw new RejectedExecutionException();
+        }
+    }
+
+    /**
+     * Registers cleanup that runs once during shutdown, after tasks remaining in the queue have been drained.
+     */
+    public void addShutdownHook(Runnable hook) {
+        Objects.requireNonNull(hook, "hook");
+        RunnableWrapper wrappedHook = new RunnableWrapper(hook);
+        if (shutdownHooksExecuted) {
+            wrappedHook.run();
+            return;
+        }
+        shutdownHooks.add(wrappedHook);
+        if (shutdownHooksExecuted && shutdownHooks.remove(wrappedHook)) {
+            wrappedHook.run();
         }
     }
 
@@ -112,12 +133,17 @@ public class ThreadlessExecutor extends AbstractExecutorService {
 
     @Override
     public List<Runnable> shutdownNow() {
-        if (waiter.get() != SHUTDOWN) {
-            LockSupport.unpark((Thread) waiter.get());
+        Object previousWaiter = waiter.getAndSet(SHUTDOWN);
+        if (previousWaiter == SHUTDOWN) {
+            return Collections.emptyList();
         }
-        waiter.set(SHUTDOWN);
+        LockSupport.unpark((Thread) previousWaiter);
         Runnable runnable;
         while ((runnable = queue.poll()) != null) {
+            runnable.run();
+        }
+        shutdownHooksExecuted = true;
+        while ((runnable = shutdownHooks.poll()) != null) {
             runnable.run();
         }
         return Collections.emptyList();
