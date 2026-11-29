@@ -410,7 +410,7 @@ class XdsPriorityTest {
             ConnectionStateProvider connection =
                     (ConnectionStateProvider) original.getUrl().getAttribute(ConnectionStateProvider.ATTRIBUTE);
             assertNotNull(connection, "State must survive the normal Directory/Protocol wrappers");
-            assertEquals(State.READY, connection.getConnectivityState());
+            await(() -> connection.getConnectivityState() == State.READY);
             assertEquals(Boolean.TRUE, original.getUrl().getAttribute(ConnectionStateProvider.BACKOFF_ATTRIBUTE));
             List<State> transitions = new CopyOnWriteArrayList<>();
             connection.addConnectivityListener(transitions::add);
@@ -456,9 +456,9 @@ class XdsPriorityTest {
                     URL.valueOf("tri://127.0.0.1:" + primary.getPort() + "/" + Business.class.getName())));
             await(original::isAvailable);
             await(() -> connection.getConnectivityState() == State.READY);
+            await(() -> transitions.get(transitions.size() - 1) == State.READY);
             assertTrue(transitions.contains(State.TRANSIENT_FAILURE));
             assertTrue(transitions.contains(State.CONNECTING));
-            assertEquals(State.READY, transitions.get(transitions.size() - 1));
             assertEquals("blue:restored", call(f, "restored"));
             assertFalse(held.isDone(), "Recovery cannot cancel a call already sent to the fallback");
             ExecutorService completion = Executors.newSingleThreadExecutor();

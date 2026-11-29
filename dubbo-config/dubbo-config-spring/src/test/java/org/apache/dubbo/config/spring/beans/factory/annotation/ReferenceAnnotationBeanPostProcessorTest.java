@@ -53,6 +53,8 @@ import org.springframework.context.annotation.EnableAspectJAutoProxy;
 import org.springframework.stereotype.Component;
 import org.springframework.test.annotation.DirtiesContext;
 import org.springframework.test.context.ContextConfiguration;
+import org.springframework.test.context.DynamicPropertyRegistry;
+import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.test.context.TestPropertySource;
 import org.springframework.test.context.junit.jupiter.SpringExtension;
 
@@ -76,12 +78,23 @@ import static org.springframework.test.annotation.DirtiesContext.ClassMode.AFTER
 @TestPropertySource(
         properties = {
             "consumer.version = ${demo.service.version}",
-            "consumer.url = dubbo://127.0.0.1:12345?version=2.5.7",
+            "consumer.url = " + ReferenceAnnotationBeanPostProcessorTest.DEMO_URL,
             "dubbo.metrics.enabled = false",
             "dubbo.metrics.protocol = disabled"
         })
 @EnableAspectJAutoProxy(proxyTargetClass = true, exposeProxy = true)
 class ReferenceAnnotationBeanPostProcessorTest {
+
+    private static final String PROVIDER_URL =
+            "dubbo://127.0.0.1:${" + ServiceAnnotationTestConfiguration.TEST_PORT_PROPERTY + "}";
+    private static final String HELLO_URL = PROVIDER_URL + "?version=2";
+    static final String DEMO_URL = PROVIDER_URL + "?version=2.5.7";
+
+    @DynamicPropertySource
+    static void protocolPort(DynamicPropertyRegistry properties) {
+        int port = NetUtils.getAvailablePort();
+        properties.add(ServiceAnnotationTestConfiguration.TEST_PORT_PROPERTY, () -> port);
+    }
 
     @BeforeAll
     public static void setUp() {
@@ -129,17 +142,17 @@ class ReferenceAnnotationBeanPostProcessorTest {
     private HelloService helloService;
 
     // #6 ReferenceBean (Field Injection #4)
-    @DubboReference(version = "2", url = "dubbo://127.0.0.1:12345?version=2", tag = "demo_tag")
+    @DubboReference(version = "2", url = HELLO_URL, tag = "demo_tag")
     private HelloService helloService2;
 
     // #7 ReferenceBean (Field Injection #5)
     // The HelloService is the same as above service(#6 ReferenceBean (Field Injection #4)), helloService3 will be
     // registered as an alias of helloService2
-    @DubboReference(version = "2", url = "dubbo://127.0.0.1:12345?version=2", tag = "demo_tag")
+    @DubboReference(version = "2", url = HELLO_URL, tag = "demo_tag")
     private HelloService helloService3;
 
     // #8 ReferenceBean (Method Injection #3)
-    @DubboReference(version = "3", url = "dubbo://127.0.0.1:12345?version=2", tag = "demo_tag")
+    @DubboReference(version = "3", url = HELLO_URL, tag = "demo_tag")
     public void setHelloService2(HelloService helloService2) {
         // The helloService2 beanName is the same as above(#6 ReferenceBean (Field Injection #4)), and this will rename
         // to helloService2#2
@@ -147,7 +160,7 @@ class ReferenceAnnotationBeanPostProcessorTest {
     }
 
     // #9 ReferenceBean (Method Injection #4)
-    @DubboReference(version = "4", url = "dubbo://127.0.0.1:12345?version=2")
+    @DubboReference(version = "4", url = HELLO_URL)
     public void setHelloService3(DemoService helloService3) {
         // The helloService3 beanName is the same as above(#7 ReferenceBean (Field Injection #5) is an alias),
         // The current beanName(helloService3) is not registered in the beanDefinitionMap, but it is already an alias.
@@ -179,7 +192,9 @@ class ReferenceAnnotationBeanPostProcessorTest {
         Assertions.assertNotNull(context.getBean("demoService"));
         Assertions.assertNotNull(context.getBean("demoServiceFromParent"));
 
-        String callSuffix = AOP_SUFFIX + " from " + InetSocketAddress.createUnresolved(NetUtils.getLocalHost(), 12345);
+        int port = context.getEnvironment()
+                .getRequiredProperty(ServiceAnnotationTestConfiguration.TEST_PORT_PROPERTY, Integer.class);
+        String callSuffix = AOP_SUFFIX + " from " + InetSocketAddress.createUnresolved(NetUtils.getLocalHost(), port);
         String localCallSuffix = AOP_SUFFIX + " from " + InetSocketAddress.createUnresolved("127.0.0.1", 0);
         String directInvokeSuffix = AOP_SUFFIX + " from null";
 
@@ -332,7 +347,7 @@ class ReferenceAnnotationBeanPostProcessorTest {
         }
 
         // #4 ReferenceBean (Method Injection #2)
-        @Reference(id = "myDemoService", version = "2.5.7", url = "dubbo://127.0.0.1:12345?version=2.5.7")
+        @Reference(id = "myDemoService", version = "2.5.7", url = DEMO_URL)
         public void setDemoServiceFromAncestor(DemoService demoServiceFromAncestor) {
             this.demoServiceFromAncestor = demoServiceFromAncestor;
         }
@@ -368,7 +383,7 @@ class ReferenceAnnotationBeanPostProcessorTest {
         }
 
         // #3 ReferenceBean (Method Injection #1)
-        @Reference(version = "2.5.7", url = "dubbo://127.0.0.1:12345?version=2.5.7")
+        @Reference(version = "2.5.7", url = DEMO_URL)
         public void setDemoService(DemoService demoService) {
             this.demoService = demoService;
         }
