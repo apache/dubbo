@@ -22,6 +22,7 @@ import org.apache.dubbo.rpc.protocol.tri.compressor.DeCompressor;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.CompositeByteBuf;
 import io.netty.buffer.Unpooled;
+import io.netty.util.ReferenceCountUtil;
 
 public class TriDecoder implements Deframer {
 
@@ -36,6 +37,7 @@ public class TriDecoder implements Deframer {
     private boolean inDelivery = false;
     private boolean closing;
     private boolean closed;
+    private boolean disposed;
 
     private int requiredLength = HEADER_LENGTH;
 
@@ -49,7 +51,7 @@ public class TriDecoder implements Deframer {
     @Override
     public void deframe(ByteBuf data) {
         if (closing || closed) {
-            // ignored
+            ReferenceCountUtil.safeRelease(data);
             return;
         }
         accumulate.addComponent(true, data);
@@ -63,6 +65,21 @@ public class TriDecoder implements Deframer {
 
     @Override
     public void close() {
+        if (closed) {
+            return;
+        }
+        closing = true;
+        deliver();
+    }
+
+    /**
+     * Releases buffered data without reporting a normally completed response.
+     */
+    public void dispose() {
+        if (closed) {
+            return;
+        }
+        disposed = true;
         closing = true;
         deliver();
     }
@@ -76,7 +93,7 @@ public class TriDecoder implements Deframer {
         inDelivery = true;
         try {
             // Process the uncompressed bytes.
-            while (pendingDeliveries > 0 && hasEnoughBytes()) {
+            while (!disposed && pendingDeliveries > 0 && hasEnoughBytes()) {
                 switch (state) {
                     case HEADER:
                         processHeader();
@@ -98,7 +115,9 @@ public class TriDecoder implements Deframer {
                     closed = true;
                     accumulate.clear();
                     accumulate.release();
-                    listener.close();
+                    if (!disposed) {
+                        listener.close();
+                    }
                 }
             }
         } finally {
