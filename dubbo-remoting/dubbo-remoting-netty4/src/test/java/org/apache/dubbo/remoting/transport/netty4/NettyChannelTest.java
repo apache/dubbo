@@ -27,6 +27,7 @@ import io.netty.buffer.PooledByteBufAllocator;
 import io.netty.channel.Channel;
 import io.netty.channel.ChannelPromise;
 import io.netty.channel.EventLoop;
+import io.netty.channel.embedded.EmbeddedChannel;
 import io.netty.util.concurrent.GenericFutureListener;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
@@ -37,6 +38,26 @@ class NettyChannelTest {
     private Channel channel = Mockito.mock(Channel.class);
     private URL url = new ServiceConfigURL("dubbo", "127.0.0.1", 8080);
     private ChannelHandler channelHandler = Mockito.mock(ChannelHandler.class);
+
+    @Test
+    void removesConnectionChannelWrapperOnDisconnect() {
+        NettyConnectionClient client = Mockito.mock(NettyConnectionClient.class);
+        Mockito.when(client.isClosed()).thenReturn(true);
+        EmbeddedChannel channel = new EmbeddedChannel();
+        channel.pipeline().addLast(new NettyConnectionHandler(client));
+        NettyChannel wrapper = NettyChannel.getOrAddChannel(channel, url, channelHandler);
+        try {
+            Assertions.assertTrue(wrapper.isActive());
+
+            channel.close().syncUninterruptibly();
+
+            Assertions.assertFalse(wrapper.isActive());
+            Assertions.assertNotSame(wrapper, NettyChannel.getOrAddChannel(channel, url, channelHandler));
+        } finally {
+            channel.finishAndReleaseAll();
+            NettyChannel.removeChannel(channel);
+        }
+    }
 
     @Test
     void test() throws Exception {
