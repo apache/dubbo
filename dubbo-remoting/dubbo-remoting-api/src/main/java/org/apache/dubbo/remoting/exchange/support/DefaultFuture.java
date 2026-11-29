@@ -18,6 +18,7 @@ package org.apache.dubbo.remoting.exchange.support;
 
 import org.apache.dubbo.common.logger.ErrorTypeAwareLogger;
 import org.apache.dubbo.common.logger.LoggerFactory;
+import org.apache.dubbo.common.profiler.ClientTimeoutHistory;
 import org.apache.dubbo.common.resource.GlobalResourceInitializer;
 import org.apache.dubbo.common.serialize.SerializationException;
 import org.apache.dubbo.common.threadpool.ThreadlessExecutor;
@@ -205,6 +206,15 @@ public class DefaultFuture extends CompletableFuture<Object> {
                 if (!timeout) {
                     // decrease Time
                     t.cancel();
+                } else if (response.getStatus() == Response.SERVER_TIMEOUT
+                        || response.getStatus() == Response.CLIENT_TIMEOUT) {
+                    ClientTimeoutHistory.record(
+                            future.channel.getUrl(),
+                            "dubbo",
+                            "request " + future.id,
+                            String.valueOf(future.channel.getRemoteAddress()),
+                            future.timeout,
+                            future.start);
                 }
                 future.doReceived(response);
                 shutdownExecutorIfNeeded(future);

@@ -344,7 +344,12 @@ public class TripleInvoker<T> extends AbstractInvoker<T> {
 
         final AsyncRpcResult result;
         DeadlineFuture future = DeadlineFuture.newFuture(
-                getUrl().getPath(), methodDescriptor.getMethodName(), getUrl().getAddress(), timeout, callbackExecutor);
+                getUrl(),
+                getUrl().getPath(),
+                methodDescriptor.getMethodName(),
+                getUrl().getAddress(),
+                timeout,
+                callbackExecutor);
 
         RequestMetadata request = createRequest(methodDescriptor, invocation, timeout);
 

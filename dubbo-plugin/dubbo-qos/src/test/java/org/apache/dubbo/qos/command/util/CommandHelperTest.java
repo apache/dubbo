@@ -18,6 +18,7 @@ package org.apache.dubbo.qos.command.util;
 
 import org.apache.dubbo.qos.command.GreetingCommand;
 import org.apache.dubbo.qos.command.impl.ChangeTelnet;
+import org.apache.dubbo.qos.command.impl.ClientTimeoutHistoryCommand;
 import org.apache.dubbo.qos.command.impl.CountTelnet;
 import org.apache.dubbo.qos.command.impl.DefaultMetricsReporterCmd;
 import org.apache.dubbo.qos.command.impl.DisableDetailProfiler;
@@ -110,6 +111,7 @@ class CommandHelperTest {
         expectedClasses.add(PwdTelnet.class);
         expectedClasses.add(ShutdownTelnet.class);
         expectedClasses.add(EnableDetailProfiler.class);
+        expectedClasses.add(ClientTimeoutHistoryCommand.class);
         expectedClasses.add(DisableDetailProfiler.class);
         expectedClasses.add(EnableSimpleProfiler.class);
         expectedClasses.add(DisableSimpleProfiler.class);

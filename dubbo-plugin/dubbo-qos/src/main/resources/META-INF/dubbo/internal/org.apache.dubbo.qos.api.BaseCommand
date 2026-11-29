@@ -20,6 +20,7 @@ select=org.apache.dubbo.qos.command.impl.SelectTelnet
 ps=org.apache.dubbo.qos.command.impl.PortTelnet
 shutdown=org.apache.dubbo.qos.command.impl.ShutdownTelnet
 enableDetailProfiler=org.apache.dubbo.qos.command.impl.EnableDetailProfiler
+clientTimeoutHistory=org.apache.dubbo.qos.command.impl.ClientTimeoutHistoryCommand
 disableDetailProfiler=org.apache.dubbo.qos.command.impl.DisableDetailProfiler
 enableSimpleProfiler=org.apache.dubbo.qos.command.impl.EnableSimpleProfiler
 disableSimpleProfiler=org.apache.dubbo.qos.command.impl.DisableSimpleProfiler
