@@ -37,6 +37,10 @@ public class DiagnosticInvoker<T> extends InvokerWrapper<T> {
         this.service = invoker.getUrl().getServiceKey();
     }
 
+    public Invoker<T> getDelegate() {
+        return invoker;
+    }
+
     protected boolean createAttempt() {
         return side.equals("consumer");
     }
