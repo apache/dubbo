@@ -145,7 +145,7 @@ public class SslServerTlsHandler extends ByteToMessageDecoder {
 
     private void enableSsl(ChannelHandlerContext ctx, SslContext sslContext) {
         ChannelPipeline p = ctx.pipeline();
-        ctx.pipeline().addAfter(ctx.name(), null, sslContext.newHandler(ctx.alloc()));
+        p.addAfter(ctx.name(), null, SslContexts.newServerSslHandler(url, sslContext, ctx.alloc()));
         p.addLast("unificationA", new SslServerTlsHandler(url, true));
         p.remove(this);
     }
