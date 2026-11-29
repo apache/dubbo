@@ -32,6 +32,7 @@ getRecentRouterSnapshot=org.apache.dubbo.qos.command.impl.GetRecentRouterSnapsho
 loggerInfo=org.apache.dubbo.qos.command.impl.LoggerInfo
 switchLogger=org.apache.dubbo.qos.command.impl.SwitchLogger
 switchLogLevel=org.apache.dubbo.qos.command.impl.SwitchLogLevel
+loglevel=org.apache.dubbo.qos.command.impl.LogLevel
 serializeCheckStatus=org.apache.dubbo.qos.command.impl.SerializeCheckStatus
 serializeWarnedClasses=org.apache.dubbo.qos.command.impl.SerializeWarnedClasses
 getConfig=org.apache.dubbo.qos.command.impl.GetConfig
