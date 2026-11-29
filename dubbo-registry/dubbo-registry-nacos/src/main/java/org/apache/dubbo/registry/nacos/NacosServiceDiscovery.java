@@ -22,6 +22,7 @@ import org.apache.dubbo.common.diagnostics.RegistryPushTrace;
 import org.apache.dubbo.common.function.ThrowableFunction;
 import org.apache.dubbo.common.logger.ErrorTypeAwareLogger;
 import org.apache.dubbo.common.logger.LoggerFactory;
+import org.apache.dubbo.common.threadpool.manager.FrameworkExecutorRepository;
 import org.apache.dubbo.common.utils.ConcurrentHashSet;
 import org.apache.dubbo.registry.client.AbstractServiceDiscovery;
 import org.apache.dubbo.registry.client.ServiceDiscovery;
@@ -37,11 +38,12 @@ import java.util.List;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Executor;
 import java.util.stream.Collectors;
 
 import com.alibaba.nacos.api.exception.NacosException;
+import com.alibaba.nacos.api.naming.listener.AbstractEventListener;
 import com.alibaba.nacos.api.naming.listener.Event;
-import com.alibaba.nacos.api.naming.listener.EventListener;
 import com.alibaba.nacos.api.naming.listener.NamingEvent;
 import com.alibaba.nacos.api.naming.pojo.Instance;
 import com.alibaba.nacos.api.naming.pojo.ListView;
@@ -207,16 +209,28 @@ public class NacosServiceDiscovery extends AbstractServiceDiscovery {
         }
     }
 
-    public class NacosEventListener implements EventListener {
+    public class NacosEventListener extends AbstractEventListener {
         private final Set<ServiceInstancesChangedListener> listeners = new ConcurrentHashSet<>();
+        // Keep address snapshots for this subscription on the same serial executor.
+        private final Executor executor = applicationModel
+                .getFrameworkModel()
+                .getBeanFactory()
+                .getBean(FrameworkExecutorRepository.class)
+                .getServiceDiscoveryAddressNotificationExecutor();
+
+        @Override
+        public Executor getExecutor() {
+            return executor;
+        }
 
         @Override
         public void onEvent(Event e) {
-            if (e instanceof NamingEvent) {
-                for (ServiceInstancesChangedListener listener : listeners) {
-                    NamingEvent event = (NamingEvent) e;
-                    handleEvent(event, listener);
-                }
+            if (isDestroy() || !(e instanceof NamingEvent)) {
+                return;
+            }
+            NamingEvent event = (NamingEvent) e;
+            for (ServiceInstancesChangedListener listener : listeners) {
+                handleEvent(event, listener);
             }
         }
 
