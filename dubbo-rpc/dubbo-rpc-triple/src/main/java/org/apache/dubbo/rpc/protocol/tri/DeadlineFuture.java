@@ -49,7 +49,7 @@ public class DeadlineFuture extends CompletableFuture<AppResponse> {
     private final String address;
     private final int timeout;
     private final long start = System.currentTimeMillis();
-    private final long startedNanos = System.nanoTime();
+    private final long startNanos = System.nanoTime();
     private volatile DiagnosticSpan diagnosticSpan;
     private final List<Runnable> timeoutListeners = new CopyOnWriteArrayList<>();
     private final AtomicBoolean completionStarted = new AtomicBoolean();
@@ -60,11 +60,13 @@ public class DeadlineFuture extends CompletableFuture<AppResponse> {
             () -> new HashedWheelTimer(new NamedThreadFactory("dubbo-future-timeout", true), 30, TimeUnit.MILLISECONDS),
             DeadlineFuture::destroy);
 
-    private DeadlineFuture(String serviceName, String methodName, String address, int timeout) {
+    private DeadlineFuture(
+            String serviceName, String methodName, String address, int timeout, ExecutorService executor) {
         this.serviceName = serviceName;
         this.methodName = methodName;
         this.address = address;
         this.timeout = timeout;
+        this.executor = executor;
         TimeoutCheckTask timeoutCheckTask = new TimeoutCheckTask();
         this.timeoutTask = TIME_OUT_TIMER.get().newTimeout(timeoutCheckTask, timeout, TimeUnit.MILLISECONDS);
     }
@@ -81,9 +83,7 @@ public class DeadlineFuture extends CompletableFuture<AppResponse> {
      */
     public static DeadlineFuture newFuture(
             String serviceName, String methodName, String address, int timeout, ExecutorService executor) {
-        final DeadlineFuture future = new DeadlineFuture(serviceName, methodName, address, timeout);
-        future.setExecutor(executor);
-        return future;
+        return new DeadlineFuture(serviceName, methodName, address, timeout, executor);
     }
 
     public void received(TriRpcStatus status, AppResponse appResponse) {
@@ -96,7 +96,7 @@ public class DeadlineFuture extends CompletableFuture<AppResponse> {
                         "protocol",
                         "tri",
                         "elapsedMillis",
-                        TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedNanos)));
+                        TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos)));
         if (!timeoutTask.isCancelled()) {
             timeoutTask.cancel();
         }
@@ -183,12 +183,15 @@ public class DeadlineFuture extends CompletableFuture<AppResponse> {
         this.complete(appResponse);
     }
 
-    private String getTimeoutMessage() {
+    private String getTimeoutMessage(long timerFiredNanos) {
         long nowTimestamp = System.currentTimeMillis();
+        long timerElapsed = TimeUnit.NANOSECONDS.toMillis(timerFiredNanos - startNanos);
+        long callbackWait = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - timerFiredNanos);
         return "Waiting for response timeout (client observed) by scan timer. start time: "
                 + (new SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS").format(new Date(start)))
                 + ", end time: " + (new SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS").format(new Date(nowTimestamp)))
-                + ", timeout: " + timeout + " ms, service: " + serviceName
+                + ", timeout: " + timeout + " ms, timer elapsed: " + timerElapsed + " ms, timeout callback wait: "
+                + callbackWait + " ms, service: " + serviceName
                 + ", method: " + methodName;
     }
 
@@ -196,6 +199,7 @@ public class DeadlineFuture extends CompletableFuture<AppResponse> {
 
         @Override
         public void run(Timeout timeout) {
+            long timerFiredNanos = System.nanoTime();
             if (DeadlineFuture.this.isDone()) {
                 return;
             }
@@ -203,17 +207,18 @@ public class DeadlineFuture extends CompletableFuture<AppResponse> {
             ExecutorService executor = getExecutor();
             if (executor != null && !executor.isShutdown()) {
                 try {
-                    executor.execute(this::notifyTimeout);
+                    executor.execute(() -> notifyTimeout(timerFiredNanos));
                 } catch (RejectedExecutionException error) {
-                    notifyTimeout();
+                    notifyTimeout(timerFiredNanos);
                 }
             } else {
-                notifyTimeout();
+                notifyTimeout(timerFiredNanos);
             }
         }
 
-        private void notifyTimeout() {
+        private void notifyTimeout(long timerFiredNanos) {
             if (!DeadlineFuture.this.isDone()) {
+                long now = System.nanoTime();
                 DiagnosticSpan.observe(
                         diagnosticSpan,
                         "transport.timeout",
@@ -225,11 +230,16 @@ public class DeadlineFuture extends CompletableFuture<AppResponse> {
                                 "timeoutMillis",
                                 DeadlineFuture.this.timeout,
                                 "elapsedMillis",
-                                TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedNanos),
+                                TimeUnit.NANOSECONDS.toMillis(now - startNanos),
+                                "timerElapsedMillis",
+                                TimeUnit.NANOSECONDS.toMillis(timerFiredNanos - startNanos),
+                                "callbackWaitMillis",
+                                TimeUnit.NANOSECONDS.toMillis(now - timerFiredNanos),
                                 "serverExecutionObserved",
                                 false));
             }
-            final TriRpcStatus status = TriRpcStatus.DEADLINE_EXCEEDED.withDescription(getTimeoutMessage());
+            final TriRpcStatus status =
+                    TriRpcStatus.DEADLINE_EXCEEDED.withDescription(getTimeoutMessage(timerFiredNanos));
             AppResponse timeoutResponse = new AppResponse();
             timeoutResponse.setException(status.asException());
             DeadlineFuture.this.doReceived(status, timeoutResponse);

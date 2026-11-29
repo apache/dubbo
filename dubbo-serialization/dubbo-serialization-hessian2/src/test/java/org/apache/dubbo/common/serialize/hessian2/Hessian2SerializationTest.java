@@ -20,6 +20,7 @@ import org.apache.dubbo.common.URL;
 import org.apache.dubbo.common.serialize.ObjectInput;
 import org.apache.dubbo.common.serialize.ObjectOutput;
 import org.apache.dubbo.common.serialize.Serialization;
+import org.apache.dubbo.common.utils.DefaultSerializeClassChecker;
 import org.apache.dubbo.common.utils.SerializeCheckStatus;
 import org.apache.dubbo.common.utils.SerializeSecurityManager;
 import org.apache.dubbo.common.utils.SystemPropertyConfigUtils;
@@ -28,13 +29,19 @@ import org.apache.dubbo.rpc.model.FrameworkModel;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.net.URLClassLoader;
+import java.util.Calendar;
 import java.util.Date;
+import java.util.GregorianCalendar;
 import java.util.HashMap;
 import java.util.LinkedList;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ThreadLocalRandom;
 
+import com.alibaba.com.caucho.hessian.io.Hessian2Input;
+import com.alibaba.com.caucho.hessian.io.Hessian2Output;
 import com.example.test.TestPojo;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
@@ -42,6 +49,34 @@ import org.junit.jupiter.api.Test;
 import static org.apache.dubbo.common.constants.CommonConstants.DubboProperty.DUBBO_HESSIAN_ALLOW_NON_SERIALIZABLE;
 
 class Hessian2SerializationTest {
+    @Test
+    void readsLocaleAndCalendarWithAnIsolatedClassLoader() throws IOException {
+        FrameworkModel frameworkModel = new FrameworkModel();
+        try (URLClassLoader isolatedLoader = new URLClassLoader(new java.net.URL[0], null)) {
+            DefaultSerializeClassChecker checker =
+                    frameworkModel.getBeanFactory().getBean(DefaultSerializeClassChecker.class);
+            Calendar calendar = new GregorianCalendar();
+            calendar.setTimeInMillis(1_780_000_000_000L);
+            ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+            Hessian2Output output = new Hessian2Output(bytes);
+            output.setSerializerFactory(new Hessian2SerializerFactory(getClass().getClassLoader(), checker));
+            output.writeObject(Locale.CANADA_FRENCH);
+            output.writeObject(calendar);
+            output.close();
+
+            Hessian2Input input = new Hessian2Input(new ByteArrayInputStream(bytes.toByteArray()));
+            try {
+                input.setSerializerFactory(new Hessian2SerializerFactory(isolatedLoader, checker));
+                Assertions.assertEquals(Locale.CANADA_FRENCH, input.readObject());
+                Assertions.assertEquals(calendar.getTimeInMillis(), ((Calendar) input.readObject()).getTimeInMillis());
+            } finally {
+                input.close();
+            }
+        } finally {
+            frameworkModel.destroy();
+        }
+    }
+
     @Test
     void testReadString() throws IOException {
         FrameworkModel frameworkModel = new FrameworkModel();

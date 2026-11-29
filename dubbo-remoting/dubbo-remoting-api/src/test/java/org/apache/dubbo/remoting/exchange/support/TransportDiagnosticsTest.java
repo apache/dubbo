@@ -69,6 +69,7 @@ class TransportDiagnosticsTest {
         late.setStatus(Response.OK);
         DefaultFuture.received(channel, late);
         assertEquals("LATE_RESPONSE", observer.event("transport.lateResponse").get("reason"));
+        assertNotNull(observer.event("transport.lateResponse").get("afterTimeoutMillis"));
         assertEquals(null, DefaultFuture.findDiagnosticSpan(request.getId()));
     }
 

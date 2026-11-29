@@ -36,6 +36,7 @@ import org.apache.dubbo.qos.command.impl.GracefulShutdown;
 import org.apache.dubbo.qos.command.impl.Help;
 import org.apache.dubbo.qos.command.impl.InvokeTelnet;
 import org.apache.dubbo.qos.command.impl.Live;
+import org.apache.dubbo.qos.command.impl.LogLevel;
 import org.apache.dubbo.qos.command.impl.LoggerInfo;
 import org.apache.dubbo.qos.command.impl.Ls;
 import org.apache.dubbo.qos.command.impl.Offline;
@@ -120,6 +121,7 @@ class CommandHelperTest {
         expectedClasses.add(DisableRouterSnapshot.class);
         expectedClasses.add(GetRecentRouterSnapshot.class);
         expectedClasses.add(LoggerInfo.class);
+        expectedClasses.add(LogLevel.class);
         expectedClasses.add(SwitchLogger.class);
         expectedClasses.add(SwitchLogLevel.class);
         expectedClasses.add(SerializeCheckStatus.class);

@@ -30,6 +30,7 @@ import org.apache.dubbo.remoting.api.ServerProtocolGuard;
 import org.apache.dubbo.remoting.api.WireProtocol;
 import org.apache.dubbo.remoting.buffer.ChannelBuffer;
 import org.apache.dubbo.remoting.transport.netty4.ssl.SslContexts;
+import org.apache.dubbo.remoting.transport.netty4.ssl.TlsHandshakeFailureLogger;
 
 import javax.net.ssl.SSLSession;
 
@@ -56,6 +57,7 @@ public class NettyPortUnificationServerHandler extends ByteToMessageDecoder {
 
     private static final ErrorTypeAwareLogger LOGGER =
             LoggerFactory.getErrorTypeAwareLogger(NettyPortUnificationServerHandler.class);
+    private static final TlsHandshakeFailureLogger TLS_FAILURES = new TlsHandshakeFailureLogger(LOGGER);
     private final URL url;
     private final ChannelHandler handler;
     private final boolean detectSsl;
@@ -100,12 +102,7 @@ public class NettyPortUnificationServerHandler extends ByteToMessageDecoder {
                 LOGGER.info("TLS negotiation succeed with session: " + session);
                 ctx.channel().attr(SSL_SESSION_KEY).set(session);
             } else {
-                LOGGER.error(
-                        INTERNAL_ERROR,
-                        "",
-                        "",
-                        "TLS negotiation failed when trying to accept new connection.",
-                        handshakeEvent.cause());
+                TLS_FAILURES.log(INTERNAL_ERROR, "Port unification TLS handshake failed", handshakeEvent.cause());
                 ctx.close();
             }
         }
@@ -166,7 +163,7 @@ public class NettyPortUnificationServerHandler extends ByteToMessageDecoder {
     private void enableSsl(ChannelHandlerContext ctx, ProviderCert providerConnectionConfig) {
         ChannelPipeline p = ctx.pipeline();
         SslContext sslContext = SslContexts.buildServerSslContext(providerConnectionConfig);
-        p.addLast("ssl", sslContext.newHandler(ctx.alloc()));
+        p.addLast("ssl", SslContexts.newServerSslHandler(url, sslContext, ctx.alloc()));
         p.addLast(
                 "unificationA",
                 new NettyPortUnificationServerHandler(url, false, protocols, handler, urlMapper, handlerMapper));

@@ -34,7 +34,6 @@ import org.apache.dubbo.remoting.exchange.Request;
 import org.apache.dubbo.remoting.exchange.Response;
 
 import java.text.SimpleDateFormat;
-import java.util.Collections;
 import java.util.Date;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
@@ -44,6 +43,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.apache.dubbo.common.constants.CommonConstants.DEFAULT_TIMEOUT;
 import static org.apache.dubbo.common.constants.CommonConstants.TIMEOUT_KEY;
@@ -80,9 +80,9 @@ public class DefaultFuture extends CompletableFuture<Object> {
     private final int timeout;
 
     private final long start = System.currentTimeMillis();
+    private final long startNanos = System.nanoTime();
 
     private volatile long sent;
-    private final long startNanos = System.nanoTime();
     private volatile long sentNanos;
     private volatile boolean cancelledByCaller;
     private static final Map<Long, RecentRequest> RECENT_FAILURES = new LinkedHashMap<>();
@@ -215,7 +215,11 @@ public class DefaultFuture extends CompletableFuture<Object> {
 
     public static void received(Channel channel, Response response, boolean timeout) {
         try {
-            DefaultFuture future = FUTURES.remove(response.getId());
+            boolean localTimeout = timeout
+                    && (response.getStatus() == Response.CLIENT_TIMEOUT
+                            || response.getStatus() == Response.SERVER_TIMEOUT);
+            DefaultFuture future =
+                    localTimeout ? removeTimedOutFuture(response.getId()) : FUTURES.remove(response.getId());
             if (future != null) {
                 Timeout t = future.timeoutCheckTask;
                 if (!timeout) {
@@ -224,23 +228,30 @@ public class DefaultFuture extends CompletableFuture<Object> {
                         t.cancel();
                     }
                 }
-                future.doReceived(response);
+                future.doReceived(response, localTimeout);
                 shutdownExecutorIfNeeded(future);
-            } else {
-                DiagnosticSpan span = takeRecent(response.getId());
-                if (span != null) {
-                    DiagnosticSpan.observe(
-                            span,
-                            "transport.lateResponse",
-                            "failure",
-                            "LATE_RESPONSE",
-                            Collections.singletonMap("requestId", response.getId()));
+            } else if (!timeout) {
+                RecentRequest recent = takeRecent(response.getId());
+                String reason = "No pending request for response " + response.getId();
+                if (recent != null) {
+                    long elapsed = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - recent.created);
+                    reason = "Response " + response.getId() + " arrived " + elapsed
+                            + (recent.localTimeout ? " ms after its local timeout" : " ms after request completion");
+                    if (recent.span != null) {
+                        Map<String, Object> details = new LinkedHashMap<>();
+                        details.put("requestId", response.getId());
+                        if (recent.localTimeout) {
+                            details.put("afterTimeoutMillis", elapsed);
+                        }
+                        DiagnosticSpan.observe(
+                                recent.span, "transport.lateResponse", "failure", "LATE_RESPONSE", details);
+                    }
                 }
                 logger.warn(
                         PROTOCOL_TIMEOUT_SERVER,
                         "",
                         "",
-                        "The timeout response finally returned at "
+                        reason + " at "
                                 + (new SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS").format(new Date()))
                                 + ", response status is " + response.getStatus()
                                 + (channel == null
@@ -254,6 +265,16 @@ public class DefaultFuture extends CompletableFuture<Object> {
         }
     }
 
+    private static DefaultFuture removeTimedOutFuture(long id) {
+        AtomicReference<DefaultFuture> removed = new AtomicReference<>();
+        FUTURES.computeIfPresent(id, (requestId, future) -> {
+            future.rememberFailure(true);
+            removed.set(future);
+            return null;
+        });
+        return removed.get();
+    }
+
     @Override
     public boolean cancel(boolean mayInterruptIfRunning) {
         if (!FUTURES.remove(id, this)) {
@@ -261,11 +282,11 @@ public class DefaultFuture extends CompletableFuture<Object> {
         }
         cancelledByCaller = true;
         observe("transport.cancel", "failure", "CANCELLED", true);
-        rememberFailure();
+        rememberFailure(false);
         Response errorResult = new Response(id);
         errorResult.setStatus(Response.CLIENT_ERROR);
         errorResult.setErrorMessage("request future has been canceled.");
-        this.doReceived(errorResult);
+        this.doReceived(errorResult, false);
         shutdownExecutorIfNeeded(this);
         CHANNELS.remove(id);
         if (timeoutCheckTask != null) {
@@ -288,16 +309,18 @@ public class DefaultFuture extends CompletableFuture<Object> {
         this.cancel(true);
     }
 
-    private void doReceived(Response res) {
+    private void doReceived(Response res, boolean localTimeout) {
         if (res == null) {
             throw new IllegalStateException("response cannot be null");
         }
         if (res.getStatus() == Response.CLIENT_TIMEOUT || res.getStatus() == Response.SERVER_TIMEOUT) {
             observe("transport.timeout", "failure", isSent() ? "RESPONSE_WAIT_TIMEOUT" : "SEND_TIMEOUT", true);
-            rememberFailure();
+            if (!localTimeout) {
+                rememberFailure(false);
+            }
         } else if (res.getStatus() == Response.CHANNEL_INACTIVE) {
             observe("transport.disconnect", "failure", "CHANNEL_INACTIVE", true);
-            rememberFailure();
+            rememberFailure(false);
         } else if (!cancelledByCaller) {
             observe(
                     "transport.received",
@@ -362,15 +385,15 @@ public class DefaultFuture extends CompletableFuture<Object> {
         DiagnosticSpan.observe(span, stage, outcome, reason, details);
     }
 
-    private void rememberFailure() {
+    private void rememberFailure(boolean localTimeout) {
         DiagnosticSpan span = request.getDiagnosticSpan();
-        if (span == null) {
+        if (span == null && !localTimeout) {
             return;
         }
         synchronized (RECENT_FAILURES) {
             purgeRecent();
             RECENT_FAILURES.remove(id);
-            RECENT_FAILURES.put(id, new RecentRequest(span));
+            RECENT_FAILURES.put(id, new RecentRequest(span, localTimeout));
             if (!recentPurgeScheduled) {
                 try {
                     TIME_OUT_TIMER.get().newTimeout(new RecentPurgeTask(recentGeneration), 1, TimeUnit.MINUTES);
@@ -399,11 +422,10 @@ public class DefaultFuture extends CompletableFuture<Object> {
         }
     }
 
-    private static DiagnosticSpan takeRecent(long id) {
+    private static RecentRequest takeRecent(long id) {
         synchronized (RECENT_FAILURES) {
             purgeRecent();
-            RecentRequest recent = RECENT_FAILURES.remove(id);
-            return recent == null ? null : recent.span;
+            return RECENT_FAILURES.remove(id);
         }
     }
 
@@ -447,19 +469,23 @@ public class DefaultFuture extends CompletableFuture<Object> {
 
     private static final class RecentRequest {
         private final DiagnosticSpan span;
+        private final boolean localTimeout;
         private final long created = System.nanoTime();
 
-        private RecentRequest(DiagnosticSpan span) {
+        private RecentRequest(DiagnosticSpan span, boolean localTimeout) {
             this.span = span;
+            this.localTimeout = localTimeout;
         }
     }
 
-    private String getTimeoutMessage(boolean scan) {
+    private String getTimeoutMessage(long timerFiredNanos) {
         long nowTimestamp = System.currentTimeMillis();
+        long timerElapsed = TimeUnit.NANOSECONDS.toMillis(timerFiredNanos - startNanos);
+        long callbackWait = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - timerFiredNanos);
         return (sent > 0 && sent - start < timeout
                         ? "Waiting for response timeout after request was sent"
                         : "Sending request timeout in client-side")
-                + (scan ? " by scan timer" : "") + ". start time: "
+                + " by scan timer. start time: "
                 + (new SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS").format(new Date(start))) + ", end time: "
                 + (new SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS").format(new Date(nowTimestamp))) + ","
                 + (sent > 0
@@ -467,7 +493,8 @@ public class DefaultFuture extends CompletableFuture<Object> {
                                 + (nowTimestamp - sent)
                         : " elapsed: " + (nowTimestamp - start))
                 + " ms, timeout: "
-                + timeout + " ms, request: " + (logger.isDebugEnabled() ? request : request.copyWithoutData())
+                + timeout + " ms, timer elapsed: " + timerElapsed + " ms, timeout callback wait: " + callbackWait
+                + " ms, request: " + (logger.isDebugEnabled() ? request : request.copyWithoutData())
                 + ", channel: " + channel.getLocalAddress()
                 + " -> " + channel.getRemoteAddress();
     }
@@ -482,6 +509,7 @@ public class DefaultFuture extends CompletableFuture<Object> {
 
         @Override
         public void run(Timeout timeout) {
+            long timerFiredNanos = System.nanoTime();
             DefaultFuture future = DefaultFuture.getFuture(requestID);
             if (future == null || future.isDone()) {
                 return;
@@ -490,22 +518,22 @@ public class DefaultFuture extends CompletableFuture<Object> {
             ExecutorService executor = future.getExecutor();
             if (executor != null && !executor.isShutdown()) {
                 try {
-                    executor.execute(() -> notifyTimeout(future));
+                    executor.execute(() -> notifyTimeout(future, timerFiredNanos));
                 } catch (RejectedExecutionException e) {
                     notifyExecutionError(future, e);
                     throw e;
                 }
             } else {
-                notifyTimeout(future);
+                notifyTimeout(future, timerFiredNanos);
             }
         }
 
-        private void notifyTimeout(DefaultFuture future) {
+        private void notifyTimeout(DefaultFuture future, long timerFiredNanos) {
             // create exception response.
             Response timeoutResponse = new Response(future.getId());
             // set timeout status.
             timeoutResponse.setStatus(future.isSent() ? Response.SERVER_TIMEOUT : Response.CLIENT_TIMEOUT);
-            timeoutResponse.setErrorMessage(future.getTimeoutMessage(true));
+            timeoutResponse.setErrorMessage(future.getTimeoutMessage(timerFiredNanos));
             // handle response.
             DefaultFuture.received(future.getChannel(), timeoutResponse, true);
         }

@@ -28,6 +28,7 @@ import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.time.LocalDate;
+import java.util.Date;
 import java.util.HashMap;
 import java.util.LinkedList;
 import java.util.List;
@@ -221,6 +222,18 @@ public class FastJson2SerializationTest {
             ByteArrayInputStream inputStream = new ByteArrayInputStream(bytes);
             ObjectInput objectInput = serialization.deserialize(url, inputStream);
             Assertions.assertEquals((byte) 11, objectInput.readByte());
+        }
+
+        {
+            Date date = new Date(1712345678901L);
+            ByteArrayOutputStream outputStream = new ByteArrayOutputStream();
+            ObjectOutput objectOutput = serialization.serialize(url, outputStream);
+            objectOutput.writeObject(date);
+            objectOutput.flushBuffer();
+
+            ByteArrayInputStream inputStream = new ByteArrayInputStream(outputStream.toByteArray());
+            ObjectInput objectInput = serialization.deserialize(url, inputStream);
+            Assertions.assertEquals((byte) date.getTime(), objectInput.readByte());
         }
 
         // write date, read failed
@@ -444,19 +457,18 @@ public class FastJson2SerializationTest {
             Assertions.assertThrows(IOException.class, () -> objectInput.readObject(TrustedNotSerializable.class));
         }
 
-        // write pojo, read same field failed
+        // An explicitly requested Serializable type with the same field can be read.
         {
             ByteArrayOutputStream outputStream = new ByteArrayOutputStream();
             ObjectOutput objectOutput = serialization.serialize(url, outputStream);
-            TrustedPojo trustedPojo =
-                    new TrustedPojo(ThreadLocalRandom.current().nextDouble());
-            objectOutput.writeObject(trustedPojo);
+            double data = 1.25;
+            objectOutput.writeObject(new TrustedPojo(data));
             objectOutput.flushBuffer();
 
             byte[] bytes = outputStream.toByteArray();
             ByteArrayInputStream inputStream = new ByteArrayInputStream(bytes);
             ObjectInput objectInput = serialization.deserialize(url, inputStream);
-            Assertions.assertThrows(IOException.class, () -> objectInput.readObject(TrustedPojo2.class));
+            Assertions.assertEquals(new TrustedPojo2(data), objectInput.readObject(TrustedPojo2.class));
         }
 
         // write pojo, read map failed
