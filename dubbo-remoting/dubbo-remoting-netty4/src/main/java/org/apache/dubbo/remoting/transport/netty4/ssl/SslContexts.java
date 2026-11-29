@@ -47,6 +47,13 @@ public class SslContexts {
 
     private static final ErrorTypeAwareLogger logger = LoggerFactory.getErrorTypeAwareLogger(SslContexts.class);
 
+    public static SslContext buildServerSslContext(URL url, ProviderCert providerCert) {
+        if (providerCert.getClass() != ProviderCert.class) {
+            return buildServerSslContext(providerCert);
+        }
+        return getContextCache(url).getServer(providerCert);
+    }
+
     public static SslContext buildServerSslContext(ProviderCert providerConnectionConfig) {
         SslContextBuilder sslClientContextBuilder;
         InputStream serverKeyCertChainPathStream = null;
@@ -109,7 +116,13 @@ public class SslContexts {
         if (consumerConnectionConfig == null || !consumerConnectionConfig.isTlsEnabled()) {
             return null;
         }
+        if (consumerConnectionConfig.getClass() == Cert.class && consumerConnectionConfig.getTrustCert() != null) {
+            return getContextCache(url).getClient(consumerConnectionConfig);
+        }
+        return buildClientSslContext(consumerConnectionConfig);
+    }
 
+    static SslContext buildClientSslContext(Cert consumerConnectionConfig) {
         SslContextBuilder builder = SslContextBuilder.forClient();
         InputStream clientTrustCertCollectionPath = null;
         InputStream clientCertChainFilePath = null;
@@ -153,6 +166,10 @@ public class SslContexts {
         } catch (SSLException e) {
             throw new IllegalStateException("Build SslSession failed.", e);
         }
+    }
+
+    private static TcpSslContextCache getContextCache(URL url) {
+        return url.getOrDefaultApplicationModel().getBeanFactory().getOrRegisterBean(TcpSslContextCache.class);
     }
 
     /**

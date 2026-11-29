@@ -125,7 +125,7 @@ public class SslServerTlsHandler extends ByteToMessageDecoder {
         }
 
         if (isSsl(byteBuf)) {
-            SslContext sslContext = SslContexts.buildServerSslContext(providerConnectionConfig);
+            SslContext sslContext = SslContexts.buildServerSslContext(url, providerConnectionConfig);
             enableSsl(channelHandlerContext, sslContext);
             return;
         }
