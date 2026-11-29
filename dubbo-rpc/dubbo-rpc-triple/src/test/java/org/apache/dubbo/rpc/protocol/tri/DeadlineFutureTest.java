@@ -79,6 +79,9 @@ class DeadlineFutureTest {
         TimeUnit.MILLISECONDS.sleep(20);
         AppResponse timeoutResponse = timeout.get();
         Assertions.assertTrue(timeoutResponse.getException() instanceof StatusRpcException);
+        String description = TriRpcStatus.getStatus(timeoutResponse.getException()).description;
+        Assertions.assertTrue(description.contains("timer elapsed: "));
+        Assertions.assertTrue(description.contains("timeout callback wait: "));
 
         DeadlineFuture success =
                 DeadlineFuture.newFuture(service, method, address, 1000, ImmediateEventExecutor.INSTANCE);

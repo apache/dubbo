@@ -26,6 +26,7 @@ import org.apache.dubbo.common.ssl.ProviderCert;
 import org.apache.dubbo.common.ssl.impl.SSLConfigCertProvider;
 import org.apache.dubbo.remoting.transport.netty4.ssl.RefreshingTcpSslContexts.PreparedClientCert;
 import org.apache.dubbo.remoting.transport.netty4.ssl.RefreshingTcpSslContexts.PreparedServerCert;
+import org.apache.dubbo.rpc.model.ApplicationModel;
 
 import javax.net.ssl.SSLException;
 
@@ -34,8 +35,10 @@ import java.io.InputStream;
 import java.net.SocketAddress;
 import java.security.Provider;
 import java.security.Security;
+import java.util.concurrent.Executor;
 import java.util.function.Supplier;
 
+import io.netty.buffer.ByteBufAllocator;
 import io.netty.handler.codec.http2.Http2SecurityUtil;
 import io.netty.handler.ssl.ApplicationProtocolConfig;
 import io.netty.handler.ssl.ApplicationProtocolNames;
@@ -43,6 +46,7 @@ import io.netty.handler.ssl.ClientAuth;
 import io.netty.handler.ssl.OpenSsl;
 import io.netty.handler.ssl.SslContext;
 import io.netty.handler.ssl.SslContextBuilder;
+import io.netty.handler.ssl.SslHandler;
 import io.netty.handler.ssl.SslProvider;
 import io.netty.handler.ssl.SupportedCipherSuiteFilter;
 
@@ -87,6 +91,17 @@ public class SslContexts {
             SSLConfigCertProvider provider = new SSLConfigCertProvider();
             refreshingContexts(url).server(() -> provider.getProviderConnectionConfig(url), interval);
         }
+    }
+
+    public static SslHandler newServerSslHandler(URL url, SslContext context, ByteBufAllocator allocator) {
+        ApplicationModel application = url.getOrDefaultApplicationModel();
+        Executor executor = application
+                .getBeanFactory()
+                .getOrRegisterBean(ServerTlsHandshakeExecutor.class)
+                .executor();
+        SslHandler handler = executor == null ? context.newHandler(allocator) : context.newHandler(allocator, executor);
+        handler.setHandshakeTimeoutMillis(handshakeTimeout(url));
+        return handler;
     }
 
     public static SslContext buildServerSslContext(ProviderCert providerConnectionConfig) {

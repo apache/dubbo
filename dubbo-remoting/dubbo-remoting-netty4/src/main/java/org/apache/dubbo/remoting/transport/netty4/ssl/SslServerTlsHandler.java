@@ -40,6 +40,7 @@ import static org.apache.dubbo.common.constants.LoggerCodeConstants.INTERNAL_ERR
 
 public class SslServerTlsHandler extends ByteToMessageDecoder {
     private static final ErrorTypeAwareLogger logger = LoggerFactory.getErrorTypeAwareLogger(SslServerTlsHandler.class);
+    private static final TlsHandshakeFailureLogger failures = new TlsHandshakeFailureLogger(logger);
 
     private final URL url;
 
@@ -58,12 +59,7 @@ public class SslServerTlsHandler extends ByteToMessageDecoder {
 
     @Override
     public void exceptionCaught(ChannelHandlerContext ctx, Throwable cause) throws Exception {
-        logger.error(
-                INTERNAL_ERROR,
-                "unknown error in remoting module",
-                "",
-                "TLS negotiation failed when trying to accept new connection.",
-                cause);
+        failures.log(INTERNAL_ERROR, "TLS server negotiation failed", cause);
         ctx.fireExceptionCaught(cause);
         ctx.close();
     }
@@ -80,12 +76,7 @@ public class SslServerTlsHandler extends ByteToMessageDecoder {
                 ctx.pipeline().remove(this);
                 ctx.channel().attr(SSL_SESSION_KEY).set(session);
             } else {
-                logger.error(
-                        INTERNAL_ERROR,
-                        "",
-                        "",
-                        "TLS negotiation failed when trying to accept new connection.",
-                        handshakeEvent.cause());
+                failures.log(INTERNAL_ERROR, "TLS server handshake failed", handshakeEvent.cause());
                 ctx.close();
             }
         }
@@ -142,9 +133,7 @@ public class SslServerTlsHandler extends ByteToMessageDecoder {
 
     private void enableSsl(ChannelHandlerContext ctx, SslContext sslContext) {
         ChannelPipeline p = ctx.pipeline();
-        SslHandler ssl = sslContext.newHandler(ctx.alloc());
-        ssl.setHandshakeTimeoutMillis(SslContexts.handshakeTimeout(url));
-        ctx.pipeline().addAfter(ctx.name(), null, ssl);
+        p.addAfter(ctx.name(), null, SslContexts.newServerSslHandler(url, sslContext, ctx.alloc()));
         p.addLast("unificationA", new SslServerTlsHandler(url, true));
         p.remove(this);
     }

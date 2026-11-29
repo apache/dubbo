@@ -40,6 +40,7 @@ import static org.apache.dubbo.common.constants.LoggerCodeConstants.INTERNAL_ERR
 public class SslClientTlsHandler extends ChannelInboundHandlerAdapter {
 
     private static final ErrorTypeAwareLogger logger = LoggerFactory.getErrorTypeAwareLogger(SslClientTlsHandler.class);
+    private static final TlsHandshakeFailureLogger failures = new TlsHandshakeFailureLogger(logger);
     private static final AttributeKey<SSLSession> SSL_SESSION_KEY = AttributeKey.valueOf(Constants.SSL_SESSION_KEY);
     private static final AttributeKey<Future<Channel>> HANDSHAKE =
             AttributeKey.valueOf(SslClientTlsHandler.class, "handshakeFuture");
@@ -119,12 +120,7 @@ public class SslClientTlsHandler extends ChannelInboundHandlerAdapter {
                 ctx.pipeline().remove(this);
                 ctx.channel().attr(SSL_SESSION_KEY).set(session);
             } else {
-                logger.error(
-                        INTERNAL_ERROR,
-                        "unknown error in remoting module",
-                        "",
-                        "TLS negotiation failed when connecting to remote server.",
-                        handshakeEvent.cause());
+                failures.log(INTERNAL_ERROR, "TLS client handshake failed", handshakeEvent.cause());
                 ctx.fireExceptionCaught(handshakeEvent.cause());
                 ctx.close();
             }

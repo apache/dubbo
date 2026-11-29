@@ -23,6 +23,7 @@ import org.apache.dubbo.remoting.RemotingException;
 import org.apache.dubbo.remoting.transport.AbstractClient;
 import org.apache.dubbo.remoting.transport.ChannelHandlerAdapter;
 import org.apache.dubbo.remoting.transport.netty4.ssl.SslClientTlsHandler;
+import org.apache.dubbo.remoting.transport.netty4.ssl.SslContexts;
 import org.apache.dubbo.rpc.model.ApplicationModel;
 import org.apache.dubbo.rpc.model.FrameworkModel;
 
@@ -232,9 +233,11 @@ class ClientTlsHostnameVerificationTest {
                 assertTrue(error.getMessage().contains("TLS handshake did not complete within connect.timeout"));
                 return;
             }
+            URL serverUrl = URL.valueOf("dubbo://127.0.0.1").setScopeModel(frameworkModel.newApplication());
             accepted.eventLoop()
                     .submit(() -> {
-                        accepted.pipeline().addFirst(serverContext.newHandler(accepted.alloc()));
+                        accepted.pipeline()
+                                .addFirst(SslContexts.newServerSslHandler(serverUrl, serverContext, accepted.alloc()));
                         accepted.config().setAutoRead(true);
                     })
                     .sync();

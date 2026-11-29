@@ -76,6 +76,7 @@ public class DefaultFuture extends CompletableFuture<Object> {
     private final int timeout;
 
     private final long start = System.currentTimeMillis();
+    private final long startNanos = System.nanoTime();
 
     private volatile long sent;
 
@@ -291,19 +292,22 @@ public class DefaultFuture extends CompletableFuture<Object> {
         sent = System.currentTimeMillis();
     }
 
-    private String getTimeoutMessage(boolean scan) {
+    private String getTimeoutMessage(long timerFiredNanos) {
         long nowTimestamp = System.currentTimeMillis();
+        long timerElapsed = TimeUnit.NANOSECONDS.toMillis(timerFiredNanos - startNanos);
+        long callbackWait = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - timerFiredNanos);
         return (sent > 0 && sent - start < timeout
                         ? "Waiting server-side response timeout"
                         : "Sending request timeout in client-side")
-                + (scan ? " by scan timer" : "") + ". start time: "
+                + " by scan timer. start time: "
                 + (new SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS").format(new Date(start))) + ", end time: "
                 + (new SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS").format(new Date(nowTimestamp))) + ","
                 + (sent > 0
                         ? " client elapsed: " + (sent - start) + " ms, server elapsed: " + (nowTimestamp - sent)
                         : " elapsed: " + (nowTimestamp - start))
                 + " ms, timeout: "
-                + timeout + " ms, request: " + (logger.isDebugEnabled() ? request : request.copyWithoutData())
+                + timeout + " ms, timer elapsed: " + timerElapsed + " ms, timeout callback wait: " + callbackWait
+                + " ms, request: " + (logger.isDebugEnabled() ? request : request.copyWithoutData())
                 + ", channel: " + channel.getLocalAddress()
                 + " -> " + channel.getRemoteAddress();
     }
@@ -318,6 +322,7 @@ public class DefaultFuture extends CompletableFuture<Object> {
 
         @Override
         public void run(Timeout timeout) {
+            long timerFiredNanos = System.nanoTime();
             DefaultFuture future = DefaultFuture.getFuture(requestID);
             if (future == null || future.isDone()) {
                 return;
@@ -326,22 +331,22 @@ public class DefaultFuture extends CompletableFuture<Object> {
             ExecutorService executor = future.getExecutor();
             if (executor != null && !executor.isShutdown()) {
                 try {
-                    executor.execute(() -> notifyTimeout(future));
+                    executor.execute(() -> notifyTimeout(future, timerFiredNanos));
                 } catch (RejectedExecutionException e) {
                     notifyExecutionError(future, e);
                     throw e;
                 }
             } else {
-                notifyTimeout(future);
+                notifyTimeout(future, timerFiredNanos);
             }
         }
 
-        private void notifyTimeout(DefaultFuture future) {
+        private void notifyTimeout(DefaultFuture future, long timerFiredNanos) {
             // create exception response.
             Response timeoutResponse = new Response(future.getId());
             // set timeout status.
             timeoutResponse.setStatus(future.isSent() ? Response.SERVER_TIMEOUT : Response.CLIENT_TIMEOUT);
-            timeoutResponse.setErrorMessage(future.getTimeoutMessage(true));
+            timeoutResponse.setErrorMessage(future.getTimeoutMessage(timerFiredNanos));
             // handle response.
             DefaultFuture.received(future.getChannel(), timeoutResponse, true);
         }
