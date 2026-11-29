@@ -31,15 +31,19 @@ import java.util.concurrent.TimeUnit;
 
 import io.netty.buffer.ByteBufAllocator;
 import io.netty.handler.ssl.SslContext;
+import io.netty.handler.ssl.SslHandler;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.same;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 /**
  * Verifies the executor passed to Netty for TLS delegated tasks.
@@ -61,7 +65,10 @@ class ServerTlsHandshakeExecutorTest {
             URL url = URL.valueOf("dubbo://127.0.0.1:20880").setScopeModel(application);
             SslContext sslContext = mock(SslContext.class);
             ByteBufAllocator allocator = ByteBufAllocator.DEFAULT;
-            SslContexts.newServerSslHandler(url, sslContext, allocator);
+            SslHandler handler = mock(SslHandler.class);
+            when(sslContext.newHandler(same(allocator), any(Executor.class))).thenReturn(handler);
+            assertSame(handler, SslContexts.newServerSslHandler(url, sslContext, allocator));
+            verify(handler).setHandshakeTimeoutMillis(10000);
 
             ArgumentCaptor<Executor> captured = ArgumentCaptor.forClass(Executor.class);
             verify(sslContext).newHandler(same(allocator), captured.capture());
@@ -102,13 +109,15 @@ class ServerTlsHandshakeExecutorTest {
                     .modelEnvironment()
                     .setAppExternalConfigMap(
                             Collections.singletonMap(ServerTlsHandshakeExecutor.PREFIX + "enabled", "false"));
-            URL url = URL.valueOf("dubbo://127.0.0.1:20880").setScopeModel(application);
+            URL url = URL.valueOf("dubbo://127.0.0.1:20880?ssl.handshake.timeout=1250")
+                    .setScopeModel(application);
             SslContext sslContext = mock(SslContext.class);
             ByteBufAllocator allocator = ByteBufAllocator.DEFAULT;
-
-            SslContexts.newServerSslHandler(url, sslContext, allocator);
-
+            SslHandler handler = mock(SslHandler.class);
+            when(sslContext.newHandler(allocator)).thenReturn(handler);
+            assertSame(handler, SslContexts.newServerSslHandler(url, sslContext, allocator));
             verify(sslContext).newHandler(allocator);
+            verify(handler).setHandshakeTimeoutMillis(1250);
         } finally {
             framework.destroy();
         }

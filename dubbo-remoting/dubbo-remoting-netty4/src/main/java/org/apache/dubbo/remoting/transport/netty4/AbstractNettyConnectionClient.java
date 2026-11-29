@@ -132,6 +132,10 @@ public abstract class AbstractNettyConnectionClient extends AbstractConnectionCl
 
     @Override
     protected void doConnect() throws RemotingException {
+        doConnect(System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(getConnectTimeout()));
+    }
+
+    protected final void doConnect(long deadline) throws RemotingException {
         if (!isReconnecting.compareAndSet(false, true)) {
             return;
         }
@@ -163,7 +167,8 @@ public abstract class AbstractNettyConnectionClient extends AbstractConnectionCl
         }
         connectPromise.addListener(connectionListener);
 
-        boolean ret = connectingPromise.awaitUninterruptibly(getConnectTimeout(), TimeUnit.MILLISECONDS);
+        boolean ret =
+                connectingPromise.awaitUninterruptibly(TlsConnectBudget.remaining(deadline), TimeUnit.NANOSECONDS);
         // destroy connectingPromise after used
         synchronized (this) {
             connectingPromiseRef.set(null);
@@ -250,6 +255,7 @@ public abstract class AbstractNettyConnectionClient extends AbstractConnectionCl
         }
         failedAttempts.set(0);
         states.update(State.READY);
+        connectedPromise.trySuccess(null);
     }
 
     protected boolean readyOnConnected() {
@@ -302,8 +308,6 @@ public abstract class AbstractNettyConnectionClient extends AbstractConnectionCl
 
         nettyChannel.attr(CONNECTION).set(this);
 
-        // Notify the connection is available.
-        connectedPromise.trySuccess(null);
         if (readyOnConnected()) connectionReady();
 
         if (logger.isDebugEnabled()) {

@@ -20,7 +20,6 @@ import org.apache.dubbo.common.URL;
 import org.apache.dubbo.common.logger.ErrorTypeAwareLogger;
 import org.apache.dubbo.common.logger.LoggerFactory;
 import org.apache.dubbo.common.ssl.AuthPolicy;
-import org.apache.dubbo.common.ssl.CertManager;
 import org.apache.dubbo.common.ssl.ProviderCert;
 import org.apache.dubbo.remoting.Constants;
 
@@ -96,9 +95,7 @@ public class SslServerTlsHandler extends ByteToMessageDecoder {
             return;
         }
 
-        CertManager certManager =
-                url.getOrDefaultFrameworkModel().getBeanFactory().getBean(CertManager.class);
-        ProviderCert providerConnectionConfig = certManager.getProviderConnectionConfig(
+        ProviderCert providerConnectionConfig = SslContexts.getServerCertificate(
                 url, channelHandlerContext.channel().remoteAddress());
 
         if (providerConnectionConfig == null) {
@@ -116,7 +113,7 @@ public class SslServerTlsHandler extends ByteToMessageDecoder {
         }
 
         if (isSsl(byteBuf)) {
-            SslContext sslContext = SslContexts.buildServerSslContext(providerConnectionConfig);
+            SslContext sslContext = SslContexts.buildServerSslContext(url, providerConnectionConfig);
             enableSsl(channelHandlerContext, sslContext);
             return;
         }

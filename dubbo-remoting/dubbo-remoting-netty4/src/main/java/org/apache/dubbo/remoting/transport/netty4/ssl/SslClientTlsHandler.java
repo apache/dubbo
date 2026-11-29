@@ -26,12 +26,14 @@ import javax.net.ssl.SSLSession;
 
 import java.net.InetSocketAddress;
 
+import io.netty.channel.Channel;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelInboundHandlerAdapter;
 import io.netty.handler.ssl.SslContext;
 import io.netty.handler.ssl.SslHandler;
 import io.netty.handler.ssl.SslHandshakeCompletionEvent;
 import io.netty.util.AttributeKey;
+import io.netty.util.concurrent.Future;
 
 import static org.apache.dubbo.common.constants.LoggerCodeConstants.INTERNAL_ERROR;
 
@@ -40,13 +42,19 @@ public class SslClientTlsHandler extends ChannelInboundHandlerAdapter {
     private static final ErrorTypeAwareLogger logger = LoggerFactory.getErrorTypeAwareLogger(SslClientTlsHandler.class);
     private static final TlsHandshakeFailureLogger failures = new TlsHandshakeFailureLogger(logger);
     private static final AttributeKey<SSLSession> SSL_SESSION_KEY = AttributeKey.valueOf(Constants.SSL_SESSION_KEY);
+    private static final AttributeKey<Future<Channel>> HANDSHAKE =
+            AttributeKey.valueOf(SslClientTlsHandler.class, "handshakeFuture");
     private final SslContext sslContext;
     private final InetSocketAddress peerAddress;
     private final String serverName;
+    private final int handshakeTimeout;
 
     public SslClientTlsHandler(URL url) {
-        this(SslContexts.buildClientSslContext(url), url.toInetSocketAddress(), (String)
-                url.getAttribute("ssl.server-name"));
+        this(
+                SslContexts.buildClientSslContext(url),
+                url.toInetSocketAddress(),
+                (String) url.getAttribute("ssl.server-name"),
+                SslContexts.handshakeTimeout(url));
     }
 
     public SslClientTlsHandler(SslContext sslContext) {
@@ -58,9 +66,23 @@ public class SslClientTlsHandler extends ChannelInboundHandlerAdapter {
     }
 
     public SslClientTlsHandler(SslContext sslContext, InetSocketAddress peerAddress, String serverName) {
+        this(sslContext, peerAddress, serverName, 10000);
+    }
+
+    public static SslClientTlsHandler forUrl(SslContext sslContext, InetSocketAddress peerAddress, URL url) {
+        return new SslClientTlsHandler(
+                sslContext,
+                peerAddress,
+                (String) url.getAttribute("ssl.server-name"),
+                SslContexts.handshakeTimeout(url));
+    }
+
+    private SslClientTlsHandler(
+            SslContext sslContext, InetSocketAddress peerAddress, String serverName, int handshakeTimeout) {
         this.sslContext = sslContext;
         this.peerAddress = peerAddress;
         this.serverName = serverName;
+        this.handshakeTimeout = handshakeTimeout;
     }
 
     @Override
@@ -72,7 +94,19 @@ public class SslClientTlsHandler extends ChannelInboundHandlerAdapter {
         SSLEngine sslEngine = peerHost == null
                 ? sslContext.newEngine(ctx.alloc())
                 : sslContext.newEngine(ctx.alloc(), peerHost, peerAddress == null ? -1 : peerAddress.getPort());
-        ctx.pipeline().addAfter(ctx.name(), null, new SslHandler(sslEngine, false));
+        SslHandler handler = new SslHandler(sslEngine, false);
+        handler.setHandshakeTimeoutMillis(handshakeTimeout);
+        ctx.channel().attr(HANDSHAKE).set(handler.handshakeFuture());
+        ctx.pipeline().addAfter(ctx.name(), null, handler);
+    }
+
+    public static Future<Channel> handshakeFuture(Channel channel) {
+        Future<Channel> handshake = channel.attr(HANDSHAKE).get();
+        if (handshake != null) {
+            return handshake;
+        }
+        SslHandler handler = channel.pipeline().get(SslHandler.class);
+        return handler == null ? null : handler.handshakeFuture();
     }
 
     @Override
