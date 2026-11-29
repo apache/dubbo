@@ -32,6 +32,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Disabled;
@@ -43,6 +44,26 @@ class DefaultFutureTest {
     private static final Logger logger = LoggerFactory.getLogger(DefaultFutureTest.class);
 
     private static final AtomicInteger index = new AtomicInteger();
+
+    @Test
+    void lateResponseTrackingIsOneShotAndBounded() {
+        AtomicLong clock = new AtomicLong();
+        DefaultFuture.RecentTimeouts recent = new DefaultFuture.RecentTimeouts(clock::get);
+        recent.record(1);
+        clock.set(TimeUnit.MILLISECONDS.toNanos(32));
+        Assertions.assertEquals(32, recent.takeElapsedMillis(1));
+        Assertions.assertEquals(-1, recent.takeElapsedMillis(1));
+
+        recent.record(2);
+        clock.addAndGet(TimeUnit.SECONDS.toNanos(30));
+        Assertions.assertEquals(-1, recent.takeElapsedMillis(2));
+
+        for (int i = 0; i <= DefaultFuture.RecentTimeouts.CAPACITY; i++) {
+            recent.record(i);
+        }
+        Assertions.assertEquals(-1, recent.takeElapsedMillis(0));
+        Assertions.assertEquals(0, recent.takeElapsedMillis(DefaultFuture.RecentTimeouts.CAPACITY));
+    }
 
     @Test
     void newFuture() {
