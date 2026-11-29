@@ -353,6 +353,7 @@ public interface CommonConstants {
      * Backup tag of a provider, comma-separated multiple values allowed.
      * Used by {@code TagStateRouter} as a fallback when no provider's
      * {@link #TAG_KEY} matches the requested tag.
+     * If no valid invoker is found in dubbo.tag, it will unconditionally search in dubbo.backup.tag.
      */
     String BACKUP_TAG_KEY = "dubbo.backup.tag";
 
