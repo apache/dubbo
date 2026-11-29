@@ -223,6 +223,7 @@ public class ServiceDiscoveryRegistryDirectory<T> extends DynamicDirectory<T> {
         if (isDestroyed()) {
             return;
         }
+        diagnostics.received(instanceUrls, "application");
         // Set the context of the address notification thread.
         RpcServiceContext.getServiceContext().setConsumerUrl(getConsumerUrl());
 
@@ -360,6 +361,7 @@ public class ServiceDiscoveryRegistryDirectory<T> extends DynamicDirectory<T> {
         } else {
             this.forbidden = false; // Allow accessing
             if (CollectionUtils.isEmpty(invokerUrls)) {
+                diagnostics.rejected("EMPTY_PROTECTION", 0);
                 logger.warn(
                         PROTOCOL_UNSUPPORTED,
                         "",
@@ -392,11 +394,14 @@ public class ServiceDiscoveryRegistryDirectory<T> extends DynamicDirectory<T> {
                         new LinkedHashMap<>(Math.round(1 + localUrlInvokerMap.size() / DEFAULT_HASHMAP_LOAD_FACTOR));
                 localUrlInvokerMap.forEach(oldUrlInvokerMap::put);
             }
+            long conversionStarted = System.nanoTime();
             Map<ProtocolServiceKeyWithAddress, Invoker<T>> newUrlInvokerMap =
                     toInvokers(oldUrlInvokerMap, invokerUrls); // Translate url list to Invoker map
+            diagnostics.converted(invokerUrls.size(), newUrlInvokerMap.size(), conversionStarted);
             logger.info(String.format("Refreshed invoker size %s from registry %s", newUrlInvokerMap.size(), this));
 
             if (CollectionUtils.isEmptyMap(newUrlInvokerMap)) {
+                diagnostics.rejected("NO_INVOKER_CREATED", invokerUrls.size());
                 logger.error(
                         PROTOCOL_UNSUPPORTED,
                         "",

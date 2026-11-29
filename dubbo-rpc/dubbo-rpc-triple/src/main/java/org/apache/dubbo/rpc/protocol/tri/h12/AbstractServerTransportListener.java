@@ -19,6 +19,7 @@ package org.apache.dubbo.rpc.protocol.tri.h12;
 import org.apache.dubbo.common.URL;
 import org.apache.dubbo.common.constants.CommonConstants;
 import org.apache.dubbo.common.constants.LoggerCodeConstants;
+import org.apache.dubbo.common.diagnostics.DiagnosticSpan;
 import org.apache.dubbo.common.logger.FluentLogger;
 import org.apache.dubbo.common.threadpool.manager.ExecutorRepository;
 import org.apache.dubbo.common.threadpool.serial.SerializingExecutor;
@@ -34,6 +35,7 @@ import org.apache.dubbo.remoting.http12.message.MethodMetadata;
 import org.apache.dubbo.rpc.HeaderFilter;
 import org.apache.dubbo.rpc.Invoker;
 import org.apache.dubbo.rpc.RpcInvocation;
+import org.apache.dubbo.rpc.diagnostics.RpcDiagnostics;
 import org.apache.dubbo.rpc.model.FrameworkModel;
 import org.apache.dubbo.rpc.model.MethodDescriptor;
 import org.apache.dubbo.rpc.protocol.tri.DescriptorUtils;
@@ -42,6 +44,7 @@ import org.apache.dubbo.rpc.protocol.tri.RpcInvocationBuildContext;
 import org.apache.dubbo.rpc.protocol.tri.TripleConstants;
 import org.apache.dubbo.rpc.protocol.tri.TripleHeaderEnum;
 import org.apache.dubbo.rpc.protocol.tri.TripleProtocol;
+import org.apache.dubbo.rpc.protocol.tri.h12.grpc.GrpcCompositeCodec;
 import org.apache.dubbo.rpc.protocol.tri.route.DefaultRequestRouter;
 import org.apache.dubbo.rpc.protocol.tri.route.RequestRouter;
 import org.apache.dubbo.rpc.protocol.tri.stream.StreamUtils;
@@ -67,6 +70,9 @@ public abstract class AbstractServerTransportListener<HEADER extends RequestMeta
     private Executor executor;
     private HEADER httpMetadata;
     private RpcInvocationBuildContext context;
+    private long receivedNanos;
+    private long dispatchedNanos;
+    private DiagnosticSpan diagnosticSpan;
     private HttpMessageListener httpMessageListener;
 
     protected AbstractServerTransportListener(FrameworkModel frameworkModel, URL url, HttpChannel httpChannel) {
@@ -79,6 +85,7 @@ public abstract class AbstractServerTransportListener<HEADER extends RequestMeta
 
     @Override
     public final void onMetadata(HEADER metadata) {
+        receivedNanos = System.nanoTime();
         httpMetadata = metadata;
         exceptionCustomizerWrapper.setMetadata(metadata);
 
@@ -104,6 +111,7 @@ public abstract class AbstractServerTransportListener<HEADER extends RequestMeta
         }
 
         executor.execute(() -> {
+            dispatchedNanos = System.nanoTime();
             try {
                 onPrepareMetadata(metadata);
                 setHttpMessageListener(buildHttpMessageListener());
@@ -149,6 +157,12 @@ public abstract class AbstractServerTransportListener<HEADER extends RequestMeta
     }
 
     protected void onMetadataError(HEADER metadata, Throwable throwable) {
+        DiagnosticSpan.observe(
+                diagnosticSpan,
+                "provider.prepare",
+                "failure",
+                RpcDiagnostics.reason(throwable),
+                RpcDiagnostics.fields("exceptionType", throwable.getClass().getName(), "protocol", "tri"));
         initializeAltSvc(url);
         onError(throwable);
     }
@@ -290,6 +304,14 @@ public abstract class AbstractServerTransportListener<HEADER extends RequestMeta
         inv.setTargetServiceUniqueName(url.getServiceKey());
         inv.setReturnTypes(methodDescriptor.getReturnTypes());
         inv.setObjectAttachments(StreamUtils.toAttachments(httpMetadata.headers()));
+        inv.put(DiagnosticSpan.QUEUE_NANOS, Math.max(0, dispatchedNanos - receivedNanos));
+        diagnosticSpan = RpcDiagnostics.prepareProvider(url, inv);
+        if (context.getHttpMessageDecoder() instanceof GrpcCompositeCodec) {
+            ((GrpcCompositeCodec) context.getHttpMessageDecoder()).setDiagnosticSpan(diagnosticSpan);
+        }
+        if (context.getHttpMessageEncoder() instanceof GrpcCompositeCodec) {
+            ((GrpcCompositeCodec) context.getHttpMessageEncoder()).setDiagnosticSpan(diagnosticSpan);
+        }
         inv.put(TripleConstants.REMOTE_ADDRESS_KEY, httpChannel.remoteAddress());
         inv.getAttributes().putAll(context.getAttributes());
         String consumerAppName = httpMetadata.header(TripleHeaderEnum.CONSUMER_APP_NAME_KEY.getKey());

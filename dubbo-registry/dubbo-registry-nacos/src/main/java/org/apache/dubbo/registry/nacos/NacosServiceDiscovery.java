@@ -18,6 +18,7 @@ package org.apache.dubbo.registry.nacos;
 
 import org.apache.dubbo.common.URL;
 import org.apache.dubbo.common.config.ConfigurationUtils;
+import org.apache.dubbo.common.diagnostics.RegistryPushTrace;
 import org.apache.dubbo.common.function.ThrowableFunction;
 import org.apache.dubbo.common.logger.ErrorTypeAwareLogger;
 import org.apache.dubbo.common.logger.LoggerFactory;
@@ -239,9 +240,13 @@ public class NacosServiceDiscovery extends AbstractServiceDiscovery {
 
     private void handleEvent(NamingEvent event, ServiceInstancesChangedListener listener) {
         String serviceName = event.getServiceName();
-        List<ServiceInstance> serviceInstances = event.getInstances().stream()
-                .map((i) -> NacosNamingServiceUtils.toServiceInstance(registryURL, i))
-                .collect(Collectors.toList());
-        listener.onEvent(new ServiceInstancesChangedEvent(serviceName, serviceInstances));
+        RegistryPushTrace trace = RegistryPushTrace.start(
+                registryURL, "application", event.getInstances().size());
+        RegistryPushTrace.run(trace, () -> {
+            List<ServiceInstance> serviceInstances = event.getInstances().stream()
+                    .map((i) -> NacosNamingServiceUtils.toServiceInstance(registryURL, i))
+                    .collect(Collectors.toList());
+            listener.onEvent(new ServiceInstancesChangedEvent(serviceName, serviceInstances));
+        });
     }
 }

@@ -16,6 +16,7 @@
  */
 package org.apache.dubbo.remoting.exchange.support;
 
+import org.apache.dubbo.common.diagnostics.DiagnosticSpan;
 import org.apache.dubbo.common.logger.ErrorTypeAwareLogger;
 import org.apache.dubbo.common.logger.LoggerFactory;
 import org.apache.dubbo.common.resource.GlobalResourceInitializer;
@@ -33,7 +34,10 @@ import org.apache.dubbo.remoting.exchange.Request;
 import org.apache.dubbo.remoting.exchange.Response;
 
 import java.text.SimpleDateFormat;
+import java.util.Collections;
 import java.util.Date;
+import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
@@ -78,6 +82,12 @@ public class DefaultFuture extends CompletableFuture<Object> {
     private final long start = System.currentTimeMillis();
 
     private volatile long sent;
+    private final long startNanos = System.nanoTime();
+    private volatile long sentNanos;
+    private volatile boolean cancelledByCaller;
+    private static final Map<Long, RecentRequest> RECENT_FAILURES = new LinkedHashMap<>();
+    private static boolean recentPurgeScheduled;
+    private static long recentGeneration;
 
     private Timeout timeoutCheckTask;
 
@@ -99,6 +109,7 @@ public class DefaultFuture extends CompletableFuture<Object> {
         // put into waiting map.
         FUTURES.put(id, this);
         CHANNELS.put(id, channel);
+        observe("transport.wait", "pending", "", false);
     }
 
     /**
@@ -112,6 +123,11 @@ public class DefaultFuture extends CompletableFuture<Object> {
     public static void destroy() {
         TIME_OUT_TIMER.remove(Timer::stop);
         FUTURES.clear();
+        synchronized (RECENT_FAILURES) {
+            RECENT_FAILURES.clear();
+            recentPurgeScheduled = false;
+            recentGeneration++;
+        }
         CHANNELS.clear();
     }
 
@@ -204,11 +220,22 @@ public class DefaultFuture extends CompletableFuture<Object> {
                 Timeout t = future.timeoutCheckTask;
                 if (!timeout) {
                     // decrease Time
-                    t.cancel();
+                    if (t != null) {
+                        t.cancel();
+                    }
                 }
                 future.doReceived(response);
                 shutdownExecutorIfNeeded(future);
             } else {
+                DiagnosticSpan span = takeRecent(response.getId());
+                if (span != null) {
+                    DiagnosticSpan.observe(
+                            span,
+                            "transport.lateResponse",
+                            "failure",
+                            "LATE_RESPONSE",
+                            Collections.singletonMap("requestId", response.getId()));
+                }
                 logger.warn(
                         PROTOCOL_TIMEOUT_SERVER,
                         "",
@@ -229,18 +256,28 @@ public class DefaultFuture extends CompletableFuture<Object> {
 
     @Override
     public boolean cancel(boolean mayInterruptIfRunning) {
+        if (!FUTURES.remove(id, this)) {
+            return false;
+        }
+        cancelledByCaller = true;
+        observe("transport.cancel", "failure", "CANCELLED", true);
+        rememberFailure();
         Response errorResult = new Response(id);
         errorResult.setStatus(Response.CLIENT_ERROR);
         errorResult.setErrorMessage("request future has been canceled.");
         this.doReceived(errorResult);
-        DefaultFuture future = FUTURES.remove(id);
-        shutdownExecutorIfNeeded(future);
+        shutdownExecutorIfNeeded(this);
         CHANNELS.remove(id);
-        timeoutCheckTask.cancel();
+        if (timeoutCheckTask != null) {
+            timeoutCheckTask.cancel();
+        }
         return true;
     }
 
     private static void shutdownExecutorIfNeeded(DefaultFuture future) {
+        if (future == null) {
+            return;
+        }
         ExecutorService executor = future.getExecutor();
         if (executor instanceof ThreadlessExecutor && !executor.isShutdown()) {
             executor.shutdownNow();
@@ -254,6 +291,19 @@ public class DefaultFuture extends CompletableFuture<Object> {
     private void doReceived(Response res) {
         if (res == null) {
             throw new IllegalStateException("response cannot be null");
+        }
+        if (res.getStatus() == Response.CLIENT_TIMEOUT || res.getStatus() == Response.SERVER_TIMEOUT) {
+            observe("transport.timeout", "failure", isSent() ? "RESPONSE_WAIT_TIMEOUT" : "SEND_TIMEOUT", true);
+            rememberFailure();
+        } else if (res.getStatus() == Response.CHANNEL_INACTIVE) {
+            observe("transport.disconnect", "failure", "CHANNEL_INACTIVE", true);
+            rememberFailure();
+        } else if (!cancelledByCaller) {
+            observe(
+                    "transport.received",
+                    res.getStatus() == Response.OK ? "success" : "failure",
+                    res.getStatus() == Response.OK ? "" : "REMOTE_ERROR",
+                    true);
         }
         if (res.getStatus() == Response.OK) {
             this.complete(res.getResult());
@@ -289,18 +339,132 @@ public class DefaultFuture extends CompletableFuture<Object> {
 
     private void doSent() {
         sent = System.currentTimeMillis();
+        sentNanos = System.nanoTime();
+        observe("transport.sent", "success", "", false);
+    }
+
+    private void observe(String stage, String outcome, String reason, boolean elapsed) {
+        DiagnosticSpan span = request.getDiagnosticSpan();
+        if (span == null) {
+            return;
+        }
+        Map<String, Object> details = new LinkedHashMap<>();
+        details.put("requestId", id);
+        details.put("timeoutMillis", timeout);
+        details.put("sent", sentNanos != 0);
+        details.put("serverExecutionObserved", false);
+        if (elapsed) {
+            long now = System.nanoTime();
+            details.put("elapsedMillis", TimeUnit.NANOSECONDS.toMillis(now - startNanos));
+            details.put("sendMillis", sentNanos == 0 ? 0 : TimeUnit.NANOSECONDS.toMillis(sentNanos - startNanos));
+            details.put("responseWaitMillis", sentNanos == 0 ? 0 : TimeUnit.NANOSECONDS.toMillis(now - sentNanos));
+        }
+        DiagnosticSpan.observe(span, stage, outcome, reason, details);
+    }
+
+    private void rememberFailure() {
+        DiagnosticSpan span = request.getDiagnosticSpan();
+        if (span == null) {
+            return;
+        }
+        synchronized (RECENT_FAILURES) {
+            purgeRecent();
+            RECENT_FAILURES.remove(id);
+            RECENT_FAILURES.put(id, new RecentRequest(span));
+            if (!recentPurgeScheduled) {
+                try {
+                    TIME_OUT_TIMER.get().newTimeout(new RecentPurgeTask(recentGeneration), 1, TimeUnit.MINUTES);
+                    recentPurgeScheduled = true;
+                } catch (RuntimeException ignored) {
+                    /* Timer shutdown must not change the RPC failure. */
+                }
+            }
+            if (RECENT_FAILURES.size() > 1024) {
+                Iterator<Long> ids = RECENT_FAILURES.keySet().iterator();
+                ids.next();
+                ids.remove();
+            }
+        }
+    }
+
+    public static DiagnosticSpan findDiagnosticSpan(long id) {
+        DefaultFuture future = FUTURES.get(id);
+        if (future != null) {
+            return future.request.getDiagnosticSpan();
+        }
+        synchronized (RECENT_FAILURES) {
+            purgeRecent();
+            RecentRequest recent = RECENT_FAILURES.get(id);
+            return recent == null ? null : recent.span;
+        }
+    }
+
+    private static DiagnosticSpan takeRecent(long id) {
+        synchronized (RECENT_FAILURES) {
+            purgeRecent();
+            RecentRequest recent = RECENT_FAILURES.remove(id);
+            return recent == null ? null : recent.span;
+        }
+    }
+
+    private static void purgeRecent() {
+        long now = System.nanoTime();
+        Iterator<RecentRequest> iterator = RECENT_FAILURES.values().iterator();
+        while (iterator.hasNext()) {
+            if (now - iterator.next().created < TimeUnit.MINUTES.toNanos(2)) {
+                break;
+            }
+            iterator.remove();
+        }
+    }
+
+    private static final class RecentPurgeTask implements TimerTask {
+        private final long generation;
+
+        private RecentPurgeTask(long generation) {
+            this.generation = generation;
+        }
+
+        @Override
+        public void run(Timeout timeout) {
+            synchronized (RECENT_FAILURES) {
+                if (generation != recentGeneration) {
+                    return;
+                }
+                purgeRecent();
+                if (RECENT_FAILURES.isEmpty() || timeout.timer().isStop()) {
+                    recentPurgeScheduled = false;
+                } else {
+                    try {
+                        timeout.timer().newTimeout(this, 1, TimeUnit.MINUTES);
+                    } catch (RuntimeException ignored) {
+                        recentPurgeScheduled = false;
+                    }
+                }
+            }
+        }
+    }
+
+    private static final class RecentRequest {
+        private final DiagnosticSpan span;
+        private final long created = System.nanoTime();
+
+        private RecentRequest(DiagnosticSpan span) {
+            this.span = span;
+        }
     }
 
     private String getTimeoutMessage(boolean scan) {
         long nowTimestamp = System.currentTimeMillis();
         return (sent > 0 && sent - start < timeout
-                        ? "Waiting server-side response timeout"
+                        ? "Waiting for response timeout after request was sent"
                         : "Sending request timeout in client-side")
                 + (scan ? " by scan timer" : "") + ". start time: "
                 + (new SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS").format(new Date(start))) + ", end time: "
                 + (new SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS").format(new Date(nowTimestamp))) + ","
                 + (sent > 0
-                        ? " client elapsed: " + (sent - start) + " ms, server elapsed: " + (nowTimestamp - sent)
+                        ? " client elapsed: " + (sent - start) + " ms, response wait elapsed (client observed): "
+                                + (nowTimestamp - sent)
                         : " elapsed: " + (nowTimestamp - start))
                 + " ms, timeout: "
                 + timeout + " ms, request: " + (logger.isDebugEnabled() ? request : request.copyWithoutData())

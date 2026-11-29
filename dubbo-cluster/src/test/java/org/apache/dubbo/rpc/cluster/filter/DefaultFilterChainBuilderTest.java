@@ -20,6 +20,7 @@ import org.apache.dubbo.common.URL;
 import org.apache.dubbo.rpc.Invocation;
 import org.apache.dubbo.rpc.Invoker;
 import org.apache.dubbo.rpc.Result;
+import org.apache.dubbo.rpc.diagnostics.DiagnosticInvoker;
 import org.apache.dubbo.rpc.model.ApplicationModel;
 import org.apache.dubbo.rpc.protocol.AbstractInvoker;
 
@@ -65,7 +66,7 @@ class DefaultFilterChainBuilderTest {
                 };
         invokerAfterBuild =
                 defaultFilterChainBuilder.buildInvokerChain(invokerWithFilter, REFERENCE_FILTER_KEY, CONSUMER);
-        Assertions.assertTrue(invokerAfterBuild instanceof FilterChainBuilder.CallbackRegistrationInvoker);
+        Assertions.assertTrue(invokerAfterBuild instanceof DiagnosticInvoker);
     }
 
     @Test
@@ -102,6 +103,6 @@ class DefaultFilterChainBuilderTest {
                 };
         invokerAfterBuild =
                 defaultFilterChainBuilder.buildInvokerChain(invokerWithFilter, REFERENCE_FILTER_KEY, CONSUMER);
-        Assertions.assertTrue(invokerAfterBuild instanceof FilterChainBuilder.CallbackRegistrationInvoker);
+        Assertions.assertTrue(invokerAfterBuild instanceof DiagnosticInvoker);
     }
 }

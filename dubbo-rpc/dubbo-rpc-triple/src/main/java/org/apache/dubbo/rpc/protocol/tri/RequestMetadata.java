@@ -16,6 +16,7 @@
  */
 package org.apache.dubbo.rpc.protocol.tri;
 
+import org.apache.dubbo.common.diagnostics.DiagnosticSpan;
 import org.apache.dubbo.remoting.http12.HttpHeaderNames;
 import org.apache.dubbo.remoting.http12.message.MediaType;
 import org.apache.dubbo.rpc.CancellationContext;
@@ -35,6 +36,7 @@ import io.netty.util.AsciiString;
 
 public class RequestMetadata {
 
+    public transient DiagnosticSpan diagnosticSpan;
     public AsciiString scheme;
     public String application;
     public String service;

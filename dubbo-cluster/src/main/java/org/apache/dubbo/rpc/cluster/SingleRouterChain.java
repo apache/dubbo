@@ -32,6 +32,7 @@ import org.apache.dubbo.rpc.cluster.router.RouterSnapshotSwitcher;
 import org.apache.dubbo.rpc.cluster.router.state.BitList;
 import org.apache.dubbo.rpc.cluster.router.state.StateRouter;
 import org.apache.dubbo.rpc.cluster.router.state.TailStateRouter;
+import org.apache.dubbo.rpc.diagnostics.RpcDiagnostics;
 
 import java.util.ArrayList;
 import java.util.Collections;
@@ -176,8 +177,16 @@ public class SingleRouterChain<T> {
         // 2. route common router
         for (Router router : routers) {
             // Copy resultInvokers to a arrayList. BitList not support
+            int inputSize = commonRouterResult.size();
             RouterResult<Invoker<T>> routeResult = router.route(commonRouterResult, url, invocation, false);
             commonRouterResult = routeResult.getResult();
+            RpcDiagnostics.route(
+                    invocation,
+                    router.getClass().getSimpleName(),
+                    inputSize,
+                    commonRouterResult.size(),
+                    router.isForce(),
+                    router.isRuntime());
             if (CollectionUtils.isEmpty(commonRouterResult) && shouldFailFast) {
                 printRouterSnapshot(url, availableInvokers, invocation);
                 return BitList.emptyList();
@@ -202,7 +211,14 @@ public class SingleRouterChain<T> {
      */
     private void printRouterSnapshot(URL url, BitList<Invoker<T>> availableInvokers, Invocation invocation) {
         if (logger.isWarnEnabled()) {
-            logRouterSnapshot(url, invocation, buildRouterSnapshot(url, availableInvokers, invocation));
+            RpcDiagnostics.Call call = RpcDiagnostics.call(invocation);
+            String message = "No provider available after route for service " + url.getServiceKey()
+                    + ". Input invokers: " + availableInvokers.size() + ". "
+                    + (call == null ? "No call diagnostics available." : call.routeSummary());
+            if (routerSnapshotSwitcher.isEnable()) {
+                routerSnapshotSwitcher.setSnapshot(message);
+            }
+            logger.warn(CLUSTER_NO_VALID_PROVIDER, "No provider available after route for the service", "", message);
         }
     }
 
@@ -247,6 +263,13 @@ public class SingleRouterChain<T> {
             List<Invoker<T>> routeResult = routeStateResult.getResult();
             String routerMessage = routeStateResult.getMessage();
 
+            RpcDiagnostics.route(
+                    invocation,
+                    router.getClass().getSimpleName(),
+                    inputInvokers.size(),
+                    routeResult.size(),
+                    router.isForce(),
+                    router.isRuntime());
             currentNode.setNodeOutputInvokers(routeResult);
             currentNode.setRouterMessage(routerMessage);
 

@@ -17,6 +17,7 @@
 package org.apache.dubbo.registry.nacos;
 
 import org.apache.dubbo.common.URL;
+import org.apache.dubbo.common.diagnostics.RegistryPushTrace;
 import org.apache.dubbo.common.utils.NetUtils;
 import org.apache.dubbo.config.ApplicationConfig;
 import org.apache.dubbo.registry.client.DefaultServiceInstance;
@@ -28,11 +29,14 @@ import org.apache.dubbo.rpc.model.ScopeModelUtil;
 
 import java.lang.reflect.Field;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.LinkedList;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicReference;
 
 import com.alibaba.nacos.api.exception.NacosException;
+import com.alibaba.nacos.api.naming.listener.NamingEvent;
 import com.alibaba.nacos.api.naming.pojo.Instance;
 import com.alibaba.nacos.api.naming.pojo.ListView;
 import org.junit.jupiter.api.AfterAll;
@@ -45,6 +49,8 @@ import org.mockito.internal.util.collections.Sets;
 
 import static com.alibaba.nacos.api.common.Constants.DEFAULT_GROUP;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
@@ -210,5 +216,22 @@ class NacosServiceDiscoveryTest {
         nacosServiceDiscovery.unregister();
 
         assertTrue(serviceInstances.isEmpty());
+    }
+
+    @Test
+    void namesTheNacosPushBeforeDispatchingAnApplicationEvent() {
+        AtomicReference<RegistryPushTrace> trace = new AtomicReference<>();
+        NacosServiceDiscovery.NacosEventListener callback = nacosServiceDiscovery.new NacosEventListener();
+        callback.addListener(new ServiceInstancesChangedListener(Sets.newSet(SERVICE_NAME), nacosServiceDiscovery) {
+            @Override
+            public void onEvent(ServiceInstancesChangedEvent event) {
+                trace.set(RegistryPushTrace.current());
+            }
+        });
+
+        callback.onEvent(new NamingEvent(SERVICE_NAME, Collections.emptyList()));
+
+        assertNotNull(trace.get());
+        assertNull(RegistryPushTrace.current());
     }
 }
