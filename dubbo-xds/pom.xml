@@ -27,6 +27,7 @@
   <description>Native Istio xDS integration with the pilot-agent deployment contract</description>
   <properties>
     <skip_maven_deploy>false</skip_maven_deploy>
+    <test.maxMetaspaceSize>256m</test.maxMetaspaceSize>
   </properties>
   <dependencies>
     <dependency>
