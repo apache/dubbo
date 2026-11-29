@@ -179,7 +179,9 @@ public class TripleClientCall implements ClientCall, ClientStream.Listener {
                                 ? "CANCELLED"
                                 : RpcDiagnostics.reason(status.asException()),
                 RpcDiagnostics.fields("status", status.code));
-        if (requestMetadata != null && requestMetadata.method.getRpcType() != MethodDescriptor.RpcType.UNARY) {
+        if (requestMetadata != null
+                && requestMetadata.method != null
+                && requestMetadata.method.getRpcType() != MethodDescriptor.RpcType.UNARY) {
             RpcDiagnostics.streamCompleted(requestMetadata.diagnosticSpan, status.isOk() ? null : status.asException());
         }
         try {
