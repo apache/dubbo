@@ -24,10 +24,13 @@ import org.apache.dubbo.qos.command.impl.DisableDetailProfiler;
 import org.apache.dubbo.qos.command.impl.DisableRouterSnapshot;
 import org.apache.dubbo.qos.command.impl.DisableSimpleProfiler;
 import org.apache.dubbo.qos.command.impl.EnableDetailProfiler;
+import org.apache.dubbo.qos.command.impl.EnableDiagnostics;
 import org.apache.dubbo.qos.command.impl.EnableRouterSnapshot;
 import org.apache.dubbo.qos.command.impl.EnableSimpleProfiler;
+import org.apache.dubbo.qos.command.impl.ExportDiagnostics;
 import org.apache.dubbo.qos.command.impl.GetAddress;
 import org.apache.dubbo.qos.command.impl.GetConfig;
+import org.apache.dubbo.qos.command.impl.GetDiagnostics;
 import org.apache.dubbo.qos.command.impl.GetEnabledRouterSnapshot;
 import org.apache.dubbo.qos.command.impl.GetOpenAPI;
 import org.apache.dubbo.qos.command.impl.GetRecentRouterSnapshot;
@@ -131,6 +134,9 @@ class CommandHelperTest {
         expectedClasses.add(GracefulShutdown.class);
         expectedClasses.add(DefaultMetricsReporterCmd.class);
         expectedClasses.add(GetOpenAPI.class);
+        expectedClasses.add(EnableDiagnostics.class);
+        expectedClasses.add(ExportDiagnostics.class);
+        expectedClasses.add(GetDiagnostics.class);
         assertThat(classes, containsInAnyOrder(expectedClasses.toArray(new Class<?>[0])));
     }
 
