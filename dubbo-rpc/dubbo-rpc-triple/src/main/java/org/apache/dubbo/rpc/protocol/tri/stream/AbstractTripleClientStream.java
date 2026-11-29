@@ -600,16 +600,22 @@ public abstract class AbstractTripleClientStream extends AbstractStream implemen
             try {
                 deframer.decode(new ByteBufInputStream(data, true));
             } catch (Throwable t) {
-                // If deframer.decode() throws (e.g. DecodeException from invalid payload),
-                // the ByteBufInputStream has already been added to accumulate. We must close
-                // the deframer so that accumulate.close() releases all accumulated streams,
-                // including this one, avoiding a Netty ByteBuf memory leak.
-                LOGGER.error(PROTOCOL_FAILED_RESPONSE, "", "", "Failed to decode triple response data", t);
+                // decode() threw — e.g. DecodeException from invalid gRPC length field.
+                // We must immediately close the accumulate to release the ByteBuf that was
+                // added via accumulate.addInputStream() before decode() failed.
+                // deframer.close() takes a deferred (stalled-aware) path which never executes
+                // in the decode-failure case because state stays HEADER; onStreamClosed()
+                // calls accumulate.close() directly and now, releasing the ByteBuf.
                 try {
-                    deframer.close();
+                    deframer.onStreamClosed();
                 } catch (Exception ignore) {
-                    // deframer.close() may throw if already closing; safe to ignore
+                    // accumulate.close() may throw; safe to ignore — ByteBuf is released
                 }
+                // Route through handleH2TransportError so the caller is notified instead
+                // of silently waiting until request timeout.
+                handleH2TransportError(TriRpcStatus.INTERNAL
+                        .withDescription("Failed to decode triple response data: " + t.getMessage())
+                        .withCause(t));
             }
         }
 
