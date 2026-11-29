@@ -71,7 +71,7 @@ public class DefaultFilterChainBuilder implements FilterChainBuilder {
                 final Invoker<T> next = last;
                 last = new CopyOfFilterChainNode<>(originalInvoker, next, filter);
             }
-            last = new CallbackRegistrationInvoker<>(last, filters);
+            return new CallbackRegistrationInvoker<>(new DiagnosticInvoker<>(last, group), filters);
         }
 
         return new DiagnosticInvoker<>(last, group);
@@ -112,7 +112,8 @@ public class DefaultFilterChainBuilder implements FilterChainBuilder {
                 final Invoker<T> next = last;
                 last = new CopyOfClusterFilterChainNode<>(originalInvoker, next, filter);
             }
-            last = new ClusterCallbackRegistrationInvoker<>(originalInvoker, last, filters);
+            return new ClusterCallbackRegistrationInvoker<>(
+                    originalInvoker, new DiagnosticClusterInvoker<>(last), filters);
         }
 
         return new DiagnosticClusterInvoker<>(last);
