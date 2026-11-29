@@ -16,8 +16,10 @@
  */
 package org.apache.dubbo.rpc.protocol.tri;
 
+import org.apache.dubbo.common.URL;
 import org.apache.dubbo.common.logger.ErrorTypeAwareLogger;
 import org.apache.dubbo.common.logger.LoggerFactory;
+import org.apache.dubbo.common.profiler.ClientTimeoutHistory;
 import org.apache.dubbo.common.resource.GlobalResourceInitializer;
 import org.apache.dubbo.common.timer.HashedWheelTimer;
 import org.apache.dubbo.common.timer.Timeout;
@@ -43,6 +45,7 @@ public class DeadlineFuture extends CompletableFuture<AppResponse> {
 
     private static final ErrorTypeAwareLogger LOGGER = LoggerFactory.getErrorTypeAwareLogger(DeadlineFuture.class);
     private final String serviceName;
+    private final URL consumerUrl;
     private final String methodName;
     private final String address;
     private final int timeout;
@@ -56,11 +59,19 @@ public class DeadlineFuture extends CompletableFuture<AppResponse> {
             () -> new HashedWheelTimer(new NamedThreadFactory("dubbo-future-timeout", true), 30, TimeUnit.MILLISECONDS),
             DeadlineFuture::destroy);
 
-    private DeadlineFuture(String serviceName, String methodName, String address, int timeout) {
+    private DeadlineFuture(
+            URL consumerUrl,
+            String serviceName,
+            String methodName,
+            String address,
+            int timeout,
+            ExecutorService executor) {
+        this.consumerUrl = consumerUrl;
         this.serviceName = serviceName;
         this.methodName = methodName;
         this.address = address;
         this.timeout = timeout;
+        this.executor = executor;
         TimeoutCheckTask timeoutCheckTask = new TimeoutCheckTask();
         this.timeoutTask = TIME_OUT_TIMER.get().newTimeout(timeoutCheckTask, timeout, TimeUnit.MILLISECONDS);
     }
@@ -77,9 +88,17 @@ public class DeadlineFuture extends CompletableFuture<AppResponse> {
      */
     public static DeadlineFuture newFuture(
             String serviceName, String methodName, String address, int timeout, ExecutorService executor) {
-        final DeadlineFuture future = new DeadlineFuture(serviceName, methodName, address, timeout);
-        future.setExecutor(executor);
-        return future;
+        return newFuture(null, serviceName, methodName, address, timeout, executor);
+    }
+
+    public static DeadlineFuture newFuture(
+            URL consumerUrl,
+            String serviceName,
+            String methodName,
+            String address,
+            int timeout,
+            ExecutorService executor) {
+        return new DeadlineFuture(consumerUrl, serviceName, methodName, address, timeout, executor);
     }
 
     public void received(TriRpcStatus status, AppResponse appResponse) {
@@ -135,11 +154,18 @@ public class DeadlineFuture extends CompletableFuture<AppResponse> {
     }
 
     private void doReceived(TriRpcStatus status, AppResponse appResponse) {
+        doReceived(status, appResponse, false);
+    }
+
+    private void doReceived(TriRpcStatus status, AppResponse appResponse, boolean localTimeout) {
         if (isDone() || !completionStarted.compareAndSet(false, true)) {
             return;
         }
         cancelledOrTimedOut =
                 status.code == TriRpcStatus.Code.DEADLINE_EXCEEDED || status.code == TriRpcStatus.Code.CANCELLED;
+        if (localTimeout) {
+            ClientTimeoutHistory.record(consumerUrl, "triple", serviceName + '#' + methodName, address, timeout, start);
+        }
         if (cancelledOrTimedOut) {
             for (Runnable listener : timeoutListeners) {
                 try {
@@ -190,7 +216,7 @@ public class DeadlineFuture extends CompletableFuture<AppResponse> {
             final TriRpcStatus status = TriRpcStatus.DEADLINE_EXCEEDED.withDescription(getTimeoutMessage());
             AppResponse timeoutResponse = new AppResponse();
             timeoutResponse.setException(status.asException());
-            DeadlineFuture.this.doReceived(status, timeoutResponse);
+            DeadlineFuture.this.doReceived(status, timeoutResponse, true);
         }
     }
 }

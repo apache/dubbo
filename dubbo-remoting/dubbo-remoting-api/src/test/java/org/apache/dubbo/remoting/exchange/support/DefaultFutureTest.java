@@ -18,12 +18,15 @@ package org.apache.dubbo.remoting.exchange.support;
 
 import org.apache.dubbo.common.URL;
 import org.apache.dubbo.common.extension.ExtensionLoader;
+import org.apache.dubbo.common.profiler.ClientTimeoutHistory;
 import org.apache.dubbo.common.threadpool.ThreadlessExecutor;
 import org.apache.dubbo.common.threadpool.manager.ExecutorRepository;
 import org.apache.dubbo.remoting.Channel;
 import org.apache.dubbo.remoting.TimeoutException;
 import org.apache.dubbo.remoting.exchange.Request;
+import org.apache.dubbo.remoting.exchange.Response;
 import org.apache.dubbo.remoting.handler.MockedChannel;
+import org.apache.dubbo.rpc.model.FrameworkModel;
 
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
@@ -43,6 +46,33 @@ class DefaultFutureTest {
     private static final Logger logger = LoggerFactory.getLogger(DefaultFutureTest.class);
 
     private static final AtomicInteger index = new AtomicInteger();
+
+    @Test
+    void recordsOnlyLocalTimeoutsInTheChannelFramework() {
+        FrameworkModel framework = new FrameworkModel();
+        try {
+            URL url = URL.valueOf("dubbo://127.0.0.1:20880").setScopeModel(framework);
+            Channel channel = new MockedChannel() {
+                @Override
+                public URL getUrl() {
+                    return url;
+                }
+            };
+            ClientTimeoutHistory history = framework.getOrRegisterBean(ClientTimeoutHistory.class);
+            history.setEnabled(true);
+            Request request = new Request();
+            DefaultFuture future = DefaultFuture.newFuture(channel, request, 5000, null);
+
+            Response timeout = new Response(request.getId());
+            timeout.setStatus(Response.CLIENT_TIMEOUT);
+            DefaultFuture.received(channel, timeout, true);
+
+            Assertions.assertTrue(future.isCompletedExceptionally());
+            Assertions.assertTrue(history.snapshot().get("samples").toString().contains("request " + request.getId()));
+        } finally {
+            framework.destroy();
+        }
+    }
 
     @Test
     void newFuture() {

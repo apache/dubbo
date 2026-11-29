@@ -16,10 +16,13 @@
  */
 package org.apache.dubbo.rpc.protocol.tri;
 
+import org.apache.dubbo.common.URL;
+import org.apache.dubbo.common.profiler.ClientTimeoutHistory;
 import org.apache.dubbo.common.threadpool.ThreadlessExecutor;
 import org.apache.dubbo.rpc.AppResponse;
 import org.apache.dubbo.rpc.StatusRpcException;
 import org.apache.dubbo.rpc.TriRpcStatus;
+import org.apache.dubbo.rpc.model.FrameworkModel;
 
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
@@ -31,6 +34,23 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
 class DeadlineFutureTest {
+
+    @Test
+    void recordsLocalTimeoutInTheConsumerFramework() throws Exception {
+        FrameworkModel framework = new FrameworkModel();
+        try {
+            URL url = URL.valueOf("tri://127.0.0.1:50051/service").setScopeModel(framework);
+            ClientTimeoutHistory history = framework.getOrRegisterBean(ClientTimeoutHistory.class);
+            history.setEnabled(true);
+            DeadlineFuture future = DeadlineFuture.newFuture(url, "service", "method", url.getAddress(), 20, null);
+
+            future.get(1, TimeUnit.SECONDS);
+
+            Assertions.assertTrue(history.snapshot().get("samples").toString().contains("service#method"));
+        } finally {
+            framework.destroy();
+        }
+    }
 
     @Test
     void responseAfterSynchronousWaiterExitDoesNotLoseCompletion() {
