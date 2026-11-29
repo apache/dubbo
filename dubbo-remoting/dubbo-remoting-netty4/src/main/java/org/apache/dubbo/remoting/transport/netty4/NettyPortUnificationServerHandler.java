@@ -125,67 +125,68 @@ public class NettyPortUnificationServerHandler extends ByteToMessageDecoder {
         if (providerConnectionConfig != null && canDetectSsl(in)) {
             if (isSsl(in)) {
                 enableSsl(ctx, providerConnectionConfig);
-            } else {
-                // check server should load TLS or not
-                if (providerConnectionConfig.getAuthPolicy() != AuthPolicy.NONE) {
-                    byte[] preface = new byte[in.readableBytes()];
-                    in.readBytes(preface);
-                    LOGGER.error(
-                            CONFIG_SSL_CONNECT_INSECURE,
-                            "client request server without TLS",
-                            "",
-                            String.format(
-                                    "Downstream=%s request without TLS preface, but server require it. " + "preface=%s",
-                                    ctx.channel().remoteAddress(), Bytes.bytes2hex(preface)));
+                return;
+            } else if (providerConnectionConfig.getAuthPolicy() != AuthPolicy.NONE) {
+                // non-TLS client, but server requires TLS: reject the connection
+                byte[] preface = new byte[in.readableBytes()];
+                in.readBytes(preface);
+                LOGGER.error(
+                        CONFIG_SSL_CONNECT_INSECURE,
+                        "client request server without TLS",
+                        "",
+                        String.format(
+                                "Downstream=%s request without TLS preface, but server require it. " + "preface=%s",
+                                ctx.channel().remoteAddress(), Bytes.bytes2hex(preface)));
 
-                    // Untrusted connection; discard everything and close the connection.
-                    in.clear();
-                    ctx.close();
-                }
+                // Untrusted connection; discard everything and close the connection.
+                in.clear();
+                ctx.close();
+                return;
             }
-        } else {
-            Set<String> supportedProtocolNames = new HashSet<>(protocols.keySet());
-            supportedProtocolNames.retainAll(urlMapper.keySet());
-
-            for (final String name : supportedProtocolNames) {
-                WireProtocol protocol = protocols.get(name);
-                in.markReaderIndex();
-                ChannelBuffer buf = new NettyBackedChannelBuffer(in);
-                final ProtocolDetector.Result result = protocol.detector().detect(buf);
-                in.resetReaderIndex();
-                switch (result) {
-                    case UNRECOGNIZED:
-                        continue;
-                    case RECOGNIZED:
-                        ChannelHandler localHandler = this.handlerMapper.getOrDefault(name, handler);
-                        URL localURL = this.urlMapper.getOrDefault(name, url);
-                        channel.setUrl(localURL);
-                        NettyConfigOperator operator = new NettyConfigOperator(channel, localHandler);
-                        protocol.configServerProtocolHandler(url, operator);
-                        ctx.pipeline().remove(this);
-                    case NEED_MORE_DATA:
-                        return;
-                    default:
-                        return;
-                }
-            }
-            byte[] preface = new byte[in.readableBytes()];
-            in.readBytes(preface);
-            Set<String> supported = url.getApplicationModel()
-                    .getExtensionLoader(WireProtocol.class)
-                    .getSupportedExtensions();
-            LOGGER.error(
-                    INTERNAL_ERROR,
-                    "unknown error in remoting module",
-                    "",
-                    String.format(
-                            "Can not recognize protocol from downstream=%s . " + "preface=%s protocols=%s",
-                            ctx.channel().remoteAddress(), Bytes.bytes2hex(preface), supported));
-
-            // Unknown protocol; discard everything and close the connection.
-            in.clear();
-            ctx.close();
+            // AuthPolicy.NONE with a non-TLS client: permissive mode, fall through to
+            // plaintext protocol detection below instead of silently dropping the connection.
         }
+
+        Set<String> supportedProtocolNames = new HashSet<>(protocols.keySet());
+        supportedProtocolNames.retainAll(urlMapper.keySet());
+
+        for (final String name : supportedProtocolNames) {
+            WireProtocol protocol = protocols.get(name);
+            in.markReaderIndex();
+            ChannelBuffer buf = new NettyBackedChannelBuffer(in);
+            final ProtocolDetector.Result result = protocol.detector().detect(buf);
+            in.resetReaderIndex();
+            switch (result) {
+                case UNRECOGNIZED:
+                    continue;
+                case RECOGNIZED:
+                    ChannelHandler localHandler = this.handlerMapper.getOrDefault(name, handler);
+                    URL localURL = this.urlMapper.getOrDefault(name, url);
+                    channel.setUrl(localURL);
+                    NettyConfigOperator operator = new NettyConfigOperator(channel, localHandler);
+                    protocol.configServerProtocolHandler(url, operator);
+                    ctx.pipeline().remove(this);
+                case NEED_MORE_DATA:
+                    return;
+                default:
+                    return;
+            }
+        }
+        byte[] preface = new byte[in.readableBytes()];
+        in.readBytes(preface);
+        Set<String> supported =
+                url.getApplicationModel().getExtensionLoader(WireProtocol.class).getSupportedExtensions();
+        LOGGER.error(
+                INTERNAL_ERROR,
+                "unknown error in remoting module",
+                "",
+                String.format(
+                        "Can not recognize protocol from downstream=%s . " + "preface=%s protocols=%s",
+                        ctx.channel().remoteAddress(), Bytes.bytes2hex(preface), supported));
+
+        // Unknown protocol; discard everything and close the connection.
+        in.clear();
+        ctx.close();
     }
 
     private void enableSsl(ChannelHandlerContext ctx, ProviderCert providerConnectionConfig) {
