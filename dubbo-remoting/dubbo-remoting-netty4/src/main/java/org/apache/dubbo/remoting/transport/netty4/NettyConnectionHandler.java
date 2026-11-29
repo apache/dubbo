@@ -121,10 +121,14 @@ public class NettyConnectionHandler extends ChannelInboundHandlerAdapter impleme
 
     @Override
     public void channelInactive(ChannelHandlerContext ctx) throws Exception {
-        super.channelInactive(ctx);
-        final Attribute<Boolean> goawayAttr = ctx.channel().attr(GO_AWAY_KEY);
-        if (!Boolean.TRUE.equals(goawayAttr.get())) {
-            reconnect(ctx.channel());
+        Channel channel = ctx.channel();
+        try {
+            super.channelInactive(ctx);
+            if (!Boolean.TRUE.equals(channel.attr(GO_AWAY_KEY).get())) {
+                reconnect(channel);
+            }
+        } finally {
+            NettyChannel.removeChannel(channel);
         }
     }
 }
