@@ -1,6 +1,6 @@
 # Troubleshooting TCP TLS in Dubbo Java
 
-Use this guide to diagnose TLS connections for the Dubbo protocol and for Triple over HTTP/2. See the [TLS setup guide](https://dubbo.apache.org/en/overview/mannual/java-sdk/tasks/security/tls/) for configuration examples and the [configuration reference](https://dubbo.apache.org/en/overview/mannual/java-sdk/reference-manual/config/properties/#dubbossl) for property names.
+Use this guide to diagnose TLS connections for the Dubbo protocol and for Triple over HTTP/2. See the [TLS setup guide](https://dubbo.apache.org/en/overview/mannual/java-sdk/tasks/security/tls/) for examples and the [configuration reference](https://dubbo.apache.org/en/overview/mannual/java-sdk/reference-manual/config/properties/) for property names.
 
 ## Verify the certificate and the intended endpoint
 
