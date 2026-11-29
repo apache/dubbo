@@ -133,6 +133,8 @@ class DefaultFutureTest {
             Assertions.assertTrue(e.getMessage()
                     .startsWith(
                             e.getCause().getClass().getCanonicalName() + ": Sending request timeout in client-side"));
+            Assertions.assertTrue(e.getCause().getMessage().contains("timer elapsed: "));
+            Assertions.assertTrue(e.getCause().getMessage().contains("timeout callback wait: "));
         }
     }
 
