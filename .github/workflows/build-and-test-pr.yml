@@ -369,8 +369,9 @@ jobs:
           path: test/jobs
   integration-test-job:
     needs: [check-format, build-source, integration-test-prepare]
-    name: "Integration Test on ubuntu-latest (JobId: ${{matrix.job_id}})"
-    runs-on: ubuntu-latest
+    name: "Integration Test on ubuntu-22.04 (JobId: ${{matrix.job_id}})"
+    # Older Nacos test images need the same cgroup-compatible runner as the 3.3 integration suite.
+    runs-on: ubuntu-22.04
     timeout-minutes: 90
     env:
       JAVA_VER: 8
