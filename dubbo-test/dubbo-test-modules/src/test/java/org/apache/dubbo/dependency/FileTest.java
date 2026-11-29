@@ -60,10 +60,13 @@ class FileTest {
         ignoredModules.add(Pattern.compile("dubbo-plugin-loom.*"));
         ignoredModules.add(Pattern.compile("dubbo-mutiny.*"));
         ignoredModules.add(Pattern.compile("dubbo-mcp"));
+        // This executable fixture is built only by xds-native-test and is never published.
+        ignoredModules.add(Pattern.compile("dubbo-xds-native-test-app"));
 
         ignoredArtifacts.add(Pattern.compile("dubbo-demo.*"));
         ignoredArtifacts.add(Pattern.compile("dubbo-test.*"));
         ignoredArtifacts.add(Pattern.compile("dubbo-annotation-processor"));
+        ignoredArtifacts.add(Pattern.compile("dubbo-xds-native-test-app"));
 
         ignoredModulesInDubboAll.add(Pattern.compile("dubbo"));
         ignoredModulesInDubboAll.add(Pattern.compile("dubbo-all-shaded"));
@@ -76,6 +79,8 @@ class FileTest {
         ignoredModulesInDubboAll.add(Pattern.compile("dubbo-config-spring6.*"));
         ignoredModulesInDubboAll.add(Pattern.compile(".*spring-boot.*"));
         ignoredModulesInDubboAll.add(Pattern.compile("dubbo-maven-plugin"));
+        // Native xDS and its gRPC/Envoy runtime are an explicit standalone dependency.
+        ignoredModulesInDubboAll.add(Pattern.compile("dubbo-xds"));
 
         ignoredModulesInDubboAllShade.add(Pattern.compile("dubbo-spring6-security"));
         ignoredModulesInDubboAllShade.add(Pattern.compile("dubbo-plugin-loom"));
