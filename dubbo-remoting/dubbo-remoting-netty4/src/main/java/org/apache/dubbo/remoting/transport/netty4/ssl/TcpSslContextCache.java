@@ -80,7 +80,7 @@ public final class TcpSslContextCache implements Disposable {
         return context;
     }
 
-    private static Entry createEntry(SslContext context, byte[] fingerprint, byte[] chain, byte[] trust) {
+    static Entry createEntry(SslContext context, byte[] fingerprint, byte[] chain, byte[] trust) {
         long validFrom = Long.MIN_VALUE;
         long validUntil = Long.MAX_VALUE;
         try {
@@ -102,7 +102,7 @@ public final class TcpSslContextCache implements Disposable {
         return new Entry(context, fingerprint, validFrom, validUntil);
     }
 
-    private static byte[] fingerprint(Cert cert) {
+    static byte[] fingerprint(Cert cert) {
         MessageDigest digest;
         try {
             digest = MessageDigest.getInstance("SHA-256");
@@ -136,12 +136,11 @@ public final class TcpSslContextCache implements Disposable {
         return value == null ? null : value.clone();
     }
 
-    private static boolean isCurrent(Entry entry, byte[] fingerprint) {
+    static boolean isCurrent(Entry entry, byte[] fingerprint) {
         if (entry == null) {
             return false;
         }
-        long now = System.currentTimeMillis();
-        return now >= entry.validFrom && now < entry.validUntil && Arrays.equals(entry.fingerprint, fingerprint);
+        return entry.isValid() && Arrays.equals(entry.fingerprint, fingerprint);
     }
 
     @Override
@@ -150,7 +149,7 @@ public final class TcpSslContextCache implements Disposable {
         client = null;
     }
 
-    private static final class Entry {
+    static final class Entry {
         private final SslContext context;
         private final byte[] fingerprint;
         private final long validFrom;
@@ -161,6 +160,11 @@ public final class TcpSslContextCache implements Disposable {
             this.fingerprint = fingerprint;
             this.validFrom = validFrom;
             this.validUntil = validUntil;
+        }
+
+        boolean isValid() {
+            long now = System.currentTimeMillis();
+            return now >= validFrom && now < validUntil;
         }
     }
 }

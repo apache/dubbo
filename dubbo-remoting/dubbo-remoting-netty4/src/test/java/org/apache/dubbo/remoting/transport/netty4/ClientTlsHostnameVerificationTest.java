@@ -19,6 +19,7 @@ package org.apache.dubbo.remoting.transport.netty4;
 import org.apache.dubbo.common.URL;
 import org.apache.dubbo.config.ApplicationConfig;
 import org.apache.dubbo.config.SslConfig;
+import org.apache.dubbo.remoting.RemotingException;
 import org.apache.dubbo.remoting.transport.AbstractClient;
 import org.apache.dubbo.remoting.transport.ChannelHandlerAdapter;
 import org.apache.dubbo.remoting.transport.netty4.ssl.SslClientTlsHandler;
@@ -33,6 +34,10 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.cert.CertificateException;
 import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 
@@ -63,9 +68,11 @@ import org.junit.jupiter.params.provider.NullSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
 
@@ -89,6 +96,12 @@ class ClientTlsHostnameVerificationTest {
     @ValueSource(booleans = {false, true})
     void rejectsMismatchedSubjectAlternativeName(boolean connectionClient) throws Exception {
         assertHandshake(connectionClient, "wrong-host.pem", false);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void tcpSuccessDoesNotResetTheConnectionBudget(boolean connectionClient) throws Exception {
+        assertHandshake(connectionClient, "server.pem", false, true);
     }
 
     @Test
@@ -151,6 +164,12 @@ class ClientTlsHostnameVerificationTest {
 
     private void assertHandshake(boolean connectionClient, String serverCertificate, boolean expectedSuccess)
             throws Exception {
+        assertHandshake(connectionClient, serverCertificate, expectedSuccess, false);
+    }
+
+    private void assertHandshake(
+            boolean connectionClient, String serverCertificate, boolean expectedSuccess, boolean stall)
+            throws Exception {
         Path trust = copyResource("ca.pem");
         SslContext serverContext = SslContextBuilder.forServer(
                         copyResource(serverCertificate).toFile(),
@@ -164,6 +183,7 @@ class ClientTlsHostnameVerificationTest {
         EventLoopGroup group = new NioEventLoopGroup(1);
         ChannelGroup channels = new DefaultChannelGroup(GlobalEventExecutor.INSTANCE);
         FrameworkModel frameworkModel = new FrameworkModel();
+        ExecutorService connectors = Executors.newSingleThreadExecutor();
         AbstractClient client = null;
         try {
             Channel server = new ServerBootstrap()
@@ -196,43 +216,52 @@ class ClientTlsHostnameVerificationTest {
             // Use mapped loopback so AbstractClient does not replace it with the machine address.
             URL url = URL.valueOf("empty://[::ffff:127.0.0.1]:" + ((InetSocketAddress) server.localAddress()).getPort())
                     .addParameter("codec", "telnet")
+                    .addParameter("connect.timeout", stall ? 750 : 8000)
+                    .addParameter("ssl.handshake.timeout", 10000)
                     .setScopeModel(applicationModel.getDefaultModule());
-            client = connectionClient
+            Future<AbstractClient> connection = connectors.submit(() -> connectionClient
                     ? new NettyConnectionClient(url, new ChannelHandlerAdapter())
-                    : new NettyClient(url, new ChannelHandlerAdapter());
-            Channel nettyChannel = connectionClient
-                    ? ((NettyConnectionClient) client).<Channel>getChannel(Boolean.TRUE)
-                    : ((NettyClient) client).getNettyChannel();
-            assertNotNull(nettyChannel);
-            SslHandler clientTls = nettyChannel.pipeline().get(SslHandler.class);
-            assertNotNull(clientTls);
-            assertEquals(
-                    client.getConnectAddress().getHostString(),
-                    clientTls.engine().getPeerHost());
-            assertEquals(
-                    client.getConnectAddress().getPort(), clientTls.engine().getPeerPort());
+                    : new NettyClient(url, new ChannelHandlerAdapter()));
             Channel accepted = acceptedChannels.poll(5, TimeUnit.SECONDS);
             assertNotNull(accepted, "The server did not accept the TCP connection");
+            assertFalse(connection.isDone());
+            if (stall) {
+                ExecutionException failure =
+                        assertThrows(ExecutionException.class, () -> connection.get(3, TimeUnit.SECONDS));
+                RemotingException error = assertInstanceOf(RemotingException.class, failure.getCause());
+                assertTrue(error.getMessage().contains("TLS handshake did not complete within connect.timeout"));
+                return;
+            }
             accepted.eventLoop()
                     .submit(() -> {
                         accepted.pipeline().addFirst(serverContext.newHandler(accepted.alloc()));
                         accepted.config().setAutoRead(true);
                     })
                     .sync();
-            assertTrue(
-                    clientTls.handshakeFuture().await(10, TimeUnit.SECONDS),
-                    "The client TLS handshake did not complete");
-            assertEquals(
-                    expectedSuccess,
-                    clientTls.handshakeFuture().isSuccess(),
-                    () -> "Client TLS handshake: " + clientTls.handshakeFuture().cause());
-            if (!expectedSuccess) {
-                assertSubjectAlternativeNameMismatch(clientTls.handshakeFuture().cause());
+            if (expectedSuccess) {
+                client = connection.get(10, TimeUnit.SECONDS);
+                Channel nettyChannel = connectionClient
+                        ? ((NettyConnectionClient) client).<Channel>getChannel(Boolean.TRUE)
+                        : ((NettyClient) client).getNettyChannel();
+                SslHandler clientTls = nettyChannel.pipeline().get(SslHandler.class);
+                assertNotNull(clientTls);
+                assertTrue(clientTls.handshakeFuture().isSuccess());
+                assertEquals(
+                        client.getConnectAddress().getHostString(),
+                        clientTls.engine().getPeerHost());
+                assertEquals(
+                        client.getConnectAddress().getPort(), clientTls.engine().getPeerPort());
+            } else {
+                ExecutionException failure =
+                        assertThrows(ExecutionException.class, () -> connection.get(10, TimeUnit.SECONDS));
+                RemotingException error = assertInstanceOf(RemotingException.class, failure.getCause());
+                assertSubjectAlternativeNameMismatch(error.getCause());
             }
             SslHandshakeCompletionEvent handshake = handshakes.poll(10, TimeUnit.SECONDS);
             assertNotNull(handshake, "The server TLS handshake did not complete");
             assertEquals(expectedSuccess, handshake.isSuccess(), () -> "Server TLS handshake: " + handshake.cause());
         } finally {
+            connectors.shutdownNow();
             if (client != null) {
                 client.close();
             }

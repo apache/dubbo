@@ -28,8 +28,10 @@ import org.apache.dubbo.remoting.transport.netty4.ssl.SslClientTlsHandler;
 import org.apache.dubbo.remoting.transport.netty4.ssl.SslContexts;
 import org.apache.dubbo.remoting.utils.UrlUtils;
 
-import java.util.concurrent.TimeUnit;
+import javax.net.ssl.SSLException;
+
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Supplier;
 
 import io.netty.bootstrap.Bootstrap;
 import io.netty.buffer.PooledByteBufAllocator;
@@ -48,12 +50,14 @@ import io.netty.util.concurrent.GlobalEventExecutor;
 import io.netty.util.concurrent.Promise;
 
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
+import static java.util.concurrent.TimeUnit.NANOSECONDS;
 import static org.apache.dubbo.common.constants.LoggerCodeConstants.TRANSPORT_CLIENT_CONNECT_TIMEOUT;
 import static org.apache.dubbo.remoting.transport.netty4.NettyEventLoopFactory.socketChannelClass;
 
 public final class NettyConnectionClient extends AbstractNettyConnectionClient {
 
     private Bootstrap bootstrap;
+    private ChannelFuture tcpAttempt;
 
     private AtomicReference<Promise<Void>> channelInitializedPromiseRef;
 
@@ -84,7 +88,7 @@ public final class NettyConnectionClient extends AbstractNettyConnectionClient {
 
         NettyConnectionHandler connectionHandler = new NettyConnectionHandler(this);
         bootstrap.option(ChannelOption.CONNECT_TIMEOUT_MILLIS, getConnectTimeout());
-        SslContext sslContext = SslContexts.buildClientSslContext(getUrl());
+        Supplier<SslContext> sslContexts = SslContexts.clientSslContexts(getUrl());
         bootstrap.handler(new ChannelInitializer<SocketChannel>() {
             @Override
             protected void initChannel(SocketChannel ch) {
@@ -92,9 +96,10 @@ public final class NettyConnectionClient extends AbstractNettyConnectionClient {
                 ChannelPipeline pipeline = ch.pipeline();
                 NettySslContextOperator nettySslContextOperator = new NettySslContextOperator();
 
+                SslContext sslContext = sslContexts.get();
                 if (sslContext != null) {
-                    pipeline.addLast("negotiation", new SslClientTlsHandler(sslContext, getConnectAddress(), (String)
-                            getUrl().getAttribute("ssl.server-name")));
+                    pipeline.addLast(
+                            "negotiation", SslClientTlsHandler.forUrl(sslContext, getConnectAddress(), getUrl()));
                 }
 
                 //                pipeline.addLast("logging", new LoggingHandler(LogLevel.INFO)); //for debug
@@ -141,27 +146,64 @@ public final class NettyConnectionClient extends AbstractNettyConnectionClient {
     @Override
     protected ChannelFuture performConnect() {
         // ChannelInitializer#initChannel will be invoked by Netty client work thread.
-        return bootstrap.connect();
+        tcpAttempt = bootstrap.connect();
+        return tcpAttempt;
     }
 
     @Override
     protected void doConnect() throws RemotingException {
         long start = System.currentTimeMillis();
+        long deadline = System.nanoTime() + MILLISECONDS.toNanos(getConnectTimeout());
         // re-create channel initialized promise if necessary.
         channelInitializedPromiseRef.compareAndSet(null, new DefaultPromise<>(GlobalEventExecutor.INSTANCE));
         try {
-            super.doConnect();
-            waitConnectionPreface(start);
+            super.doConnect(deadline);
+            if (tcpAttempt == null) {
+                throw new RemotingException(this, "Connection closed before becoming ready");
+            }
+            Channel channel = tcpAttempt.channel();
+            try {
+                TlsConnectBudget.await(channel, deadline);
+            } catch (SSLException error) {
+                throw new RemotingException(
+                        this, "Failed to connect to " + getConnectAddress() + ": " + error.getMessage(), error);
+            }
+            if (!channel.isActive()) {
+                throw new RemotingException(this, "Connection closed before becoming ready");
+            }
+            waitConnectionPreface(start, deadline);
             connectionReady();
         } catch (RemotingException error) {
             // TCP success is insufficient for HTTP/2 readiness. Retry failed protocol negotiation too.
-            if (isConnected()) {
+            if (tcpAttempt != null && tcpAttempt.isSuccess()) {
                 connectionFailed();
-                Channel channel = getChannel(true);
-                if (channel != null) channel.close();
+            }
+            if (tcpAttempt != null) {
+                tcpAttempt.cancel(false);
+                tcpAttempt.channel().close();
             }
             throw error;
+        } finally {
+            tcpAttempt = null;
+            channelInitializedPromiseRef.set(null);
+            if (connectionPrefaceReceivedPromiseRef != null) {
+                connectionPrefaceReceivedPromiseRef.set(null);
+            }
         }
+    }
+
+    @Override
+    public boolean isAvailable() {
+        if (!super.isAvailable()) {
+            return false;
+        }
+        return isConnected();
+    }
+
+    @Override
+    public boolean isConnected() {
+        Channel channel = getChannel(true);
+        return channel != null && channel.isActive() && TlsConnectBudget.isReady(channel);
     }
 
     @Override
@@ -197,14 +239,12 @@ public final class NettyConnectionClient extends AbstractNettyConnectionClient {
      * the first frame the server sends in the HTTP/2 connection.
      *
      * @param start start time of doConnect in milliseconds.
+     * @param deadline absolute monotonic deadline shared with TCP and TLS.
      */
-    private void waitConnectionPreface(long start) throws RemotingException {
+    private void waitConnectionPreface(long start, long deadline) throws RemotingException {
         // await channel initialization to ensure connection preface received promise had been created when necessary.
         Promise<Void> channelInitializedPromise = channelInitializedPromiseRef.get();
-        long retainedTimeout = getConnectTimeout() - System.currentTimeMillis() + start;
-        boolean ret = channelInitializedPromise.awaitUninterruptibly(retainedTimeout, TimeUnit.MILLISECONDS);
-        // destroy channel initialized promise after used.
-        channelInitializedPromiseRef.set(null);
+        boolean ret = channelInitializedPromise.awaitUninterruptibly(TlsConnectBudget.remaining(deadline), NANOSECONDS);
         if (!ret || !channelInitializedPromise.isSuccess()) {
             // 6-2 Client-side channel initialization timeout
             RemotingException remotingException = new RemotingException(
@@ -229,10 +269,7 @@ public final class NettyConnectionClient extends AbstractNettyConnectionClient {
             return;
         }
         Promise<Void> connectionPrefaceReceivedPromise = connectionPrefaceReceivedPromiseRef.get();
-        retainedTimeout = getConnectTimeout() - System.currentTimeMillis() + start;
-        ret = connectionPrefaceReceivedPromise.awaitUninterruptibly(retainedTimeout, TimeUnit.MILLISECONDS);
-        // destroy connection preface received promise after used.
-        connectionPrefaceReceivedPromiseRef.set(null);
+        ret = connectionPrefaceReceivedPromise.awaitUninterruptibly(TlsConnectBudget.remaining(deadline), NANOSECONDS);
         if (!ret || !connectionPrefaceReceivedPromise.isSuccess()) {
             // 6-2 Client-side connection preface timeout
             RemotingException remotingException = new RemotingException(

@@ -21,7 +21,6 @@ import org.apache.dubbo.common.io.Bytes;
 import org.apache.dubbo.common.logger.ErrorTypeAwareLogger;
 import org.apache.dubbo.common.logger.LoggerFactory;
 import org.apache.dubbo.common.ssl.AuthPolicy;
-import org.apache.dubbo.common.ssl.CertManager;
 import org.apache.dubbo.common.ssl.ProviderCert;
 import org.apache.dubbo.remoting.ChannelHandler;
 import org.apache.dubbo.remoting.Constants;
@@ -121,10 +120,8 @@ public class NettyPortUnificationServerHandler extends ByteToMessageDecoder {
             return;
         }
 
-        CertManager certManager =
-                url.getOrDefaultFrameworkModel().getBeanFactory().getBean(CertManager.class);
         ProviderCert providerConnectionConfig =
-                certManager.getProviderConnectionConfig(url, ctx.channel().remoteAddress());
+                SslContexts.getServerCertificate(url, ctx.channel().remoteAddress());
 
         if (providerConnectionConfig != null && canDetectSsl(in)) {
             if (!providerConnectionConfig.isTlsEnabled()) {
@@ -166,7 +163,9 @@ public class NettyPortUnificationServerHandler extends ByteToMessageDecoder {
     private void enableSsl(ChannelHandlerContext ctx, ProviderCert providerConnectionConfig) {
         ChannelPipeline p = ctx.pipeline();
         SslContext sslContext = SslContexts.buildServerSslContext(url, providerConnectionConfig);
-        p.addLast("ssl", sslContext.newHandler(ctx.alloc()));
+        SslHandler ssl = sslContext.newHandler(ctx.alloc());
+        ssl.setHandshakeTimeoutMillis(SslContexts.handshakeTimeout(url));
+        p.addLast("ssl", ssl);
         p.addLast(
                 "unificationA",
                 new NettyPortUnificationServerHandler(url, false, protocols, handler, urlMapper, handlerMapper));

@@ -28,6 +28,7 @@ import org.apache.dubbo.remoting.RemotingException;
 import org.apache.dubbo.remoting.api.WireProtocol;
 import org.apache.dubbo.remoting.api.pu.AbstractPortUnificationServer;
 import org.apache.dubbo.remoting.transport.dispatcher.ChannelHandlers;
+import org.apache.dubbo.remoting.transport.netty4.ssl.SslContexts;
 
 import java.net.InetSocketAddress;
 import java.util.ArrayList;
@@ -97,6 +98,7 @@ public class NettyPortUnificationServer extends AbstractPortUnificationServer {
 
     @Override
     public void doOpen0() {
+        SslContexts.prepareServerRefresh(getUrl());
         bootstrap = new ServerBootstrap();
 
         // initialize dubboChannels and serverShutdownTimeoutMills before potential usage to avoid NPE.

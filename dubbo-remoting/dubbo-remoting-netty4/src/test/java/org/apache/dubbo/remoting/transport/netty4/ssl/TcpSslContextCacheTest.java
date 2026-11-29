@@ -21,14 +21,24 @@ import org.apache.dubbo.common.ssl.AuthPolicy;
 import org.apache.dubbo.common.ssl.Cert;
 import org.apache.dubbo.common.ssl.ProviderCert;
 import org.apache.dubbo.common.utils.IOUtils;
+import org.apache.dubbo.config.SslConfig;
+import org.apache.dubbo.rpc.model.ApplicationModel;
 import org.apache.dubbo.rpc.model.FrameworkModel;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.net.InetSocketAddress;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.Collections;
+import java.util.concurrent.TimeUnit;
+import java.util.function.Supplier;
 
 import io.netty.handler.ssl.SslContext;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
+import static org.awaitility.Awaitility.await;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertSame;
@@ -39,6 +49,58 @@ import static org.junit.jupiter.api.Assertions.assertSame;
  * @date 2026/11/29
  */
 class TcpSslContextCacheTest {
+
+    @Test
+    void proactivelyPublishesRotatedFileBackedContexts(@TempDir Path directory) throws IOException {
+        Path identity = Files.write(directory.resolve("identity.pem"), pem("server.pem"));
+        Path key = Files.write(directory.resolve("key.pem"), pem("server.key"));
+        Path trust = Files.write(directory.resolve("trust.pem"), pem("ca.pem"));
+        FrameworkModel framework = new FrameworkModel();
+        try {
+            ApplicationModel application = framework.newApplication();
+            application
+                    .modelEnvironment()
+                    .setAppConfigMap(Collections.singletonMap("dubbo.ssl.refresh-interval-ms", "25"));
+            SslConfig ssl = new SslConfig();
+            ssl.setServerKeyCertChainPath(identity.toString());
+            ssl.setServerPrivateKeyPath(key.toString());
+            ssl.setServerTrustCertCollectionPath(trust.toString());
+            ssl.setClientKeyCertChainPath(identity.toString());
+            ssl.setClientPrivateKeyPath(key.toString());
+            ssl.setClientTrustCertCollectionPath(trust.toString());
+            application.getApplicationConfigManager().setSsl(ssl);
+
+            URL url = URL.valueOf("tri://127.0.0.1:50051").setScopeModel(application.getDefaultModule());
+            InetSocketAddress peer = new InetSocketAddress("127.0.0.1", 50052);
+            SslContexts.prepareServerRefresh(url);
+            Supplier<SslContext> client = SslContexts.clientSslContexts(url);
+            Supplier<SslContext> server =
+                    () -> SslContexts.buildServerSslContext(url, SslContexts.getServerCertificate(url, peer));
+            SslContext firstClient = client.get();
+            SslContext firstServer = server.get();
+
+            Files.write(identity, new byte[] {1, 2, 3});
+            await().pollInterval(25, TimeUnit.MILLISECONDS)
+                    .during(150, TimeUnit.MILLISECONDS)
+                    .atMost(3, TimeUnit.SECONDS)
+                    .until(() -> firstClient == client.get() && firstServer == server.get());
+            Files.write(key, pem("client.key"));
+            Files.write(identity, pem("server.pem"));
+            await().pollInterval(25, TimeUnit.MILLISECONDS)
+                    .during(150, TimeUnit.MILLISECONDS)
+                    .atMost(3, TimeUnit.SECONDS)
+                    .until(() -> firstClient == client.get() && firstServer == server.get());
+            Files.write(key, pem("server.key"));
+            Files.write(identity, pem("wrong-host.pem"));
+            await().atMost(5, TimeUnit.SECONDS).until(() -> firstClient != client.get() && firstServer != server.get());
+            SslContext rotatedClient = client.get();
+            SslContext rotatedServer = server.get();
+            assertSame(rotatedClient, client.get());
+            assertSame(rotatedServer, server.get());
+        } finally {
+            framework.destroy();
+        }
+    }
 
     @Test
     void serverContextChangesWhenCertificateOrClientAuthChanges() throws IOException {

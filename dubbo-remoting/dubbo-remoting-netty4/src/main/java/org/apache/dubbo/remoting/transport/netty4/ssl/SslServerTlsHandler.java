@@ -20,7 +20,6 @@ import org.apache.dubbo.common.URL;
 import org.apache.dubbo.common.logger.ErrorTypeAwareLogger;
 import org.apache.dubbo.common.logger.LoggerFactory;
 import org.apache.dubbo.common.ssl.AuthPolicy;
-import org.apache.dubbo.common.ssl.CertManager;
 import org.apache.dubbo.common.ssl.ProviderCert;
 import org.apache.dubbo.remoting.Constants;
 
@@ -105,9 +104,7 @@ public class SslServerTlsHandler extends ByteToMessageDecoder {
             return;
         }
 
-        CertManager certManager =
-                url.getOrDefaultFrameworkModel().getBeanFactory().getBean(CertManager.class);
-        ProviderCert providerConnectionConfig = certManager.getProviderConnectionConfig(
+        ProviderCert providerConnectionConfig = SslContexts.getServerCertificate(
                 url, channelHandlerContext.channel().remoteAddress());
 
         if (providerConnectionConfig == null) {
@@ -145,7 +142,9 @@ public class SslServerTlsHandler extends ByteToMessageDecoder {
 
     private void enableSsl(ChannelHandlerContext ctx, SslContext sslContext) {
         ChannelPipeline p = ctx.pipeline();
-        ctx.pipeline().addAfter(ctx.name(), null, sslContext.newHandler(ctx.alloc()));
+        SslHandler ssl = sslContext.newHandler(ctx.alloc());
+        ssl.setHandshakeTimeoutMillis(SslContexts.handshakeTimeout(url));
+        ctx.pipeline().addAfter(ctx.name(), null, ssl);
         p.addLast("unificationA", new SslServerTlsHandler(url, true));
         p.remove(this);
     }
