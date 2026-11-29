@@ -25,6 +25,7 @@ import org.apache.dubbo.common.timer.HashedWheelTimer;
 import org.apache.dubbo.common.timer.Timeout;
 import org.apache.dubbo.common.timer.Timer;
 import org.apache.dubbo.common.timer.TimerTask;
+import org.apache.dubbo.common.utils.LRUCache;
 import org.apache.dubbo.common.utils.NamedThreadFactory;
 import org.apache.dubbo.remoting.Channel;
 import org.apache.dubbo.remoting.RemotingException;
@@ -40,6 +41,8 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.LongSupplier;
 
 import static org.apache.dubbo.common.constants.CommonConstants.DEFAULT_TIMEOUT;
 import static org.apache.dubbo.common.constants.CommonConstants.TIMEOUT_KEY;
@@ -61,6 +64,8 @@ public class DefaultFuture extends CompletableFuture<Object> {
      * in-flight requests
      */
     private static final Map<Long, DefaultFuture> FUTURES = new ConcurrentHashMap<>();
+
+    private static final RecentTimeouts RECENT_TIMEOUTS = new RecentTimeouts(System::nanoTime);
 
     private static final GlobalResourceInitializer<Timer> TIME_OUT_TIMER = new GlobalResourceInitializer<>(
             () -> new HashedWheelTimer(new NamedThreadFactory("dubbo-future-timeout", true), 30, TimeUnit.MILLISECONDS),
@@ -113,6 +118,7 @@ public class DefaultFuture extends CompletableFuture<Object> {
         TIME_OUT_TIMER.remove(Timer::stop);
         FUTURES.clear();
         CHANNELS.clear();
+        RECENT_TIMEOUTS.clear();
     }
 
     /**
@@ -199,7 +205,7 @@ public class DefaultFuture extends CompletableFuture<Object> {
 
     public static void received(Channel channel, Response response, boolean timeout) {
         try {
-            DefaultFuture future = FUTURES.remove(response.getId());
+            DefaultFuture future = removeFuture(response, timeout);
             if (future != null) {
                 Timeout t = future.timeoutCheckTask;
                 if (!timeout) {
@@ -208,12 +214,16 @@ public class DefaultFuture extends CompletableFuture<Object> {
                 }
                 future.doReceived(response);
                 shutdownExecutorIfNeeded(future);
-            } else {
+            } else if (!timeout) {
+                long lateMillis = RECENT_TIMEOUTS.takeElapsedMillis(response.getId());
+                String reason = lateMillis < 0
+                        ? "No pending request for response " + response.getId()
+                        : "Response " + response.getId() + " arrived " + lateMillis + " ms after its local timeout";
                 logger.warn(
                         PROTOCOL_TIMEOUT_SERVER,
                         "",
                         "",
-                        "The timeout response finally returned at "
+                        reason + " at "
                                 + (new SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS").format(new Date()))
                                 + ", response status is " + response.getStatus()
                                 + (channel == null
@@ -224,6 +234,50 @@ public class DefaultFuture extends CompletableFuture<Object> {
             }
         } finally {
             CHANNELS.remove(response.getId());
+        }
+    }
+
+    private static DefaultFuture removeFuture(Response response, boolean timeout) {
+        long requestId = response.getId();
+        if (!timeout
+                || (response.getStatus() != Response.CLIENT_TIMEOUT
+                        && response.getStatus() != Response.SERVER_TIMEOUT)) {
+            return FUTURES.remove(requestId);
+        }
+        AtomicReference<DefaultFuture> removed = new AtomicReference<>();
+        FUTURES.computeIfPresent(requestId, (id, future) -> {
+            RECENT_TIMEOUTS.record(id);
+            removed.set(future);
+            return null;
+        });
+        return removed.get();
+    }
+
+    static final class RecentTimeouts {
+        static final int CAPACITY = 1024;
+        private static final long RETENTION_NANOS = TimeUnit.SECONDS.toNanos(30);
+        private final LRUCache<Long, Long> timeouts = new LRUCache<>(CAPACITY);
+        private final LongSupplier clock;
+
+        RecentTimeouts(LongSupplier clock) {
+            this.clock = clock;
+        }
+
+        void record(long requestId) {
+            timeouts.put(requestId, clock.getAsLong());
+        }
+
+        long takeElapsedMillis(long requestId) {
+            Long timedOutAt = timeouts.remove(requestId);
+            if (timedOutAt == null) {
+                return -1;
+            }
+            long elapsed = clock.getAsLong() - timedOutAt;
+            return elapsed >= RETENTION_NANOS ? -1 : TimeUnit.NANOSECONDS.toMillis(elapsed);
+        }
+
+        void clear() {
+            timeouts.clear();
         }
     }
 
