@@ -165,7 +165,7 @@ public class NettyPortUnificationServerHandler extends ByteToMessageDecoder {
 
     private void enableSsl(ChannelHandlerContext ctx, ProviderCert providerConnectionConfig) {
         ChannelPipeline p = ctx.pipeline();
-        SslContext sslContext = SslContexts.buildServerSslContext(providerConnectionConfig);
+        SslContext sslContext = SslContexts.buildServerSslContext(url, providerConnectionConfig);
         p.addLast("ssl", sslContext.newHandler(ctx.alloc()));
         p.addLast(
                 "unificationA",
