@@ -17,12 +17,15 @@
 package org.apache.dubbo.rpc.protocol.tri.call;
 
 import org.apache.dubbo.common.URL;
+import org.apache.dubbo.common.diagnostics.DiagnosticSpan;
 import org.apache.dubbo.common.logger.ErrorTypeAwareLogger;
 import org.apache.dubbo.common.logger.LoggerFactory;
 import org.apache.dubbo.remoting.api.connection.AbstractConnectionClient;
 import org.apache.dubbo.remoting.api.connection.ConnectionStateProvider;
 import org.apache.dubbo.rpc.TriRpcStatus;
+import org.apache.dubbo.rpc.diagnostics.RpcDiagnostics;
 import org.apache.dubbo.rpc.model.FrameworkModel;
+import org.apache.dubbo.rpc.model.MethodDescriptor;
 import org.apache.dubbo.rpc.protocol.tri.RequestMetadata;
 import org.apache.dubbo.rpc.protocol.tri.compressor.Compressor;
 import org.apache.dubbo.rpc.protocol.tri.compressor.Identity;
@@ -33,6 +36,7 @@ import org.apache.dubbo.rpc.protocol.tri.transport.TripleWriteQueue;
 
 import java.io.InputStream;
 import java.util.Map;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -94,6 +98,11 @@ public class TripleClientCall implements ClientCall, ClientStream.Listener {
     @Override
     public void onMessage(InputStream message, int messageLength, boolean isReturnTriException) {
         if (done) {
+            diagnostic(
+                    "transport.lateResponse",
+                    "failure",
+                    "LATE_RESPONSE",
+                    RpcDiagnostics.fields("messageLength", messageLength));
             LOGGER.warn(
                     PROTOCOL_STREAM_LISTENER,
                     "",
@@ -102,11 +111,24 @@ public class TripleClientCall implements ClientCall, ClientStream.Listener {
                             + requestMetadata.service + " method=" + requestMetadata.method.getMethodName());
             return;
         }
+        boolean decoded = false;
         try {
             // Use the new InputStream-based parseResponse method
             Object unpacked = requestMetadata.packableMethod.parseResponse(message, isReturnTriException);
+            decoded = true;
+            diagnostic(
+                    "codec.client.decode",
+                    "success",
+                    "",
+                    RpcDiagnostics.fields("messageLength", messageLength, "protocol", "tri"));
             listener.onMessage(unpacked, messageLength);
         } catch (Throwable t) {
+            diagnostic(
+                    decoded ? "callback.failure" : "codec.client.decode",
+                    "failure",
+                    decoded ? "RPC_ERROR" : "SERIALIZATION",
+                    RpcDiagnostics.fields(
+                            "protocol", "tri", "exceptionType", t.getClass().getName()));
             TriRpcStatus status = TriRpcStatus.INTERNAL
                     .withDescription("Deserialize response failed")
                     .withCause(t);
@@ -148,6 +170,18 @@ public class TripleClientCall implements ClientCall, ClientStream.Listener {
             done = true;
         }
         finishStreamResources(status.isOk() ? null : status.asException());
+        diagnostic(
+                "stream.complete",
+                status.isOk() ? "success" : "failure",
+                status.isOk()
+                        ? ""
+                        : status.code == TriRpcStatus.Code.CANCELLED
+                                ? "CANCELLED"
+                                : RpcDiagnostics.reason(status.asException()),
+                RpcDiagnostics.fields("status", status.code));
+        if (requestMetadata != null && requestMetadata.method.getRpcType() != MethodDescriptor.RpcType.UNARY) {
+            RpcDiagnostics.streamCompleted(requestMetadata.diagnosticSpan, status.isOk() ? null : status.asException());
+        }
         try {
             listener.onClose(status, StreamUtils.toAttachments(attachments), isReturnTriException);
         } catch (Throwable t) {
@@ -221,6 +255,11 @@ public class TripleClientCall implements ClientCall, ClientStream.Listener {
             cancellationCause = t;
             canceled = true;
         }
+        Throwable diagnosticFailure = t == null ? new CancellationException("Cancelled by client") : t;
+        diagnostic("transport.cancel", "failure", RpcDiagnostics.reason(diagnosticFailure), RpcDiagnostics.fields());
+        if (requestMetadata != null) {
+            RpcDiagnostics.streamCompleted(requestMetadata.diagnosticSpan, diagnosticFailure);
+        }
         // A stream can exist before its first request header, especially for client streaming.
         // Cancellation must also close that stream and prevent a later send from reviving the call.
         cancelAllocatedStream(t);
@@ -283,6 +322,7 @@ public class TripleClientCall implements ClientCall, ClientStream.Listener {
             stream.sendHeader(requestMetadata.toHeaders());
         }
         final byte[] data;
+        boolean encoded = false;
         try {
             byte[] retained = requestMetadata.retryAttempt == null
                     ? null
@@ -291,14 +331,31 @@ public class TripleClientCall implements ClientCall, ClientStream.Listener {
             if (retained == null && requestMetadata.retryAttempt != null) {
                 requestMetadata.retryAttempt.getState().remember(data);
             }
+            diagnostic(
+                    "codec.client.encode",
+                    "success",
+                    "",
+                    RpcDiagnostics.fields("protocol", "tri", "messageLength", data.length));
             int compressed = Identity.MESSAGE_ENCODING.equals(requestMetadata.compressor.getMessageEncoding()) ? 0 : 1;
             final byte[] compress = requestMetadata.compressor.compress(data);
+            encoded = true;
             stream.sendMessage(compress, compressed).addListener(f -> {
+                diagnostic(
+                        "transport.write",
+                        f.isSuccess() ? "success" : "failure",
+                        f.isSuccess() ? "" : "NETWORK",
+                        RpcDiagnostics.fields());
                 if (!f.isSuccess()) {
                     cancelByLocal(f.cause());
                 }
             });
         } catch (Throwable t) {
+            diagnostic(
+                    encoded ? "transport.write" : "codec.client.encode",
+                    "failure",
+                    encoded ? "NETWORK" : "SERIALIZATION",
+                    RpcDiagnostics.fields(
+                            "protocol", "tri", "exceptionType", t.getClass().getName()));
             LOGGER.error(
                     PROTOCOL_FAILED_SERIALIZE_TRIPLE,
                     "",
@@ -372,6 +429,7 @@ public class TripleClientCall implements ClientCall, ClientStream.Listener {
                     // This would cause isReady() to return false because it checks stream == null.
                     this.stream = stream;
                     stream.initStream();
+                    diagnostic("stream.open", "success", "", RpcDiagnostics.fields("protocol", "tri"));
                     if (metadata.streamCancellation != null) {
                         metadata.streamCancellation.addListener(ignored -> {
                             Throwable cause = metadata.streamCancellation.getCancellationCause();
@@ -396,6 +454,11 @@ public class TripleClientCall implements ClientCall, ClientStream.Listener {
             cancelByLocal(error);
             throw error;
         }
+    }
+
+    private void diagnostic(String phase, String outcome, String reason, Map<String, ?> details) {
+        DiagnosticSpan.observe(
+                requestMetadata == null ? null : requestMetadata.diagnosticSpan, phase, outcome, reason, details);
     }
 
     @Override

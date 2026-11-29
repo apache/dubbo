@@ -43,6 +43,7 @@ import org.apache.dubbo.rpc.RpcException;
 import org.apache.dubbo.rpc.RpcInvocation;
 import org.apache.dubbo.rpc.TimeoutCountDown;
 import org.apache.dubbo.rpc.TriRpcStatus;
+import org.apache.dubbo.rpc.diagnostics.RpcDiagnostics;
 import org.apache.dubbo.rpc.model.ApplicationModel;
 import org.apache.dubbo.rpc.model.ConsumerModel;
 import org.apache.dubbo.rpc.model.MethodDescriptor;
@@ -151,6 +152,12 @@ public class TripleInvoker<T> extends AbstractInvoker<T> {
 
     @Override
     protected Result doInvoke(final Invocation invocation) {
+        RpcDiagnostics.stage(
+                invocation,
+                "transport.connection",
+                connectionClient.isConnected() ? "success" : "failure",
+                connectionClient.isConnected() ? "" : "NETWORK",
+                RpcDiagnostics.fields("connected", connectionClient.isConnected(), "protocol", "tri"));
         if (!connectionClient.isConnected()) {
             CompletableFuture<AppResponse> future = new CompletableFuture<>();
             RpcException exception = TriRpcStatus.UNAVAILABLE
@@ -324,7 +331,14 @@ public class TripleInvoker<T> extends AbstractInvoker<T> {
             ClientCall call,
             ExecutorService callbackExecutor) {
 
+        String timeoutSource = RpcUtils.timeoutSource(getUrl(), invocation, RpcUtils.getMethodName(invocation));
         int timeout = RpcUtils.calculateTimeout(getUrl(), invocation, RpcUtils.getMethodName(invocation), 3000);
+        RpcDiagnostics.stage(
+                invocation,
+                "deadline.resolve",
+                timeout <= 0 ? "failure" : "success",
+                timeout <= 0 ? "TIMEOUT" : "",
+                RpcDiagnostics.fields("timeoutMillis", timeout, "timeoutSource", timeoutSource));
         if (timeout <= 0) {
             if (invocation.get(TimeoutCountDown.CALL_ATTRIBUTE) != null) {
                 return AsyncRpcResult.newDefaultAsyncResult(
@@ -347,6 +361,7 @@ public class TripleInvoker<T> extends AbstractInvoker<T> {
                 getUrl().getPath(), methodDescriptor.getMethodName(), getUrl().getAddress(), timeout, callbackExecutor);
 
         RequestMetadata request = createRequest(methodDescriptor, invocation, timeout);
+        future.setDiagnosticSpan(request.diagnosticSpan);
 
         final Object pureArgument;
 
@@ -408,6 +423,17 @@ public class TripleInvoker<T> extends AbstractInvoker<T> {
     RequestMetadata createRequest(MethodDescriptor methodDescriptor, Invocation invocation, Integer timeout) {
         final URL url = getUrl();
         RequestMetadata meta = createRequestMetadata(url, methodDescriptor, invocation, timeout, acceptEncodings);
+        meta.diagnosticSpan = invocation.getDiagnosticSpan();
+        if (methodDescriptor.getRpcType() != UNARY) {
+            RpcDiagnostics.streamOpened(meta.diagnosticSpan);
+        }
+        RpcDiagnostics.stage(
+                invocation,
+                "stream.prepare",
+                "pending",
+                "",
+                RpcDiagnostics.fields(
+                        "rpcType", methodDescriptor.getRpcType(), "protocol", "tri", "timeoutMillis", timeout));
         if (methodDescriptor instanceof PackableMethod) {
             meta.packableMethod = (PackableMethod) methodDescriptor;
         } else {

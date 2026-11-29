@@ -277,6 +277,26 @@ public class RpcUtils {
         return timeout;
     }
 
+    /** Resolve the winning timeout source before calculateTimeout changes invocation attachments. */
+    public static String timeoutSource(URL url, Invocation invocation, String methodName) {
+        if (RpcContext.getClientAttachment().getObjectAttachment(TIME_COUNTDOWN_KEY) != null) {
+            return "propagated-countdown";
+        }
+        if (RpcContext.getClientAttachment().getObjectAttachment(TIMEOUT_KEY) != null) {
+            return "client-context";
+        }
+        if (invocation.getObjectAttachment(TIMEOUT_KEY) != null) {
+            return "invocation";
+        }
+        if (url != null && url.hasParameter(methodName + "." + TIMEOUT_KEY)) {
+            return "method-url";
+        }
+        if (url != null && url.hasParameter(TIMEOUT_KEY)) {
+            return "service-url";
+        }
+        return "default";
+    }
+
     public static int calculateTimeout(URL url, Invocation invocation, String methodName, long defaultTimeout) {
         Object countdown = RpcContext.getClientAttachment().getObjectAttachment(TIME_COUNTDOWN_KEY);
         long timeout = defaultTimeout;

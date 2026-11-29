@@ -16,6 +16,7 @@
  */
 package org.apache.dubbo.rpc.protocol.tri;
 
+import org.apache.dubbo.common.diagnostics.DiagnosticSpan;
 import org.apache.dubbo.common.logger.ErrorTypeAwareLogger;
 import org.apache.dubbo.common.logger.LoggerFactory;
 import org.apache.dubbo.common.resource.GlobalResourceInitializer;
@@ -26,6 +27,7 @@ import org.apache.dubbo.common.timer.TimerTask;
 import org.apache.dubbo.common.utils.NamedThreadFactory;
 import org.apache.dubbo.rpc.AppResponse;
 import org.apache.dubbo.rpc.TriRpcStatus;
+import org.apache.dubbo.rpc.diagnostics.RpcDiagnostics;
 
 import java.text.SimpleDateFormat;
 import java.util.Date;
@@ -48,6 +50,7 @@ public class DeadlineFuture extends CompletableFuture<AppResponse> {
     private final int timeout;
     private final long start = System.currentTimeMillis();
     private final long startNanos = System.nanoTime();
+    private volatile DiagnosticSpan diagnosticSpan;
     private final List<Runnable> timeoutListeners = new CopyOnWriteArrayList<>();
     private final AtomicBoolean completionStarted = new AtomicBoolean();
     private volatile boolean cancelledOrTimedOut;
@@ -84,6 +87,16 @@ public class DeadlineFuture extends CompletableFuture<AppResponse> {
     }
 
     public void received(TriRpcStatus status, AppResponse appResponse) {
+        DiagnosticSpan.observe(
+                diagnosticSpan,
+                isDone() ? "transport.lateResponse" : "transport.received",
+                isDone() ? "failure" : "success",
+                isDone() ? "LATE_RESPONSE" : "",
+                RpcDiagnostics.fields(
+                        "protocol",
+                        "tri",
+                        "elapsedMillis",
+                        TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos)));
         if (!timeoutTask.isCancelled()) {
             timeoutTask.cancel();
         }
@@ -112,6 +125,10 @@ public class DeadlineFuture extends CompletableFuture<AppResponse> {
         }
     }
 
+    public void setDiagnosticSpan(DiagnosticSpan span) {
+        diagnosticSpan = span;
+    }
+
     public List<Runnable> getTimeoutListeners() {
         return timeoutListeners;
     }
@@ -126,6 +143,14 @@ public class DeadlineFuture extends CompletableFuture<AppResponse> {
 
     @Override
     public boolean cancel(boolean mayInterruptIfRunning) {
+        if (!isDone()) {
+            DiagnosticSpan.observe(
+                    diagnosticSpan,
+                    "transport.cancel",
+                    "failure",
+                    "CANCELLED",
+                    RpcDiagnostics.fields("protocol", "tri"));
+        }
         timeoutTask.cancel();
         doReceived(TriRpcStatus.CANCELLED, new AppResponse(TriRpcStatus.CANCELLED.asException()));
         return true;
@@ -162,7 +187,7 @@ public class DeadlineFuture extends CompletableFuture<AppResponse> {
         long nowTimestamp = System.currentTimeMillis();
         long timerElapsed = TimeUnit.NANOSECONDS.toMillis(timerFiredNanos - startNanos);
         long callbackWait = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - timerFiredNanos);
-        return "Waiting server-side response timeout by scan timer. start time: "
+        return "Waiting for response timeout (client observed) by scan timer. start time: "
                 + (new SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS").format(new Date(start)))
                 + ", end time: " + (new SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS").format(new Date(nowTimestamp)))
                 + ", timeout: " + timeout + " ms, timer elapsed: " + timerElapsed + " ms, timeout callback wait: "
@@ -192,6 +217,27 @@ public class DeadlineFuture extends CompletableFuture<AppResponse> {
         }
 
         private void notifyTimeout(long timerFiredNanos) {
+            if (!DeadlineFuture.this.isDone()) {
+                long now = System.nanoTime();
+                DiagnosticSpan.observe(
+                        diagnosticSpan,
+                        "transport.timeout",
+                        "failure",
+                        "TIMEOUT",
+                        RpcDiagnostics.fields(
+                                "protocol",
+                                "tri",
+                                "timeoutMillis",
+                                DeadlineFuture.this.timeout,
+                                "elapsedMillis",
+                                TimeUnit.NANOSECONDS.toMillis(now - startNanos),
+                                "timerElapsedMillis",
+                                TimeUnit.NANOSECONDS.toMillis(timerFiredNanos - startNanos),
+                                "callbackWaitMillis",
+                                TimeUnit.NANOSECONDS.toMillis(now - timerFiredNanos),
+                                "serverExecutionObserved",
+                                false));
+            }
             final TriRpcStatus status =
                     TriRpcStatus.DEADLINE_EXCEEDED.withDescription(getTimeoutMessage(timerFiredNanos));
             AppResponse timeoutResponse = new AppResponse();

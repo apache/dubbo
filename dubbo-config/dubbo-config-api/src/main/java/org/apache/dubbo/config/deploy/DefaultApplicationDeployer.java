@@ -31,6 +31,7 @@ import org.apache.dubbo.common.deploy.ApplicationDeployer;
 import org.apache.dubbo.common.deploy.DeployListener;
 import org.apache.dubbo.common.deploy.DeployState;
 import org.apache.dubbo.common.deploy.ModuleDeployer;
+import org.apache.dubbo.common.diagnostics.DiagnosticRecorder;
 import org.apache.dubbo.common.extension.ExtensionLoader;
 import org.apache.dubbo.common.lang.ShutdownHookCallbacks;
 import org.apache.dubbo.common.logger.ErrorTypeAwareLogger;
@@ -224,6 +225,9 @@ public class DefaultApplicationDeployer extends AbstractDeployer<ApplicationMode
             startConfigCenter();
 
             loadApplicationConfigs();
+
+            DiagnosticRecorder.get(applicationModel)
+                    .configure(applicationModel.getModelEnvironment().getConfiguration());
 
             initModuleDeployers();
 
