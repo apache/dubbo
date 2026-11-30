@@ -16,9 +16,11 @@
  */
 package org.apache.dubbo.rpc.protocol.tri;
 
+import org.apache.dubbo.common.diagnostics.DiagnosticSpan;
 import org.apache.dubbo.remoting.http12.HttpHeaderNames;
 import org.apache.dubbo.remoting.http12.message.MediaType;
 import org.apache.dubbo.rpc.CancellationContext;
+import org.apache.dubbo.rpc.TimeoutCountDown;
 import org.apache.dubbo.rpc.model.MethodDescriptor;
 import org.apache.dubbo.rpc.model.PackableMethod;
 import org.apache.dubbo.rpc.protocol.tri.compressor.Compressor;
@@ -34,6 +36,7 @@ import io.netty.util.AsciiString;
 
 public class RequestMetadata {
 
+    public transient DiagnosticSpan diagnosticSpan;
     public AsciiString scheme;
     public String application;
     public String service;
@@ -42,8 +45,11 @@ public class RequestMetadata {
     public String address;
     public String acceptEncoding;
     public String timeout;
+    public TimeoutCountDown deadline;
+    public UnaryRetryState.Attempt retryAttempt;
     public Compressor compressor;
     public CancellationContext cancellationContext;
+    public CancellationContext streamCancellation;
     public MethodDescriptor method;
     public PackableMethod packableMethod;
     public Map<String, Object> attachments;

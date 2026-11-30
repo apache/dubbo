@@ -18,6 +18,8 @@ package org.apache.dubbo.remoting.transport;
 
 import org.apache.dubbo.common.URL;
 import org.apache.dubbo.common.Version;
+import org.apache.dubbo.common.diagnostics.DiagnosticRecorder;
+import org.apache.dubbo.common.diagnostics.DiagnosticSpan;
 import org.apache.dubbo.common.threadpool.manager.ExecutorRepository;
 import org.apache.dubbo.common.threadpool.manager.FrameworkExecutorRepository;
 import org.apache.dubbo.common.utils.NetUtils;
@@ -26,10 +28,13 @@ import org.apache.dubbo.remoting.ChannelHandler;
 import org.apache.dubbo.remoting.Client;
 import org.apache.dubbo.remoting.Constants;
 import org.apache.dubbo.remoting.RemotingException;
+import org.apache.dubbo.remoting.api.connection.ConnectionStateProvider;
+import org.apache.dubbo.remoting.exchange.Request;
 import org.apache.dubbo.remoting.transport.dispatcher.ChannelHandlers;
 import org.apache.dubbo.rpc.model.FrameworkModel;
 
 import java.net.InetSocketAddress;
+import java.util.Collections;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.locks.Lock;
@@ -51,6 +56,7 @@ import static org.apache.dubbo.remoting.utils.UrlUtils.getIdleTimeout;
 public abstract class AbstractClient extends AbstractEndpoint implements Client {
 
     private Lock connectLock;
+    private final String diagnosticId = DiagnosticRecorder.newId("connection");
 
     private final boolean needReconnect;
 
@@ -87,6 +93,18 @@ public abstract class AbstractClient extends AbstractEndpoint implements Client 
                     "Failed to start " + getClass().getSimpleName() + " " + NetUtils.getLocalAddress()
                             + " connect to the server " + getRemoteAddress() + ", cause: " + t.getMessage(),
                     t);
+        }
+
+        if (Boolean.TRUE.equals(url.getAttribute(ConnectionStateProvider.ASYNC_CONNECT_ATTRIBUTE))) {
+            connectivityExecutor.execute(() -> {
+                try {
+                    connect();
+                } catch (RemotingException error) {
+                    logger.warn(
+                            TRANSPORT_FAILED_CONNECT_PROVIDER, "", "", "Asynchronous initial connection failed", error);
+                }
+            });
+            return;
         }
 
         try {
@@ -235,7 +253,25 @@ public abstract class AbstractClient extends AbstractEndpoint implements Client 
     @Override
     public void send(Object message, boolean sent) throws RemotingException {
         if (needReconnect && !isConnected()) {
-            connect();
+            long started = System.nanoTime();
+            DiagnosticSpan span = message instanceof Request ? ((Request) message).getDiagnosticSpan() : null;
+            try {
+                connect();
+                DiagnosticSpan.observe(
+                        span,
+                        "transport.connect",
+                        "success",
+                        "",
+                        Collections.singletonMap("elapsedNanos", System.nanoTime() - started));
+            } catch (RemotingException error) {
+                DiagnosticSpan.observe(
+                        span,
+                        "transport.connect",
+                        "failure",
+                        "NETWORK",
+                        Collections.singletonMap("elapsedNanos", System.nanoTime() - started));
+                throw error;
+            }
         }
         Channel channel = getChannel();
         // TODO Can the value returned by getChannel() be null? need improvement.
@@ -247,6 +283,8 @@ public abstract class AbstractClient extends AbstractEndpoint implements Client 
 
     protected void connect() throws RemotingException {
         connectLock.lock();
+        long started = System.nanoTime();
+        boolean attempted = false;
 
         try {
             if (isConnected()) {
@@ -264,6 +302,7 @@ public abstract class AbstractClient extends AbstractEndpoint implements Client 
                 return;
             }
 
+            attempted = true;
             doConnect();
 
             if (!isConnected()) {
@@ -275,6 +314,7 @@ public abstract class AbstractClient extends AbstractEndpoint implements Client 
                                 + ", cause: Connect wait timeout: " + getConnectTimeout() + "ms.");
 
             } else {
+                ConnectionDiagnostics.observe(this, diagnosticId, "connection.connected", null, started);
                 if (logger.isInfoEnabled()) {
                     logger.info("Successfully connect to server " + getRemoteAddress() + " from "
                             + getClass().getSimpleName() + " "
@@ -284,9 +324,15 @@ public abstract class AbstractClient extends AbstractEndpoint implements Client 
             }
 
         } catch (RemotingException e) {
+            if (attempted) {
+                ConnectionDiagnostics.observe(this, diagnosticId, "connection.failed", e, started);
+            }
             throw e;
 
         } catch (Throwable e) {
+            if (attempted) {
+                ConnectionDiagnostics.observe(this, diagnosticId, "connection.failed", e, started);
+            }
             throw new RemotingException(
                     this,
                     "Failed to connect to server " + getRemoteAddress() + " from "
@@ -317,6 +363,7 @@ public abstract class AbstractClient extends AbstractEndpoint implements Client 
                 logger.warn(TRANSPORT_FAILED_CLOSE, "", "", e.getMessage(), e);
             }
         } finally {
+            ConnectionDiagnostics.observe(this, diagnosticId, "connection.disconnected", null, System.nanoTime());
             connectLock.unlock();
         }
     }
@@ -364,7 +411,20 @@ public abstract class AbstractClient extends AbstractEndpoint implements Client 
             return;
         }
 
-        connectLock.lock();
+        boolean asyncConnect =
+                Boolean.TRUE.equals(getUrl().getAttribute(ConnectionStateProvider.ASYNC_CONNECT_ATTRIBUTE));
+        if (asyncConnect && !connectLock.tryLock()) {
+            // A pending native connection must not hold Reference destruction until connect timeout.
+            super.close();
+            try {
+                doClose();
+            } catch (Throwable error) {
+                logger.warn(TRANSPORT_FAILED_CLOSE, "", "", error.getMessage(), error);
+            }
+            return;
+        } else if (!asyncConnect) {
+            connectLock.lock();
+        }
         try {
             if (isClosed()) {
                 logger.warn(

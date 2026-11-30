@@ -17,8 +17,11 @@
 package org.apache.dubbo.rpc.protocol.tri.stream;
 
 import org.apache.dubbo.common.URL;
+import org.apache.dubbo.common.threadpool.ThreadlessExecutor;
 import org.apache.dubbo.remoting.http12.HttpHeaderNames;
 import org.apache.dubbo.remoting.http12.message.MediaType;
+import org.apache.dubbo.rpc.AsyncRpcResult;
+import org.apache.dubbo.rpc.RpcInvocation;
 import org.apache.dubbo.rpc.TriRpcStatus;
 import org.apache.dubbo.rpc.model.ApplicationModel;
 import org.apache.dubbo.rpc.model.MethodDescriptor;
@@ -40,8 +43,12 @@ import org.apache.dubbo.rpc.protocol.tri.support.IGreeter;
 import org.apache.dubbo.rpc.protocol.tri.transport.H2TransportListener;
 import org.apache.dubbo.rpc.protocol.tri.transport.TripleWriteQueue;
 
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 
+import com.google.rpc.Status;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
 import io.netty.channel.embedded.EmbeddedChannel;
@@ -49,10 +56,13 @@ import io.netty.channel.nio.NioEventLoopGroup;
 import io.netty.handler.codec.http.HttpResponseStatus;
 import io.netty.handler.codec.http.HttpScheme;
 import io.netty.handler.codec.http2.DefaultHttp2Headers;
+import io.netty.handler.codec.http2.Http2Error;
 import io.netty.handler.codec.http2.Http2StreamChannel;
 import io.netty.util.concurrent.ImmediateEventExecutor;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
@@ -114,10 +124,6 @@ class TripleClientStreamTest {
         verify(writeQueue).enqueueFuture(any(EndStreamQueueCommand.class), any(Executor.class));
         verify(writeQueue, times(3)).enqueueFuture(any(QueuedCommand.class), any(Executor.class));
 
-        stream.cancelByLocal(TriRpcStatus.CANCELLED);
-        verify(writeQueue, times(1)).enqueue(any(CancelQueueCommand.class));
-        verify(writeQueue, times(3)).enqueueFuture(any(QueuedCommand.class), any(Executor.class));
-
         H2TransportListener transportListener = stream.createTransportListener();
         DefaultHttp2Headers headers = new DefaultHttp2Headers();
         headers.scheme(HttpScheme.HTTP.name()).status(HttpResponseStatus.OK.codeAsText());
@@ -130,6 +136,183 @@ class TripleClientStreamTest {
         final ByteBuf buf = Unpooled.wrappedBuffer(data);
         transportListener.onData(buf, false);
         Assertions.assertEquals(1, listener.message.length);
+
+        stream.cancelByLocal(TriRpcStatus.CANCELLED);
+        verify(writeQueue, times(1)).enqueue(any(CancelQueueCommand.class));
+        verify(writeQueue, times(3)).enqueueFuture(any(QueuedCommand.class), any(Executor.class));
+        channel.finishAndReleaseAll();
+    }
+
+    @ParameterizedTest
+    @EnumSource(Termination.class)
+    void releasesBufferedAndLateDataWhenStreamTerminates(Termination termination) {
+        try (ClientStreamFixture fixture = new ClientStreamFixture(ImmediateEventExecutor.INSTANCE)) {
+            ByteBuf buffered = fixture.receiveBufferedMessage();
+            Assertions.assertEquals(1, buffered.refCnt());
+
+            switch (termination) {
+                case LOCAL_CANCEL:
+                    fixture.stream.cancelByLocal(TriRpcStatus.CANCELLED);
+                    break;
+                case REMOTE_RESET:
+                    fixture.transport.cancelByRemote(Http2Error.CANCEL.code());
+                    break;
+                case CHANNEL_CLOSE:
+                    fixture.transport.onClose();
+                    break;
+                default:
+                    throw new AssertionError(termination);
+            }
+
+            Assertions.assertEquals(0, buffered.refCnt());
+            ByteBuf late = Unpooled.buffer().writeByte(1);
+            fixture.transport.onData(late, false);
+            Assertions.assertEquals(0, late.refCnt());
+            Assertions.assertNull(fixture.listener.message);
+        }
+    }
+
+    @Test
+    void synchronousTimeoutReleasesBufferedDataAndDropsLaterFrames() throws Exception {
+        ThreadlessExecutor executor = new ThreadlessExecutor();
+        try (ClientStreamFixture fixture = new ClientStreamFixture(executor)) {
+            ByteBuf buffered = fixture.receiveBufferedMessage();
+            executor.waitAndDrain(System.nanoTime());
+            Assertions.assertEquals(1, buffered.refCnt());
+
+            AsyncRpcResult result = new AsyncRpcResult(new CompletableFuture<>(), new RpcInvocation());
+            result.setExecutor(executor);
+            Assertions.assertThrows(TimeoutException.class, () -> result.get(1, TimeUnit.MILLISECONDS));
+            Assertions.assertEquals(0, buffered.refCnt());
+
+            ByteBuf late = Unpooled.buffer().writeByte(1);
+            fixture.transport.onData(late, false);
+            Assertions.assertEquals(0, late.refCnt());
+            Assertions.assertNull(fixture.listener.status);
+        } finally {
+            executor.shutdown();
+        }
+    }
+
+    @Test
+    void preservesBufferedMessageWhenChannelClosesAfterNormalTrailers() {
+        try (ClientStreamFixture fixture = new ClientStreamFixture(ImmediateEventExecutor.INSTANCE)) {
+            ByteBuf buffered = fixture.receiveBufferedMessage();
+            DefaultHttp2Headers trailers = new DefaultHttp2Headers();
+            trailers.set(TripleHeaderEnum.STATUS_KEY.getKey(), String.valueOf(TriRpcStatus.Code.OK.code));
+            fixture.transport.onHeader(trailers, true);
+            fixture.transport.onClose();
+
+            Assertions.assertEquals(1, buffered.refCnt());
+            Assertions.assertNull(fixture.listener.status);
+            fixture.stream.request(1);
+            Assertions.assertArrayEquals(new byte[] {42}, fixture.listener.message);
+            Assertions.assertTrue(fixture.listener.status.isOk());
+            Assertions.assertEquals(0, buffered.refCnt());
+        }
+    }
+
+    private enum Termination {
+        LOCAL_CANCEL,
+        REMOTE_RESET,
+        CHANNEL_CLOSE
+    }
+
+    private static final class ClientStreamFixture implements AutoCloseable {
+        final EmbeddedChannel channel = new EmbeddedChannel();
+        final MockClientStreamListener listener = new MockClientStreamListener();
+        final AbstractTripleClientStream stream;
+        final H2TransportListener transport;
+
+        ClientStreamFixture(Executor executor) {
+            URL url = URL.valueOf("tri://127.0.0.1:8080/foo.bar.service");
+            Http2StreamChannel streamChannel = mock(Http2StreamChannel.class);
+            when(streamChannel.parent()).thenReturn(channel);
+            stream = new Http2TripleClientStream(
+                    url.getOrDefaultFrameworkModel(), executor, mock(TripleWriteQueue.class), listener, streamChannel);
+            stream.initStream();
+            stream.getStreamChannelFuture().complete(streamChannel);
+            transport = stream.createTransportListener();
+        }
+
+        ByteBuf receiveBufferedMessage() {
+            DefaultHttp2Headers headers = new DefaultHttp2Headers();
+            headers.status(HttpResponseStatus.OK.codeAsText());
+            headers.set(HttpHeaderNames.CONTENT_TYPE.getKey(), MediaType.APPLICATION_GRPC_PROTO.getName());
+            transport.onHeader(headers, false);
+            ByteBuf data = Unpooled.wrappedBuffer(new byte[] {0, 0, 0, 0, 1, 42});
+            transport.onData(data, false);
+            return data;
+        }
+
+        @Override
+        public void close() {
+            stream.cancelByLocal(TriRpcStatus.CANCELLED);
+            channel.finishAndReleaseAll();
+        }
+    }
+
+    @Test
+    void statusDetailsMessageWithPercentSign() {
+        // grpc-java and grpc-go percent-encode grpc-message, but not the message inside grpc-status-details-bin
+        TriRpcStatus status = receiveErrorTrailers("C++ quota 100%25 used", "C++ quota 100% used");
+        Assertions.assertNotNull(status);
+        Assertions.assertEquals(TriRpcStatus.Code.INVALID_ARGUMENT, status.code);
+        Assertions.assertEquals("C++ quota 100% used", status.description);
+    }
+
+    @Test
+    void statusDetailsMessageWithPercentEscape() {
+        String message = "redirect_uri https%3A%2F%2Fa.example%2Fcb not registered";
+        TriRpcStatus status =
+                receiveErrorTrailers("redirect_uri https%253A%252F%252Fa.example%252Fcb not registered", message);
+        Assertions.assertEquals(message, status.description);
+    }
+
+    @Test
+    void statusDetailsMessageFromDubbo32Provider() {
+        // Dubbo 3.0 to 3.2 providers percent-encode the message in grpc-message and in the status details
+        String encoded = "not%20found%3A%20%E4%B8%AD%E6%96%87%20a%2Bb";
+        Assertions.assertEquals("not found: 中文 a+b", receiveErrorTrailers(encoded, encoded).description);
+        Assertions.assertEquals("not found: 中文 a+b", receiveErrorTrailers(null, encoded).description);
+    }
+
+    /**
+     * Sends a trailers-only INVALID_ARGUMENT response with grpc-status-details-bin to a client stream.
+     */
+    private static TriRpcStatus receiveErrorTrailers(String grpcMessage, String detailsMessage) {
+        final URL url = URL.valueOf("tri://127.0.0.1:8080/foo.bar.service");
+        MockClientStreamListener listener = new MockClientStreamListener();
+        TripleWriteQueue writeQueue = mock(TripleWriteQueue.class);
+        final EmbeddedChannel channel = new EmbeddedChannel();
+        Http2StreamChannel http2StreamChannel = mock(Http2StreamChannel.class);
+        when(http2StreamChannel.isActive()).thenReturn(true);
+        when(http2StreamChannel.newSucceededFuture()).thenReturn(channel.newSucceededFuture());
+        when(http2StreamChannel.parent()).thenReturn(channel);
+        AbstractTripleClientStream stream = new Http2TripleClientStream(
+                url.getOrDefaultFrameworkModel(),
+                ImmediateEventExecutor.INSTANCE,
+                writeQueue,
+                listener,
+                http2StreamChannel);
+        stream.initStream();
+        // the mocked write queue does not run CreateStreamQueueCommand
+        stream.getStreamChannelFuture().complete(http2StreamChannel);
+
+        Status details = Status.newBuilder()
+                .setCode(TriRpcStatus.Code.INVALID_ARGUMENT.code)
+                .setMessage(detailsMessage)
+                .build();
+        DefaultHttp2Headers trailers = new DefaultHttp2Headers();
+        trailers.status(HttpResponseStatus.OK.codeAsText());
+        trailers.set(HttpHeaderNames.CONTENT_TYPE.getKey(), MediaType.APPLICATION_GRPC_PROTO.getName());
+        trailers.set(TripleHeaderEnum.STATUS_KEY.getKey(), String.valueOf(TriRpcStatus.Code.INVALID_ARGUMENT.code));
+        if (grpcMessage != null) {
+            trailers.set(TripleHeaderEnum.MESSAGE_KEY.getKey(), grpcMessage);
+        }
+        trailers.set(TripleHeaderEnum.STATUS_DETAIL_KEY.getKey(), StreamUtils.encodeBase64ASCII(details.toByteArray()));
+        stream.createTransportListener().onHeader(trailers, true);
+        return listener.status;
     }
 
     @Test

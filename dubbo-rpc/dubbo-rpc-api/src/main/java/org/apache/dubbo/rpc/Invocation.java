@@ -17,6 +17,9 @@
 package org.apache.dubbo.rpc;
 
 import org.apache.dubbo.common.Experimental;
+import org.apache.dubbo.common.diagnostics.DiagnosticCarrier;
+import org.apache.dubbo.common.diagnostics.DiagnosticSpan;
+import org.apache.dubbo.rpc.diagnostics.RpcDiagnostics;
 import org.apache.dubbo.rpc.model.ModuleModel;
 import org.apache.dubbo.rpc.model.ScopeModelUtil;
 import org.apache.dubbo.rpc.model.ServiceModel;
@@ -34,7 +37,13 @@ import java.util.stream.Stream;
  * @see org.apache.dubbo.rpc.Invoker#invoke(Invocation)
  * @see org.apache.dubbo.rpc.RpcInvocation
  */
-public interface Invocation {
+public interface Invocation extends DiagnosticCarrier {
+
+    @Override
+    @Transient
+    default DiagnosticSpan getDiagnosticSpan() {
+        return RpcDiagnostics.span(this);
+    }
 
     String getTargetServiceUniqueName();
 
