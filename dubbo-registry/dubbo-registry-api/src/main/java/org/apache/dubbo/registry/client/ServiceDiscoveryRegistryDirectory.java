@@ -49,6 +49,7 @@ import org.apache.dubbo.rpc.RpcInvocation;
 import org.apache.dubbo.rpc.RpcServiceContext;
 import org.apache.dubbo.rpc.cluster.Configurator;
 import org.apache.dubbo.rpc.cluster.RouterChain;
+import org.apache.dubbo.rpc.cluster.SingleRouterChain;
 import org.apache.dubbo.rpc.cluster.directory.StaticDirectory;
 import org.apache.dubbo.rpc.cluster.router.state.BitList;
 import org.apache.dubbo.rpc.model.ModuleModel;
@@ -141,6 +142,30 @@ public class ServiceDiscoveryRegistryDirectory<T> extends DynamicDirectory<T> {
     }
 
     @Override
+    public List<Invoker<T>> doList(
+            SingleRouterChain<T> singleRouterChain, BitList<Invoker<T>> invokers, Invocation invocation) {
+        try {
+            return super.doList(singleRouterChain, invokers, invocation);
+        } catch (RpcException error) {
+            URL registryUrl = getUrl();
+            URL reference = getConsumerUrl();
+            boolean nativeRegistry =
+                    "xds".equals(registryUrl.getProtocol()) || "xds".equals(registryUrl.getParameter(REGISTRY_KEY));
+            if (nativeRegistry
+                    && "dubbo".equals(reference.getParameter(PROTOCOL_KEY, reference.getProtocol()))
+                    && error.isForbidden()
+                    && forbidden
+                    && isEmpty()) {
+                // Binary discovery keeps its ordinary Cluster policy. Classify only the directory
+                // failure before dispatch; a provider authorization failure is never caught here.
+                throw new RpcException(
+                        RpcException.NETWORK_EXCEPTION, "Native xDS has no discovered binary providers", error);
+            }
+            throw error;
+        }
+    }
+
+    @Override
     public void subscribe(URL url) {
         if (moduleModel
                 .modelEnvironment()
@@ -198,6 +223,7 @@ public class ServiceDiscoveryRegistryDirectory<T> extends DynamicDirectory<T> {
         if (isDestroyed()) {
             return;
         }
+        diagnostics.received(instanceUrls, "application");
         // Set the context of the address notification thread.
         RpcServiceContext.getServiceContext().setConsumerUrl(getConsumerUrl());
 
@@ -335,6 +361,7 @@ public class ServiceDiscoveryRegistryDirectory<T> extends DynamicDirectory<T> {
         } else {
             this.forbidden = false; // Allow accessing
             if (CollectionUtils.isEmpty(invokerUrls)) {
+                diagnostics.rejected("EMPTY_PROTECTION", 0);
                 logger.warn(
                         PROTOCOL_UNSUPPORTED,
                         "",
@@ -367,11 +394,14 @@ public class ServiceDiscoveryRegistryDirectory<T> extends DynamicDirectory<T> {
                         new LinkedHashMap<>(Math.round(1 + localUrlInvokerMap.size() / DEFAULT_HASHMAP_LOAD_FACTOR));
                 localUrlInvokerMap.forEach(oldUrlInvokerMap::put);
             }
+            long conversionStarted = System.nanoTime();
             Map<ProtocolServiceKeyWithAddress, Invoker<T>> newUrlInvokerMap =
                     toInvokers(oldUrlInvokerMap, invokerUrls); // Translate url list to Invoker map
+            diagnostics.converted(invokerUrls.size(), newUrlInvokerMap.size(), conversionStarted);
             logger.info(String.format("Refreshed invoker size %s from registry %s", newUrlInvokerMap.size(), this));
 
             if (CollectionUtils.isEmptyMap(newUrlInvokerMap)) {
+                diagnostics.rejected("NO_INVOKER_CREATED", invokerUrls.size());
                 logger.error(
                         PROTOCOL_UNSUPPORTED,
                         "",
@@ -473,8 +503,9 @@ public class ServiceDiscoveryRegistryDirectory<T> extends DynamicDirectory<T> {
                     || !consumerProtocolServiceKey.isSameWith(matchedProtocolServiceKeys.get(0));
 
             for (ProtocolServiceKey matchedProtocolServiceKey : matchedProtocolServiceKeys) {
-                ProtocolServiceKeyWithAddress protocolServiceKeyWithAddress =
-                        new ProtocolServiceKeyWithAddress(matchedProtocolServiceKey, instanceAddressURL.getAddress());
+                ProtocolServiceKeyWithAddress protocolServiceKeyWithAddress = new ProtocolServiceKeyWithAddress(
+                        matchedProtocolServiceKey,
+                        instanceAddressURL.getInstance().getAddressIdentity());
                 Invoker<T> invoker =
                         oldUrlInvokerMap == null ? null : oldUrlInvokerMap.get(protocolServiceKeyWithAddress);
                 if (invoker == null

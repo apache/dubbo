@@ -31,7 +31,10 @@ import org.apache.dubbo.remoting.transport.netty4.ssl.SslClientTlsHandler;
 import org.apache.dubbo.remoting.transport.netty4.ssl.SslContexts;
 import org.apache.dubbo.remoting.utils.UrlUtils;
 
+import javax.net.ssl.SSLException;
+
 import java.net.InetSocketAddress;
+import java.util.function.Supplier;
 
 import io.netty.bootstrap.Bootstrap;
 import io.netty.buffer.PooledByteBufAllocator;
@@ -47,6 +50,7 @@ import io.netty.handler.timeout.IdleStateHandler;
 import io.netty.util.concurrent.EventExecutorGroup;
 
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
+import static java.util.concurrent.TimeUnit.NANOSECONDS;
 import static org.apache.dubbo.common.constants.LoggerCodeConstants.TRANSPORT_CLIENT_CONNECT_TIMEOUT;
 import static org.apache.dubbo.common.constants.LoggerCodeConstants.TRANSPORT_FAILED_CONNECT_PROVIDER;
 import static org.apache.dubbo.common.constants.LoggerCodeConstants.TRANSPORT_FAILED_DISCONNECT_PROVIDER;
@@ -118,15 +122,19 @@ public class NettyClient extends AbstractClient {
                 .channel(socketChannelClass());
 
         bootstrap.option(ChannelOption.CONNECT_TIMEOUT_MILLIS, Math.max(DEFAULT_CONNECT_TIMEOUT, getConnectTimeout()));
-        SslContext sslContext = SslContexts.buildClientSslContext(getUrl());
+        Supplier<SslContext> sslContexts = SslContexts.clientSslContexts(getUrl());
         bootstrap.handler(new ChannelInitializer<SocketChannel>() {
 
             @Override
             protected void initChannel(SocketChannel ch) throws Exception {
                 int heartbeatInterval = UrlUtils.getHeartbeat(getUrl());
 
+                SslContext sslContext = sslContexts.get();
                 if (sslContext != null) {
-                    ch.pipeline().addLast("negotiation", new SslClientTlsHandler(sslContext, getConnectAddress()));
+                    ch.pipeline()
+                            .addLast(
+                                    "negotiation",
+                                    SslClientTlsHandler.forUrl(sslContext, getConnectAddress(), getUrl()));
                 }
 
                 NettyCodecAdapter adapter = new NettyCodecAdapter(getCodec(), getUrl(), NettyClient.this);
@@ -183,12 +191,23 @@ public class NettyClient extends AbstractClient {
 
     private void doConnect(InetSocketAddress serverAddress) throws RemotingException {
         long start = System.currentTimeMillis();
+        long deadline = System.nanoTime() + MILLISECONDS.toNanos(getConnectTimeout());
         ChannelFuture future = bootstrap.connect(serverAddress);
+        boolean connected = false;
         try {
-            boolean ret = future.awaitUninterruptibly(getConnectTimeout(), MILLISECONDS);
+            boolean ret = future.awaitUninterruptibly(TlsConnectBudget.remaining(deadline), NANOSECONDS);
 
             if (ret && future.isSuccess()) {
                 Channel newChannel = future.channel();
+                try {
+                    TlsConnectBudget.await(newChannel, deadline);
+                } catch (SSLException error) {
+                    throw new RemotingException(
+                            this, "Failed to connect to " + serverAddress + ": " + error.getMessage(), error);
+                }
+                if (!newChannel.isActive()) {
+                    throw new RemotingException(this, "Connection closed before becoming ready");
+                }
                 try {
                     // Close old channel
                     // copy reference
@@ -219,6 +238,7 @@ public class NettyClient extends AbstractClient {
                         NettyClient.this.channel = newChannel;
                     }
                 }
+                connected = true;
             } else if (future.cause() != null) {
 
                 Throwable cause = future.cause();
@@ -262,9 +282,9 @@ public class NettyClient extends AbstractClient {
                 throw remotingException;
             }
         } finally {
-            // just add new valid channel to NettyChannel's cache
-            if (!isConnected()) {
-                // future.cancel(true);
+            if (!connected) {
+                future.cancel(false);
+                future.channel().close();
             }
         }
     }

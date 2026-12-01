@@ -34,6 +34,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.BDDMockito.given;
 import static org.mockito.Mockito.mock;
 
@@ -67,34 +68,34 @@ class ForkingClusterInvokerTest {
     }
 
     private void resetInvokerToException() {
-        given(invoker1.invoke(invocation)).willThrow(new RuntimeException());
+        given(invoker1.invoke(any())).willThrow(new RuntimeException());
         given(invoker1.getUrl()).willReturn(url);
         given(invoker1.isAvailable()).willReturn(true);
         given(invoker1.getInterface()).willReturn(ForkingClusterInvokerTest.class);
 
-        given(invoker2.invoke(invocation)).willThrow(new RuntimeException());
+        given(invoker2.invoke(any())).willThrow(new RuntimeException());
         given(invoker2.getUrl()).willReturn(url);
         given(invoker2.isAvailable()).willReturn(true);
         given(invoker2.getInterface()).willReturn(ForkingClusterInvokerTest.class);
 
-        given(invoker3.invoke(invocation)).willThrow(new RuntimeException());
+        given(invoker3.invoke(any())).willThrow(new RuntimeException());
         given(invoker3.getUrl()).willReturn(url);
         given(invoker3.isAvailable()).willReturn(true);
         given(invoker3.getInterface()).willReturn(ForkingClusterInvokerTest.class);
     }
 
     private void resetInvokerToNoException() {
-        given(invoker1.invoke(invocation)).willReturn(result);
+        given(invoker1.invoke(any())).willReturn(result);
         given(invoker1.getUrl()).willReturn(url);
         given(invoker1.isAvailable()).willReturn(true);
         given(invoker1.getInterface()).willReturn(ForkingClusterInvokerTest.class);
 
-        given(invoker2.invoke(invocation)).willReturn(result);
+        given(invoker2.invoke(any())).willReturn(result);
         given(invoker2.getUrl()).willReturn(url);
         given(invoker2.isAvailable()).willReturn(true);
         given(invoker2.getInterface()).willReturn(ForkingClusterInvokerTest.class);
 
-        given(invoker3.invoke(invocation)).willReturn(result);
+        given(invoker3.invoke(any())).willReturn(result);
         given(invoker3.getUrl()).willReturn(url);
         given(invoker3.isAvailable()).willReturn(true);
         given(invoker3.getInterface()).willReturn(ForkingClusterInvokerTest.class);
@@ -154,7 +155,7 @@ class ForkingClusterInvokerTest {
         URL url = URL.valueOf("test://test:11/test?forks=-1");
         given(dic.getUrl()).willReturn(url);
         given(dic.getConsumerUrl()).willReturn(url);
-        given(invoker1.invoke(invocation)).willReturn(result);
+        given(invoker1.invoke(any())).willReturn(result);
         given(invoker1.getUrl()).willReturn(url);
         given(invoker1.isAvailable()).willReturn(true);
         given(invoker1.getInterface()).willReturn(ForkingClusterInvokerTest.class);
