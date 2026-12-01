@@ -19,7 +19,9 @@ package org.apache.dubbo.remoting.exchange.support;
 import org.apache.dubbo.common.URL;
 import org.apache.dubbo.common.diagnostics.DiagnosticSpan;
 import org.apache.dubbo.common.serialize.ObjectOutput;
+import org.apache.dubbo.common.threadpool.ThreadlessExecutor;
 import org.apache.dubbo.remoting.Channel;
+import org.apache.dubbo.remoting.TimeoutException;
 import org.apache.dubbo.remoting.buffer.ChannelBuffers;
 import org.apache.dubbo.remoting.exchange.Request;
 import org.apache.dubbo.remoting.exchange.Response;
@@ -31,6 +33,7 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 
 import org.junit.jupiter.api.AfterEach;
@@ -38,7 +41,9 @@ import org.junit.jupiter.api.Test;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -71,6 +76,40 @@ class TransportDiagnosticsTest {
         assertEquals("LATE_RESPONSE", observer.event("transport.lateResponse").get("reason"));
         assertNotNull(observer.event("transport.lateResponse").get("afterTimeoutMillis"));
         assertEquals(null, DefaultFuture.findDiagnosticSpan(request.getId()));
+    }
+
+    @Test
+    void timeoutCorrelatesLateResponseWhenThreadlessExecutorShutsDownDuringSubmission() {
+        Channel channel = new MockedChannel();
+        Request request = new Request();
+        Observer observer = new Observer();
+        request.setDiagnosticSpan(observer);
+        ThreadlessExecutor executor = new ThreadlessExecutor() {
+            @Override
+            public void execute(Runnable task) {
+                DefaultFuture.sent(channel, request);
+                shutdown();
+                super.execute(task);
+            }
+        };
+        DefaultFuture future = DefaultFuture.newFuture(channel, request, 10, executor);
+
+        ExecutionException failure = assertThrows(ExecutionException.class, () -> future.get(5, TimeUnit.SECONDS));
+        assertTrue(assertInstanceOf(TimeoutException.class, failure.getCause()).isServerSide());
+        assertNull(DefaultFuture.getFuture(request.getId()));
+        assertEquals(observer, DefaultFuture.findDiagnosticSpan(request.getId()));
+        assertEquals(
+                "RESPONSE_WAIT_TIMEOUT", observer.event("transport.timeout").get("reason"));
+
+        Response late = new Response(request.getId());
+        late.setStatus(Response.OK);
+        DefaultFuture.received(channel, late);
+        Map<String, Object> evidence = observer.event("transport.lateResponse");
+        assertEquals(request.getId(), evidence.get("requestId"));
+        assertEquals("LATE_RESPONSE", evidence.get("reason"));
+        assertNotNull(evidence.get("afterTimeoutMillis"));
+        assertNull(DefaultFuture.findDiagnosticSpan(request.getId()));
+        assertFalse(DefaultFuture.hasFuture(channel));
     }
 
     @Test
