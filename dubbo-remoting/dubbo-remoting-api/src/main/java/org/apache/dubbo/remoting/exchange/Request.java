@@ -16,6 +16,8 @@
  */
 package org.apache.dubbo.remoting.exchange;
 
+import org.apache.dubbo.common.diagnostics.DiagnosticCarrier;
+import org.apache.dubbo.common.diagnostics.DiagnosticSpan;
 import org.apache.dubbo.common.utils.StringUtils;
 import org.apache.dubbo.common.utils.SystemPropertyConfigUtils;
 
@@ -34,6 +36,25 @@ public class Request {
     private static final AtomicLong INVOKE_ID;
 
     private final long mId;
+
+    private transient DiagnosticSpan diagnosticSpan;
+    private final transient long receivedNanos = System.nanoTime();
+
+    public long getReceivedNanos() {
+        return receivedNanos;
+    }
+
+    public void setDiagnosticSpan(DiagnosticSpan span) {
+        diagnosticSpan = span;
+    }
+
+    public DiagnosticSpan getDiagnosticSpan() {
+        if (diagnosticSpan == null && mData instanceof DiagnosticCarrier) {
+            return ((DiagnosticCarrier) mData).getDiagnosticSpan();
+        }
+
+        return diagnosticSpan;
+    }
 
     private String mVersion;
 

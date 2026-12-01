@@ -42,6 +42,7 @@ import org.apache.dubbo.registry.client.ServiceDiscoveryRegistryDirectory;
 import org.apache.dubbo.registry.client.migration.MigrationClusterInvoker;
 import org.apache.dubbo.registry.client.migration.ServiceDiscoveryMigrationInvoker;
 import org.apache.dubbo.registry.retry.ReExportTask;
+import org.apache.dubbo.registry.support.RegistryDiagnostics;
 import org.apache.dubbo.registry.support.SkipFailbackWrapperException;
 import org.apache.dubbo.rpc.Exporter;
 import org.apache.dubbo.rpc.Invoker;
@@ -54,6 +55,7 @@ import org.apache.dubbo.rpc.cluster.ClusterInvoker;
 import org.apache.dubbo.rpc.cluster.Configurator;
 import org.apache.dubbo.rpc.cluster.Constants;
 import org.apache.dubbo.rpc.cluster.governance.GovernanceRuleRepository;
+import org.apache.dubbo.rpc.diagnostics.RpcDiagnostics;
 import org.apache.dubbo.rpc.model.ApplicationModel;
 import org.apache.dubbo.rpc.model.FrameworkModel;
 import org.apache.dubbo.rpc.model.ModuleModel;
@@ -287,7 +289,26 @@ public class RegistryProtocol implements Protocol, ScopeModelAware {
 
         providerUrl = overrideUrlWithConfig(providerUrl, overrideSubscribeListener);
         // export invoker
-        final ExporterChangeableWrapper<T> exporter = doLocalExport(originInvoker, providerUrl);
+        final ExporterChangeableWrapper<T> exporter;
+        try {
+            exporter = doLocalExport(originInvoker, providerUrl);
+            RegistryDiagnostics.record(
+                    registryUrl,
+                    providerUrl,
+                    "service.export",
+                    "success",
+                    "",
+                    RpcDiagnostics.fields("scope", "local-protocol", "remoteAccepted", false));
+        } catch (RuntimeException | Error error) {
+            RegistryDiagnostics.record(
+                    registryUrl,
+                    providerUrl,
+                    "service.export",
+                    "failure",
+                    "EXPORT_FAILED",
+                    RpcDiagnostics.fields("exceptionType", error.getClass().getName()));
+            throw error;
+        }
 
         // url to registry
         final Registry registry = getRegistry(registryUrl);

@@ -26,6 +26,7 @@ import org.apache.dubbo.rpc.RpcContext;
 import org.apache.dubbo.rpc.RpcException;
 import org.apache.dubbo.rpc.cluster.Directory;
 import org.apache.dubbo.rpc.cluster.LoadBalance;
+import org.apache.dubbo.rpc.diagnostics.RpcDiagnostics;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -92,12 +93,13 @@ public class ForkingClusterInvoker<T> extends AbstractClusterInvoker<T> {
             final BlockingQueue<Object> ref = new LinkedBlockingQueue<>(1);
             selected.forEach(invoker -> {
                 URL consumerUrl = RpcContext.getServiceContext().getConsumerUrl();
+                Invocation subInvocation = RpcDiagnostics.copyForAttempt(invocation);
                 CompletableFuture.<Object>supplyAsync(
                                 () -> {
                                     if (ref.size() > 0) {
                                         return null;
                                     }
-                                    return invokeWithContextAsync(invoker, invocation, consumerUrl);
+                                    return invokeWithContextAsync(invoker, subInvocation, consumerUrl);
                                 },
                                 executor)
                         .whenComplete((v, t) -> {

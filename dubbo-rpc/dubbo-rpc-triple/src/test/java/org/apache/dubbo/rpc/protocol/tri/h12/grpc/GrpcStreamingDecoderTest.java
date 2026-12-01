@@ -30,13 +30,15 @@ import java.util.List;
 import org.junit.jupiter.api.Test;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class GrpcStreamingDecoderTest {
 
     @Test
-    void reportsBytesReadForIncompleteMessage() {
+    void reportsOnlyRequestedBytesAcrossPartialAndCoalescedFrames() {
         GrpcStreamingDecoder decoder = new GrpcStreamingDecoder();
         List<Integer> reported = new ArrayList<>();
+        List<String> messages = new ArrayList<>();
         decoder.setFragmentListener(new StreamingDecoder.FragmentListener() {
             @Override
             public void bytesRead(int numBytes) {
@@ -44,21 +46,30 @@ class GrpcStreamingDecoderTest {
             }
 
             @Override
-            public void onFragmentMessage(InputStream rawMessage, int messageLength) {}
+            public void onFragmentMessage(InputStream rawMessage, int messageLength) {
+                messages.add(readString(rawMessage));
+            }
         });
 
-        // a message larger than the peer's send window arrives split across frames and the
-        // first part is buffered while the message is still incomplete: flow control bytes
-        // must be returned for that part, otherwise the peer can never send the rest
-        byte[] message = frame("incomplete");
-        byte[] firstPart = Arrays.copyOf(message, message.length - 1);
-        byte[] lastByte = new byte[] {message[message.length - 1]};
+        byte[] first = frame("incomplete");
+        byte[] second = frame("next");
+        decoder.decode(new ByteArrayInputStream(Arrays.copyOf(first, 2)));
+        assertEquals(0, sum(reported));
 
-        decoder.decode(new ByteArrayInputStream(firstPart));
-        assertEquals(firstPart.length, sum(reported));
+        decoder.request(1);
+        assertEquals(2, sum(reported));
+        decoder.decode(new ByteArrayInputStream(Arrays.copyOfRange(first, 2, first.length - 1)));
+        assertEquals(first.length - 1, sum(reported));
+        assertTrue(messages.isEmpty());
 
-        decoder.decode(new ByteArrayInputStream(lastByte));
-        assertEquals(firstPart.length + lastByte.length, sum(reported));
+        byte[] lastByte = {first[first.length - 1]};
+        decoder.decode(new ByteArrayInputStream(concat(lastByte, second)));
+        assertEquals(first.length, sum(reported));
+        assertEquals(Arrays.asList("incomplete"), messages);
+
+        decoder.request(1);
+        assertEquals(first.length + second.length, sum(reported));
+        assertEquals(Arrays.asList("incomplete", "next"), messages);
     }
 
     private static int sum(List<Integer> values) {
