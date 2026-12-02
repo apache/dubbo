@@ -16,6 +16,7 @@
  */
 package org.apache.dubbo.config.spring.beans.factory.config;
 
+import org.apache.dubbo.common.utils.NetUtils;
 import org.apache.dubbo.config.ApplicationConfig;
 import org.apache.dubbo.config.ProtocolConfig;
 import org.apache.dubbo.config.bootstrap.DubboBootstrap;
@@ -46,17 +47,17 @@ class DubboConfigDefaultPropertyValueBeanPostProcessorTest {
 
     @Test
     void test() {
-        AnnotationConfigApplicationContext context =
-                new AnnotationConfigApplicationContext(ProviderConfiguration.class);
-        try {
+        try (AnnotationConfigApplicationContext context = new AnnotationConfigApplicationContext()) {
+            context.register(ProviderConfiguration.class);
+            context.addBeanFactoryPostProcessor(factory ->
+                    factory.getBeanDefinition("dubbo").getPropertyValues().add("port", NetUtils.getAvailablePort()));
+            context.refresh();
             context.start();
             ApplicationConfig applicationConfig = context.getBean(ApplicationConfig.class);
             Assertions.assertEquals(applicationConfig.getName(), applicationConfig.getId());
 
             ProtocolConfig protocolConfig = context.getBean(ProtocolConfig.class);
             Assertions.assertEquals(protocolConfig.getName(), protocolConfig.getId());
-        } finally {
-            context.close();
         }
     }
 }

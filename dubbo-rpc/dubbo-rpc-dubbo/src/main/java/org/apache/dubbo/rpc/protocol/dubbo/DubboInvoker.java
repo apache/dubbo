@@ -38,6 +38,7 @@ import org.apache.dubbo.rpc.Result;
 import org.apache.dubbo.rpc.RpcContext;
 import org.apache.dubbo.rpc.RpcException;
 import org.apache.dubbo.rpc.RpcInvocation;
+import org.apache.dubbo.rpc.diagnostics.RpcDiagnostics;
 import org.apache.dubbo.rpc.protocol.AbstractInvoker;
 import org.apache.dubbo.rpc.support.RpcUtils;
 
@@ -104,7 +105,14 @@ public class DubboInvoker<T> extends AbstractInvoker<T> {
         try {
             boolean isOneway = RpcUtils.isOneway(getUrl(), invocation);
 
+            String timeoutSource = RpcUtils.timeoutSource(getUrl(), invocation, methodName);
             int timeout = RpcUtils.calculateTimeout(getUrl(), invocation, methodName, DEFAULT_TIMEOUT);
+            RpcDiagnostics.stage(
+                    invocation,
+                    "deadline.resolve",
+                    timeout <= 0 ? "failure" : "success",
+                    timeout <= 0 ? "TIMEOUT" : "",
+                    RpcDiagnostics.fields("timeoutMillis", timeout, "timeoutSource", timeoutSource));
             if (timeout <= 0) {
                 return AsyncRpcResult.newDefaultAsyncResult(
                         new RpcException(
@@ -119,6 +127,23 @@ public class DubboInvoker<T> extends AbstractInvoker<T> {
             Integer payload = getUrl().getParameter(PAYLOAD, Integer.class);
 
             Request request = new Request();
+            request.setDiagnosticSpan(RpcDiagnostics.attempt(invocation));
+            RpcDiagnostics.stage(
+                    invocation,
+                    "request.prepare",
+                    "success",
+                    "",
+                    RpcDiagnostics.fields(
+                            "requestId",
+                            request.getId(),
+                            "timeoutMillis",
+                            timeout,
+                            "timeoutSource",
+                            timeoutSource,
+                            "oneway",
+                            isOneway,
+                            "connected",
+                            currentClient.isConnected()));
             if (payload != null) {
                 request.setPayload(payload);
             }

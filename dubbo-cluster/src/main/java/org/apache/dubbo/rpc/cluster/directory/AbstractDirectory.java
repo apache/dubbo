@@ -21,6 +21,7 @@ import org.apache.dubbo.common.Version;
 import org.apache.dubbo.common.config.Configuration;
 import org.apache.dubbo.common.config.ConfigurationUtils;
 import org.apache.dubbo.common.constants.LoggerCodeConstants;
+import org.apache.dubbo.common.diagnostics.RegistryPushTrace;
 import org.apache.dubbo.common.logger.ErrorTypeAwareLogger;
 import org.apache.dubbo.common.logger.LoggerFactory;
 import org.apache.dubbo.common.threadpool.manager.FrameworkExecutorRepository;
@@ -41,6 +42,7 @@ import org.apache.dubbo.rpc.cluster.RouterChain;
 import org.apache.dubbo.rpc.cluster.SingleRouterChain;
 import org.apache.dubbo.rpc.cluster.router.state.BitList;
 import org.apache.dubbo.rpc.cluster.support.ClusterUtils;
+import org.apache.dubbo.rpc.diagnostics.RpcDiagnostics;
 import org.apache.dubbo.rpc.model.ApplicationModel;
 
 import java.util.ArrayList;
@@ -141,6 +143,7 @@ public abstract class AbstractDirectory<T> implements Directory<T> {
     private final int reconnectTaskPeriod;
 
     private ApplicationModel applicationModel;
+    protected final DirectoryDiagnostics diagnostics;
 
     public AbstractDirectory(URL url) {
         this(url, null, false);
@@ -198,6 +201,7 @@ public abstract class AbstractDirectory<T> implements Directory<T> {
         this.reconnectTaskTryCount = configuration.getInt(RECONNECT_TASK_TRY_COUNT, DEFAULT_RECONNECT_TASK_TRY_COUNT);
         this.reconnectTaskPeriod = configuration.getInt(RECONNECT_TASK_PERIOD, DEFAULT_RECONNECT_TASK_PERIOD);
         setRouterChain(routerChain);
+        diagnostics = new DirectoryDiagnostics(this.url, this.consumerUrl);
     }
 
     @Override
@@ -231,6 +235,14 @@ public abstract class AbstractDirectory<T> implements Directory<T> {
                     availableInvokers = validInvokers.clone();
                 } else {
                     availableInvokers = invokers.clone();
+                }
+                RpcDiagnostics.Call diagnosticCall = RpcDiagnostics.call(invocation);
+                if (diagnosticCall != null) {
+                    diagnosticCall.directory(
+                            diagnostics.getId(),
+                            diagnostics.getAppliedVersion(),
+                            invokers.size(),
+                            availableInvokers.size());
                 }
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
@@ -309,6 +321,7 @@ public abstract class AbstractDirectory<T> implements Directory<T> {
         destroyInvokers();
         invokersToReconnect.clear();
         disabledInvokers.clear();
+        diagnostics.destroy();
     }
 
     @Override
@@ -323,6 +336,12 @@ public abstract class AbstractDirectory<T> implements Directory<T> {
             if (removeValidInvoker(invoker)) {
                 // 2. add this invoker to reconnect list
                 invokersToReconnect.add(invoker);
+                diagnostics.counts(
+                        invokers.size(),
+                        validInvokers.size(),
+                        disabledInvokers.size(),
+                        invokersToReconnect.size(),
+                        "CONNECTIVITY_LOST");
                 // 3. try start check connectivity task
                 checkConnectivity();
 
@@ -413,6 +432,12 @@ public abstract class AbstractDirectory<T> implements Directory<T> {
                                 checkConnectivity();
                             }
                         });
+                        diagnostics.counts(
+                                invokers.size(),
+                                validInvokers.size(),
+                                disabledInvokers.size(),
+                                invokersToReconnect.size(),
+                                "CONNECTIVITY_CHECK");
                         MetricsEventBus.publish(RegistryEvent.refreshDirectoryEvent(
                                 applicationModel, getSummary(), getDirectoryMeta()));
                     },
@@ -494,8 +519,29 @@ public abstract class AbstractDirectory<T> implements Directory<T> {
 
     protected final void refreshRouter(BitList<Invoker<T>> newlyInvokers, Runnable switchAction) {
         try {
-            routerChain.setInvokers(newlyInvokers.clone(), switchAction);
+            long version = diagnostics.getCandidateVersion();
+            RegistryPushTrace trace = RegistryPushTrace.current();
+            String service = trace == null ? null : getConsumerUrl().getServiceKey();
+            routerChain.setInvokers(newlyInvokers.clone(), () -> {
+                switchAction.run();
+                diagnostics.applied(
+                        version,
+                        newlyInvokers.size(),
+                        newlyInvokers.isEmpty() ? 0 : validInvokers.size(),
+                        newlyInvokers.isEmpty() ? 0 : disabledInvokers.size(),
+                        newlyInvokers.isEmpty() ? 0 : invokersToReconnect.size(),
+                        newlyInvokers.isEmpty() ? "EXPLICIT_EMPTY" : "ADDRESS_UPDATE");
+                if (trace != null) {
+                    trace.record(
+                            "invoker.publish",
+                            "success",
+                            "",
+                            RpcDiagnostics.fields(
+                                    "service", service, "publishedVersion", version, "invokers", newlyInvokers.size()));
+                }
+            });
         } catch (Throwable t) {
+            diagnostics.rejected("ROUTER_REFRESH_FAILED", newlyInvokers.size());
             logger.error(
                     LoggerCodeConstants.INTERNAL_ERROR,
                     "",
@@ -572,6 +618,12 @@ public abstract class AbstractDirectory<T> implements Directory<T> {
         });
         MetricsEventBus.publish(
                 RegistryEvent.refreshDirectoryEvent(applicationModel, getSummary(), getDirectoryMeta()));
+        diagnostics.counts(
+                invokers.size(),
+                validInvokers.size(),
+                disabledInvokers.size(),
+                invokersToReconnect.size(),
+                "CONNECTIVITY_RECOVERED");
         return result.get();
     }
 
@@ -582,7 +634,17 @@ public abstract class AbstractDirectory<T> implements Directory<T> {
         });
         MetricsEventBus.publish(
                 RegistryEvent.refreshDirectoryEvent(applicationModel, getSummary(), getDirectoryMeta()));
+        diagnostics.counts(
+                invokers.size(),
+                validInvokers.size(),
+                disabledInvokers.size(),
+                invokersToReconnect.size(),
+                "CONNECTIVITY_OR_DISABLED");
         return result.get();
+    }
+
+    public DirectoryDiagnostics getDiagnostics() {
+        return diagnostics;
     }
 
     protected abstract List<Invoker<T>> doList(

@@ -22,6 +22,7 @@ import org.apache.dubbo.rpc.Filter;
 import org.apache.dubbo.rpc.Invoker;
 import org.apache.dubbo.rpc.RpcException;
 import org.apache.dubbo.rpc.cluster.filter.FilterChainBuilder;
+import org.apache.dubbo.rpc.diagnostics.DiagnosticInvoker;
 import org.apache.dubbo.rpc.listener.ListenerExporterWrapper;
 
 import java.lang.reflect.Field;
@@ -101,22 +102,13 @@ public abstract class AbstractRegistryCenterExporterListener implements Exporter
         return Collections.unmodifiableSet(filters);
     }
 
-    /**
-     * Use reflection to obtain {@link Filter}
-     */
-    private FilterChainBuilder.CopyOfFilterChainNode getFilterChainNode(
-            FilterChainBuilder.CallbackRegistrationInvoker callbackRegistrationInvoker) {
-        if (callbackRegistrationInvoker != null) {
-            Field field = null;
-            try {
-                field = callbackRegistrationInvoker.getClass().getDeclaredField("filterInvoker");
-                field.setAccessible(true);
-                return (FilterChainBuilder.CopyOfFilterChainNode) field.get(callbackRegistrationInvoker);
-            } catch (NoSuchFieldException | IllegalAccessException e) {
-                // ignore
-            }
+    private FilterChainBuilder.CopyOfFilterChainNode<?, ?, ?> getFilterChainNode(
+            FilterChainBuilder.CallbackRegistrationInvoker<?, ?> callbackRegistrationInvoker) {
+        Invoker<?> filterInvoker = callbackRegistrationInvoker.getFilterInvoker();
+        if (filterInvoker instanceof DiagnosticInvoker) {
+            filterInvoker = ((DiagnosticInvoker<?>) filterInvoker).getDelegate();
         }
-        return null;
+        return (FilterChainBuilder.CopyOfFilterChainNode<?, ?, ?>) filterInvoker;
     }
 
     /**

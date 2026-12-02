@@ -33,6 +33,8 @@ import org.apache.dubbo.registry.NotifyListener;
 import org.apache.dubbo.registry.client.event.ServiceInstancesChangedEvent;
 import org.apache.dubbo.registry.client.event.listener.ServiceInstancesChangedListener;
 import org.apache.dubbo.registry.support.FailbackRegistry;
+import org.apache.dubbo.registry.support.RegistryDiagnostics;
+import org.apache.dubbo.rpc.diagnostics.RpcDiagnostics;
 import org.apache.dubbo.rpc.model.ApplicationModel;
 
 import java.util.Collections;
@@ -170,6 +172,13 @@ public class ServiceDiscoveryRegistry extends FailbackRegistry {
         // fixme, add registry-cluster is not necessary anymore
         url = addRegistryClusterKey(url);
         serviceDiscovery.register(url);
+        RegistryDiagnostics.record(
+                getUrl(),
+                url,
+                "service.aggregate",
+                "success",
+                "",
+                RpcDiagnostics.fields("remoteAccepted", false, "scope", "local-application-metadata"));
     }
 
     @Override
@@ -202,6 +211,7 @@ public class ServiceDiscoveryRegistry extends FailbackRegistry {
         serviceDiscovery.subscribe(url, listener);
 
         Set<String> mappingByUrl = ServiceNameMapping.getMappingByUrl(url);
+        String mappingSource = mappingByUrl == null ? "mapping-listener" : "explicit-url";
 
         String key = ServiceNameMapping.buildMappingKey(url);
 
@@ -223,6 +233,13 @@ public class ServiceDiscoveryRegistry extends FailbackRegistry {
                                 .add(mappingListener);
                     }
                 } catch (Exception e) {
+                    RegistryDiagnostics.record(
+                            getUrl(),
+                            url,
+                            "mapping.resolve",
+                            "failure",
+                            "MAPPING_UNAVAILABLE",
+                            RpcDiagnostics.fields("exceptionType", e.getClass().getName(), "source", mappingSource));
                     logger.warn(
                             INTERNAL_ERROR,
                             "",
@@ -232,6 +249,13 @@ public class ServiceDiscoveryRegistry extends FailbackRegistry {
                 }
 
                 if (CollectionUtils.isEmpty(mappingByUrl)) {
+                    RegistryDiagnostics.record(
+                            getUrl(),
+                            url,
+                            "mapping.resolve",
+                            "pending",
+                            "NO_MAPPING",
+                            RpcDiagnostics.fields("applications", 0, "source", mappingSource));
                     logger.info(
                             "[METADATA_REGISTER] No interface-apps mapping found in local cache, stop subscribing, will automatically wait for mapping listener callback: "
                                     + url);
@@ -245,6 +269,14 @@ public class ServiceDiscoveryRegistry extends FailbackRegistry {
                 mappingLock.unlock();
             }
         }
+        RegistryDiagnostics.record(
+                getUrl(),
+                url,
+                "mapping.resolve",
+                "success",
+                "",
+                RpcDiagnostics.fields(
+                        "applications", mappingByUrl == null ? 0 : mappingByUrl.size(), "source", mappingSource));
         subscribeURLs(url, listener, mappingByUrl);
     }
 
@@ -339,6 +371,13 @@ public class ServiceDiscoveryRegistry extends FailbackRegistry {
     }
 
     protected void subscribeURLs(URL url, NotifyListener listener, Set<String> serviceNames) {
+        RegistryDiagnostics.record(
+                getUrl(),
+                url,
+                "instance.subscribe",
+                "pending",
+                "",
+                RpcDiagnostics.fields("applications", serviceNames.size()));
         serviceNames = toTreeSet(serviceNames);
         String serviceNamesKey = toStringKeys(serviceNames);
         String serviceKey = url.getServiceKey();
@@ -352,31 +391,44 @@ public class ServiceDiscoveryRegistry extends FailbackRegistry {
             ServiceInstancesChangedListener serviceInstancesChangedListener = serviceListeners.get(serviceNamesKey);
             if (serviceInstancesChangedListener == null) {
                 serviceInstancesChangedListener = serviceDiscovery.createListener(serviceNames);
+                serviceListeners.put(serviceNamesKey, serviceInstancesChangedListener);
+
+                // Register the push callback BEFORE the initial pull, so any push arriving
+                // during or right after the pull is delivered to our listener instead of
+                // being swallowed by the discovery SDK's local cache. See DUBBO issue on
+                // "instance push loss during initial subscribe".
+                ServiceInstancesChangedListener listenerForRegister = serviceInstancesChangedListener;
+                String serviceDiscoveryName =
+                        url.getParameter(RegistryConstants.REGISTRY_CLUSTER_KEY, url.getProtocol());
+                MetricsEventBus.post(
+                        RegistryEvent.toSsEvent(
+                                url.getApplicationModel(), serviceKey, Collections.singletonList(serviceDiscoveryName)),
+                        () -> {
+                            serviceDiscovery.addServiceInstancesChangedListener(listenerForRegister);
+                            return null;
+                        });
+
                 for (String serviceName : serviceNames) {
-                    List<ServiceInstance> serviceInstances = serviceDiscovery.getInstances(serviceName);
-                    if (CollectionUtils.isNotEmpty(serviceInstances)) {
-                        serviceInstancesChangedListener.onEvent(
-                                new ServiceInstancesChangedEvent(serviceName, serviceInstances));
+                    // Hold the same intrinsic lock as ServiceInstancesChangedListener.doOnEvent()
+                    // to serialize with any concurrent push callback. If a push has already
+                    // populated this serviceName, treat push as authoritative and skip the pull —
+                    // otherwise a stale pull result could overwrite fresher push data.
+                    synchronized (serviceInstancesChangedListener) {
+                        if (serviceInstancesChangedListener.getAllInstances().containsKey(serviceName)) {
+                            continue;
+                        }
+                        List<ServiceInstance> serviceInstances = serviceDiscovery.getInstances(serviceName);
+                        if (CollectionUtils.isNotEmpty(serviceInstances)) {
+                            serviceInstancesChangedListener.onEvent(
+                                    new ServiceInstancesChangedEvent(serviceName, serviceInstances));
+                        }
                     }
                 }
-                serviceListeners.put(serviceNamesKey, serviceInstancesChangedListener);
             }
 
             if (!serviceInstancesChangedListener.isDestroyed()) {
                 listener.addServiceListener(serviceInstancesChangedListener);
                 serviceInstancesChangedListener.addListenerAndNotify(url, listener);
-                ServiceInstancesChangedListener finalServiceInstancesChangedListener = serviceInstancesChangedListener;
-
-                String serviceDiscoveryName =
-                        url.getParameter(RegistryConstants.REGISTRY_CLUSTER_KEY, url.getProtocol());
-
-                MetricsEventBus.post(
-                        RegistryEvent.toSsEvent(
-                                url.getApplicationModel(), serviceKey, Collections.singletonList(serviceDiscoveryName)),
-                        () -> {
-                            serviceDiscovery.addServiceInstancesChangedListener(finalServiceInstancesChangedListener);
-                            return null;
-                        });
             } else {
                 logger.info(String.format("Listener of %s has been destroyed by another thread.", serviceNamesKey));
                 serviceListeners.remove(serviceNamesKey);
