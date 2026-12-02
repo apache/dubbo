@@ -58,6 +58,10 @@ final class ServletStreamChannel implements H2StreamChannel {
     private final HttpServletResponse response;
     private final AsyncContext context;
 
+    // Guarded by the writeQueue monitor: set when the final message is buffered but the
+    // container is not ready to drain it yet; complete() must wait for onWritePossible.
+    private boolean completePending;
+
     private boolean isGrpc;
 
     ServletStreamChannel(HttpServletRequest request, HttpServletResponse response, AsyncContext context) {
@@ -104,18 +108,31 @@ final class ServletStreamChannel implements H2StreamChannel {
         }
     }
 
+    /**
+     * Drains the queue while the container reports the stream ready. When the container
+     * goes not-ready (Tomcat's non-blocking output buffer is not drained yet), the
+     * remaining items stay queued and writing resumes on the next {@code onWritePossible()}
+     * callback; {@code writeable} is reset so the next callback is not dropped.
+     */
     private void flushQueue() {
-        if (writeQueue.isEmpty()) {
-            return;
-        }
         synchronized (writeQueue) {
             Object obj;
-            while ((obj = writeQueue.poll()) != null) {
-                if (obj instanceof HttpMetadata) {
-                    writeHeaderInternal((HttpMetadata) obj);
-                } else if (obj instanceof HttpOutputMessage) {
-                    writeMessageInternal((HttpOutputMessage) obj);
+            while ((obj = writeQueue.peek()) != null) {
+                ServletOutputStream out = outputStream();
+                if (out == null || !out.isReady()) {
+                    writeable.set(false);
+                    return;
                 }
+                writeQueue.poll();
+                try {
+                    writeInternal(obj);
+                } catch (Throwable t) {
+                    abortResponse(t);
+                    return;
+                }
+            }
+            if (completePending && !finishComplete()) {
+                writeable.set(false);
             }
         }
     }
@@ -161,12 +178,8 @@ final class ServletStreamChannel implements H2StreamChannel {
 
     @Override
     public CompletableFuture<Void> writeHeader(HttpMetadata httpMetadata) {
-        if (writeable.get()) {
-            flushQueue();
-            writeHeaderInternal(httpMetadata);
-        } else {
-            writeQueue.add(httpMetadata);
-        }
+        writeQueue.add(httpMetadata);
+        flushQueue();
         return completed();
     }
 
@@ -219,16 +232,18 @@ final class ServletStreamChannel implements H2StreamChannel {
 
     @Override
     public CompletableFuture<Void> writeMessage(HttpOutputMessage httpOutputMessage) {
-        if (writeable.get()) {
-            flushQueue();
-            writeMessageInternal(httpOutputMessage);
-        } else {
-            writeQueue.add(httpOutputMessage);
-        }
+        writeQueue.add(httpOutputMessage);
+        flushQueue();
         return completed();
     }
 
-    private void writeMessageInternal(HttpOutputMessage httpOutputMessage) {
+    /** Called with the writeQueue monitor held, only when the container stream is ready. */
+    private void writeInternal(Object obj) {
+        if (obj instanceof HttpMetadata) {
+            writeHeaderInternal((HttpMetadata) obj);
+            return;
+        }
+        HttpOutputMessage httpOutputMessage = (HttpOutputMessage) obj;
         boolean endStream = false;
         if (httpOutputMessage instanceof Http2OutputMessage) {
             endStream = ((Http2OutputMessage) httpOutputMessage).isEndStream();
@@ -239,13 +254,57 @@ final class ServletStreamChannel implements H2StreamChannel {
             ByteArrayOutputStream bos = (ByteArrayOutputStream) httpOutputMessage.getBody();
             ServletOutputStream out = response.getOutputStream();
             bos.writeTo(out);
-            out.flush();
-        } catch (Throwable t) {
-            LOGGER.info("Failed to write message", t);
-        } finally {
-            if (endStream) {
-                context.complete();
+            if (!out.isReady()) {
+                // The body is buffered but the container cannot drain it yet; flush and
+                // complete must wait for the next onWritePossible callback.
+                completePending = completePending || endStream;
+                return;
             }
+            out.flush();
+            if (endStream) {
+                if (out.isReady()) {
+                    context.complete();
+                } else {
+                    completePending = true;
+                }
+            }
+        } catch (Throwable t) {
+            throw new IllegalStateException("Failed to write message", t);
+        }
+    }
+
+    /** Flushes the buffered tail and completes the async context once the stream is ready. */
+    private boolean finishComplete() {
+        ServletOutputStream out = outputStream();
+        if (out == null || !out.isReady()) {
+            return false;
+        }
+        try {
+            out.flush();
+            if (out.isReady()) {
+                completePending = false;
+                context.complete();
+                return true;
+            }
+            return false;
+        } catch (Throwable t) {
+            abortResponse(t);
+            return true;
+        }
+    }
+
+    /** A write that cannot be completed means the response is broken: abort, never swallow. */
+    private void abortResponse(Throwable t) {
+        LOGGER.warn("Failed to write message", t);
+        writeQueue.clear();
+        writeError(Code.INTERNAL.code, t);
+    }
+
+    private ServletOutputStream outputStream() {
+        try {
+            return response.getOutputStream();
+        } catch (Throwable t) {
+            return null;
         }
     }
 
@@ -264,7 +323,8 @@ final class ServletStreamChannel implements H2StreamChannel {
 
     @Override
     public boolean isReady() {
-        return writeable.get();
+        ServletOutputStream out = outputStream();
+        return writeable.get() && out != null && out.isReady();
     }
 
     private static CompletableFuture<Void> completed() {
