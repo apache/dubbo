@@ -27,18 +27,26 @@ public class McpStreamableServiceImpl implements McpStreamableService, Disposabl
 
     @Override
     public void streamable(StreamObserver<ServerSentEvent<byte[]>> responseObserver) {
-        if (transportProvider == null) {
+        DubboMcpStreamableTransportProvider provider = transportProvider;
+        if (provider == null) {
             synchronized (this) {
-                if (transportProvider == null) {
-                    transportProvider = getTransportProvider();
+                provider = transportProvider;
+                if (provider == null) {
+                    provider = getTransportProvider();
+                    transportProvider = provider;
                 }
             }
         }
-        transportProvider.handleRequest(responseObserver);
+        provider.handleRequest(responseObserver);
+    }
+
+    void setTransportProvider(DubboMcpStreamableTransportProvider transportProvider) {
+        this.transportProvider = transportProvider;
     }
 
     public DubboMcpStreamableTransportProvider getTransportProvider() {
-        return McpApplicationDeployListener.getDubboMcpStreamableTransportProvider();
+        DubboMcpStreamableTransportProvider provider = transportProvider;
+        return provider != null ? provider : McpApplicationDeployListener.getDubboMcpStreamableTransportProvider();
     }
 
     @Override
