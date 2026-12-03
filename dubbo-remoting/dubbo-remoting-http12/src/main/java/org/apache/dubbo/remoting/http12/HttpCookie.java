@@ -46,7 +46,7 @@ public final class HttpCookie {
     }
 
     public void setValue(String value) {
-        Assert.notNull(name, "value can not be null");
+        Assert.notNull(value, "value can not be null");
         this.value = value;
     }
 
