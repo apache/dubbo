@@ -42,7 +42,7 @@ import org.junit.jupiter.api.Test;
 import org.mockito.Mockito;
 
 import static org.apache.dubbo.common.constants.CommonConstants.ANY_VALUE;
-import static org.apache.dubbo.common.constants.CommonConstants.BACKUP_TAG_RECENT_ROUTER;
+import static org.apache.dubbo.common.constants.CommonConstants.RECENT_TAG_ROUTER;
 import static org.apache.dubbo.common.constants.CommonConstants.TAG_KEY;
 import static org.apache.dubbo.rpc.Constants.FORCE_USE_TAG;
 import static org.mockito.Mockito.when;
@@ -91,22 +91,23 @@ class TagStateRouterTest {
     }
 
     /**
-     * When no provider's {@code dubbo.tag} matches the requested tag, the router falls back to
-     * providers whose {@code dubbo.backup.tag} contains the requested tag.
+     * When no provider declares the requested tag at position 0, the router falls back to the
+     * next priority tier — providers that declare the tag at a later position in their ordered
+     * {@code dubbo.tag} list.
      */
     @Test
-    void testTagRouteWithBackupTagFallback() {
+    void testTagRouteFallbackToLowerPriorityPosition() {
         StateRouter router = new TagStateRouterFactory().getRouter(TagRouterRule.class, url);
 
         List<Invoker<String>> originInvokers = new ArrayList<>();
 
-        // provider with a backup tag matching the request, but no primary dubbo.tag
-        URL url1 = URL.valueOf("test://127.0.0.1:7777/DemoInterface?dubbo.backup.tag=tag2")
+        // provider that serves tag2 only as its second-priority tag (position 1)
+        URL url1 = URL.valueOf("test://127.0.0.1:7777/DemoInterface?dubbo.tag=tagX,tag2")
                 .setScopeModel(moduleModel);
         // provider without any tag
         URL url2 = URL.valueOf("test://127.0.0.1:7778/DemoInterface").setScopeModel(moduleModel);
-        // provider with a different primary tag (must not be picked)
-        URL url3 = URL.valueOf("test://127.0.0.1:7779/DemoInterface?dubbo.tag=tagX")
+        // provider with a different tag (must not be picked)
+        URL url3 = URL.valueOf("test://127.0.0.1:7779/DemoInterface?dubbo.tag=tagY")
                 .setScopeModel(moduleModel);
         Invoker<String> invoker1 = new MockInvoker<>(url1, true);
         Invoker<String> invoker2 = new MockInvoker<>(url2, true);
@@ -121,22 +122,24 @@ class TagStateRouterTest {
         List<Invoker<String>> filteredInvokers =
                 router.route(invokers.clone(), invokers.get(0).getUrl(), invocation, false, new Holder<>());
 
+        // no provider has tag2 at position 0; invoker1 declares it at position 1 -> fallback tier
         Assertions.assertEquals(1, filteredInvokers.size());
         Assertions.assertEquals(invoker1, filteredInvokers.get(0));
     }
 
     /**
-     * {@code dubbo.backup.tag} accepts a comma-separated list of values; any of them may match.
+     * A provider may declare several tags in {@code dubbo.tag} (comma-separated, ordered); the
+     * router matches the requested tag at whichever position it appears.
      */
     @Test
-    void testTagRouteWithBackupTagMultipleValues() {
+    void testTagRouteMultipleTagsInList() {
         StateRouter router = new TagStateRouterFactory().getRouter(TagRouterRule.class, url);
 
         List<Invoker<String>> originInvokers = new ArrayList<>();
 
-        URL url1 = URL.valueOf("test://127.0.0.1:7777/DemoInterface?dubbo.backup.tag=tag1,tag2,tag3")
+        URL url1 = URL.valueOf("test://127.0.0.1:7777/DemoInterface?dubbo.tag=tag1,tag2,tag3")
                 .setScopeModel(moduleModel);
-        URL url2 = URL.valueOf("test://127.0.0.1:7778/DemoInterface?dubbo.backup.tag=tag1,tag3")
+        URL url2 = URL.valueOf("test://127.0.0.1:7778/DemoInterface?dubbo.tag=tag1,tag3")
                 .setScopeModel(moduleModel);
         Invoker<String> invoker1 = new MockInvoker<>(url1, true);
         Invoker<String> invoker2 = new MockInvoker<>(url2, true);
@@ -149,17 +152,57 @@ class TagStateRouterTest {
         List<Invoker<String>> filteredInvokers =
                 router.route(invokers.clone(), invokers.get(0).getUrl(), invocation, false, new Holder<>());
 
-        // only invoker1 declares tag2 in its backup list
+        // only invoker1 declares tag2 (at position 1)
         Assertions.assertEquals(1, filteredInvokers.size());
         Assertions.assertEquals(invoker1, filteredInvokers.get(0));
     }
 
     /**
-     * When neither the primary tag nor any backup tag matches and the recent-backup router is off,
-     * the router falls back to providers without a primary {@code dubbo.tag}.
+     * The order of the comma-separated {@code dubbo.tag} value is the priority: among providers
+     * that can serve the requested tag, those declaring it at an earlier position form a
+     * higher-priority tier and are returned alone; providers declaring it at a later position
+     * are only used when no earlier tier is non-empty.
      */
     @Test
-    void testTagRouteBackupTagFallbackToNoTagProviders() {
+    void testTagRouteOrderedPriorityEarlierPositionWins() {
+        StateRouter router = new TagStateRouterFactory().getRouter(TagRouterRule.class, url);
+
+        List<Invoker<String>> originInvokers = new ArrayList<>();
+
+        // invoker1: tagB is its second-priority tag (position 1)
+        URL url1 = URL.valueOf("test://127.0.0.1:7777/DemoInterface?dubbo.tag=tagA,tagB")
+                .setScopeModel(moduleModel);
+        // invoker2: tagB is its first-priority tag (position 0) -> higher priority
+        URL url2 = URL.valueOf("test://127.0.0.1:7778/DemoInterface?dubbo.tag=tagB")
+                .setScopeModel(moduleModel);
+        Invoker<String> invoker1 = new MockInvoker<>(url1, true);
+        Invoker<String> invoker2 = new MockInvoker<>(url2, true);
+        originInvokers.add(invoker1);
+        originInvokers.add(invoker2);
+        BitList<Invoker<String>> invokers = new BitList<>(originInvokers);
+
+        // request tagB: position-0 tier {invoker2} is non-empty -> wins, invoker1 (position 1) excluded
+        RpcInvocation invocation = new RpcInvocation();
+        invocation.setAttachment(TAG_KEY, "tagB");
+        List<Invoker<String>> filteredInvokers =
+                router.route(invokers.clone(), invokers.get(0).getUrl(), invocation, false, new Holder<>());
+        Assertions.assertEquals(1, filteredInvokers.size());
+        Assertions.assertEquals(invoker2, filteredInvokers.get(0));
+
+        // request tagA: only invoker1 declares tagA (at position 0)
+        invocation = new RpcInvocation();
+        invocation.setAttachment(TAG_KEY, "tagA");
+        filteredInvokers = router.route(invokers.clone(), invokers.get(0).getUrl(), invocation, false, new Holder<>());
+        Assertions.assertEquals(1, filteredInvokers.size());
+        Assertions.assertEquals(invoker1, filteredInvokers.get(0));
+    }
+
+    /**
+     * When no provider declares the requested tag at any position, the router falls back to
+     * providers without a {@code dubbo.tag}.
+     */
+    @Test
+    void testTagRouteFallbackToNoTagProviders() {
         StateRouter router = new TagStateRouterFactory().getRouter(TagRouterRule.class, url);
 
         List<Invoker<String>> originInvokers = new ArrayList<>();
@@ -167,8 +210,8 @@ class TagStateRouterTest {
         URL url1 = URL.valueOf("test://127.0.0.1:7777/DemoInterface?dubbo.tag=tagX")
                 .setScopeModel(moduleModel);
         URL url2 = URL.valueOf("test://127.0.0.1:7778/DemoInterface").setScopeModel(moduleModel);
-        // has a backup tag, but it does not match; no primary tag so it is a valid no-tag fallback
-        URL url3 = URL.valueOf("test://127.0.0.1:7779/DemoInterface?dubbo.backup.tag=tagY")
+        // carries a dubbo.tag (non-matching) so it is NOT a no-tag fallback candidate
+        URL url3 = URL.valueOf("test://127.0.0.1:7779/DemoInterface?dubbo.tag=tagY")
                 .setScopeModel(moduleModel);
         Invoker<String> invoker1 = new MockInvoker<>(url1, true);
         Invoker<String> invoker2 = new MockInvoker<>(url2, true);
@@ -183,18 +226,17 @@ class TagStateRouterTest {
         List<Invoker<String>> filteredInvokers =
                 router.route(invokers.clone(), invokers.get(0).getUrl(), invocation, false, new Holder<>());
 
-        // invoker2 and invoker3 have no primary dubbo.tag -> fallback candidates
-        Assertions.assertEquals(2, filteredInvokers.size());
-        Assertions.assertTrue(filteredInvokers.contains(invoker2));
-        Assertions.assertTrue(filteredInvokers.contains(invoker3));
+        // only invoker2 has no dubbo.tag -> the sole no-tag fallback candidate
+        Assertions.assertEquals(1, filteredInvokers.size());
+        Assertions.assertEquals(invoker2, filteredInvokers.get(0));
     }
 
     /**
-     * With {@code dubbo.force.tag=true}, no fallback (neither backup tag nor no-tag providers)
-     * is allowed when the requested tag matches nothing; the result must be empty.
+     * With {@code dubbo.force.tag=true}, no fallback (neither a lower-priority tag tier nor
+     * no-tag providers) is allowed when the requested tag matches nothing; the result is empty.
      */
     @Test
-    void testTagRouteBackupTagForceUseTagReturnsEmpty() {
+    void testTagRouteForceUseTagReturnsEmpty() {
         StateRouter router = new TagStateRouterFactory().getRouter(TagRouterRule.class, url);
 
         List<Invoker<String>> originInvokers = new ArrayList<>();
@@ -218,24 +260,26 @@ class TagStateRouterTest {
     }
 
     /**
-     * With {@code dubbo.recent.backup.tag=true}, when no exact primary/backup tag matches,
-     * the router picks the backup tag that is the nearest ceiling (dictionary order) of the
-     * requested tag — "swimlane" style upward lookup.
+     * With {@code dubbo.recent.tag=true}, when no provider declares the requested tag, the
+     * router picks the ceiling of the requested tag over every declared tag (dictionary order)
+     * — the swimlane-style upward lookup.
      *
-     * <p>Requesting "tag3" among backup tags {tag1, tag5} resolves to the ceiling "tag5".
+     * <p>Requesting "tag3" among declared tags {tag1, tag4, tag5} resolves to the ceiling "tag4".
+     * Note that tag4 is invoker3's first-priority tag: primary tags participate in the ceiling
+     * pool (there is no longer a -backup distinction).
      */
     @Test
-    void testTagRouteRecentBackupTagCeiling() {
+    void testTagRouteRecentTagCeiling() {
         StateRouter router = new TagStateRouterFactory().getRouter(TagRouterRule.class, url);
 
         List<Invoker<String>> originInvokers = new ArrayList<>();
 
-        URL url1 = URL.valueOf("test://127.0.0.1:7777/DemoInterface?dubbo.backup.tag=tag5")
+        URL url1 = URL.valueOf("test://127.0.0.1:7777/DemoInterface?dubbo.tag=tag5")
                 .setScopeModel(moduleModel);
-        URL url2 = URL.valueOf("test://127.0.0.1:7778/DemoInterface?dubbo.backup.tag=tag1")
+        URL url2 = URL.valueOf("test://127.0.0.1:7778/DemoInterface?dubbo.tag=tag1")
                 .setScopeModel(moduleModel);
-        // primary tag that does not match -> excluded from backup-tag pool
-        URL url3 = URL.valueOf("test://127.0.0.1:7779/DemoInterface?dubbo.tag=tagX")
+        // tag4 sorts between the request (tag3) and tag5 -> it is the ceiling
+        URL url3 = URL.valueOf("test://127.0.0.1:7779/DemoInterface?dubbo.tag=tag4")
                 .setScopeModel(moduleModel);
         Invoker<String> invoker1 = new MockInvoker<>(url1, true);
         Invoker<String> invoker2 = new MockInvoker<>(url2, true);
@@ -247,26 +291,26 @@ class TagStateRouterTest {
 
         RpcInvocation invocation = new RpcInvocation();
         invocation.setAttachment(TAG_KEY, "tag3");
-        invocation.setAttachment(BACKUP_TAG_RECENT_ROUTER, "true");
+        invocation.setAttachment(RECENT_TAG_ROUTER, "true");
         List<Invoker<String>> filteredInvokers =
                 router.route(invokers.clone(), invokers.get(0).getUrl(), invocation, false, new Holder<>());
 
-        // ceiling("tag3") over {tag1, tag5} is "tag5" -> invoker1
+        // ceiling("tag3") over {tag1, tag4, tag5} is "tag4" -> invoker3
         Assertions.assertEquals(1, filteredInvokers.size());
-        Assertions.assertEquals(invoker1, filteredInvokers.get(0));
+        Assertions.assertEquals(invoker3, filteredInvokers.get(0));
     }
 
     /**
-     * When the recent-backup router is on but no ceiling exists (every backup tag sorts below
-     * the requested tag), the result stays empty and the router falls back to no-tag providers.
+     * When the recent router is on but no ceiling exists (every declared tag sorts below the
+     * requested tag), the result stays empty and the router falls back to no-tag providers.
      */
     @Test
-    void testTagRouteRecentBackupTagNoCeilingFallsToNoTag() {
+    void testTagRouteRecentTagNoCeilingFallsToNoTag() {
         StateRouter router = new TagStateRouterFactory().getRouter(TagRouterRule.class, url);
 
         List<Invoker<String>> originInvokers = new ArrayList<>();
 
-        URL url1 = URL.valueOf("test://127.0.0.1:7777/DemoInterface?dubbo.backup.tag=tag1")
+        URL url1 = URL.valueOf("test://127.0.0.1:7777/DemoInterface?dubbo.tag=tag1")
                 .setScopeModel(moduleModel);
         URL url2 = URL.valueOf("test://127.0.0.1:7778/DemoInterface").setScopeModel(moduleModel);
         Invoker<String> invoker1 = new MockInvoker<>(url1, true);
@@ -277,28 +321,27 @@ class TagStateRouterTest {
 
         RpcInvocation invocation = new RpcInvocation();
         invocation.setAttachment(TAG_KEY, "tag9");
-        invocation.setAttachment(BACKUP_TAG_RECENT_ROUTER, "true");
+        invocation.setAttachment(RECENT_TAG_ROUTER, "true");
         List<Invoker<String>> filteredInvokers =
                 router.route(invokers.clone(), invokers.get(0).getUrl(), invocation, false, new Holder<>());
 
-        // ceiling("tag9") over {tag1} is null -> fallback to providers without a primary tag.
-        // both invoker1 (only has a backup tag, no primary dubbo.tag) and invoker2 qualify.
-        Assertions.assertEquals(2, filteredInvokers.size());
-        Assertions.assertTrue(filteredInvokers.contains(invoker1));
-        Assertions.assertTrue(filteredInvokers.contains(invoker2));
+        // ceiling("tag9") over {tag1} is null -> fallback to providers without a dubbo.tag.
+        // invoker1 carries a dubbo.tag so it is excluded; only invoker2 qualifies.
+        Assertions.assertEquals(1, filteredInvokers.size());
+        Assertions.assertEquals(invoker2, filteredInvokers.get(0));
     }
 
     /**
-     * {@code dubbo.force.tag} has higher priority than {@code dubbo.recent.backup.tag}:
-     * when force is set, the recent-backup lookup must be skipped and the result stays empty.
+     * {@code dubbo.force.tag} has higher priority than {@code dubbo.recent.tag}: when force is
+     * set, the nearest-tag lookup is skipped and the result stays empty.
      */
     @Test
-    void testTagRouteRecentBackupTagSkippedWhenForceUseTag() {
+    void testTagRouteRecentTagSkippedWhenForceUseTag() {
         StateRouter router = new TagStateRouterFactory().getRouter(TagRouterRule.class, url);
 
         List<Invoker<String>> originInvokers = new ArrayList<>();
 
-        URL url1 = URL.valueOf("test://127.0.0.1:7777/DemoInterface?dubbo.backup.tag=tag5")
+        URL url1 = URL.valueOf("test://127.0.0.1:7777/DemoInterface?dubbo.tag=tag5")
                 .setScopeModel(moduleModel);
         URL url2 = URL.valueOf("test://127.0.0.1:7778/DemoInterface").setScopeModel(moduleModel);
         Invoker<String> invoker1 = new MockInvoker<>(url1, true);
@@ -309,7 +352,7 @@ class TagStateRouterTest {
 
         RpcInvocation invocation = new RpcInvocation();
         invocation.setAttachment(TAG_KEY, "tag3");
-        invocation.setAttachment(BACKUP_TAG_RECENT_ROUTER, "true");
+        invocation.setAttachment(RECENT_TAG_ROUTER, "true");
         invocation.setAttachment(FORCE_USE_TAG, "true");
         List<Invoker<String>> filteredInvokers =
                 router.route(invokers.clone(), invokers.get(0).getUrl(), invocation, false, new Holder<>());
@@ -318,32 +361,33 @@ class TagStateRouterTest {
     }
 
     /**
-     * {@code dubbo.recent.backup.tag} can be set on the consumer URL (reference config) instead of per-invocation
-     * attachment. This verifies that path, plus two behaviors of the ceiling lookup:
+     * {@code dubbo.recent.tag} can be set on the consumer URL (reference config) instead of
+     * per-invocation attachment. This verifies that path, plus two behaviors of the ceiling
+     * lookup:
      * <ul>
-     *   <li>the ceiling backup tag's bucket may contain multiple invokers, all of which are returned;</li>
-     *   <li>a provider declaring several backup tags is placed in each corresponding bucket, but only the
-     *       ceiling bucket is chosen.</li>
+     *   <li>the ceiling tag's tier may contain multiple invokers, all of which are returned;</li>
+     *   <li>a provider declaring several tags contributes each of them to the ceiling pool, but
+     *       only the ceiling tag's tier is chosen.</li>
      * </ul>
      *
-     * <p>Requesting "tag4" among backup tags {tag2, tag5, tag8} resolves to the ceiling "tag5", whose bucket
-     * holds invoker1 and invoker2 (invoker2 also belongs to the tag8 bucket, which is not selected).
+     * <p>Requesting "tag4" among declared tags {tag2, tag5, tag8} resolves to the ceiling "tag5",
+     * whose tier holds invoker1 and invoker2 (invoker2 also declares tag8, which is not selected).
      */
     @Test
-    void testTagRouteRecentBackupTagViaUrlParameter() {
-        // consumer enables recent-backup routing via URL parameter (reference config), not attachment
-        URL routerUrl = URL.valueOf("test://localhost/DemoInterface?" + BACKUP_TAG_RECENT_ROUTER + "=true")
+    void testTagRouteRecentTagViaUrlParameter() {
+        // consumer enables recent-tag routing via URL parameter (reference config), not attachment
+        URL routerUrl = URL.valueOf("test://localhost/DemoInterface?" + RECENT_TAG_ROUTER + "=true")
                 .setScopeModel(moduleModel);
         StateRouter router = new TagStateRouterFactory().getRouter(TagRouterRule.class, routerUrl);
 
         List<Invoker<String>> originInvokers = new ArrayList<>();
 
-        URL url1 = URL.valueOf("test://127.0.0.1:7777/DemoInterface?dubbo.backup.tag=tag5")
+        URL url1 = URL.valueOf("test://127.0.0.1:7777/DemoInterface?dubbo.tag=tag5")
                 .setScopeModel(moduleModel);
-        // multi-value backup tag: lands in both the tag5 and tag8 buckets
-        URL url2 = URL.valueOf("test://127.0.0.1:7778/DemoInterface?dubbo.backup.tag=tag5,tag8")
+        // multi-value tag list: contributes both tag5 and tag8 to the ceiling pool
+        URL url2 = URL.valueOf("test://127.0.0.1:7778/DemoInterface?dubbo.tag=tag5,tag8")
                 .setScopeModel(moduleModel);
-        URL url3 = URL.valueOf("test://127.0.0.1:7779/DemoInterface?dubbo.backup.tag=tag2")
+        URL url3 = URL.valueOf("test://127.0.0.1:7779/DemoInterface?dubbo.tag=tag2")
                 .setScopeModel(moduleModel);
         Invoker<String> invoker1 = new MockInvoker<>(url1, true);
         Invoker<String> invoker2 = new MockInvoker<>(url2, true);
@@ -355,7 +399,7 @@ class TagStateRouterTest {
 
         RpcInvocation invocation = new RpcInvocation();
         invocation.setAttachment(TAG_KEY, "tag4");
-        // NOTE: no BACKUP_TAG_RECENT_ROUTER attachment here -- the flag comes from the router URL
+        // NOTE: no RECENT_TAG_ROUTER attachment here -- the flag comes from the router URL
         List<Invoker<String>> filteredInvokers =
                 router.route(invokers.clone(), invokers.get(0).getUrl(), invocation, false, new Holder<>());
 
