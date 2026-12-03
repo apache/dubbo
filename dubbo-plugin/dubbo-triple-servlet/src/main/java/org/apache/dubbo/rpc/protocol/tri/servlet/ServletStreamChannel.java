@@ -16,8 +16,7 @@
  */
 package org.apache.dubbo.rpc.protocol.tri.servlet;
 
-import org.apache.dubbo.common.logger.Logger;
-import org.apache.dubbo.common.logger.LoggerFactory;
+import org.apache.dubbo.common.logger.ErrorTypeAwareLogger;
 import org.apache.dubbo.remoting.http12.HttpConstants;
 import org.apache.dubbo.remoting.http12.HttpHeaderNames;
 import org.apache.dubbo.remoting.http12.HttpHeaders;
@@ -48,9 +47,12 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.atomic.AtomicBoolean;
 
+import static org.apache.dubbo.common.constants.LoggerCodeConstants.INTERNAL_ERROR;
+import static org.apache.dubbo.common.logger.LoggerFactory.getErrorTypeAwareLogger;
+
 final class ServletStreamChannel implements H2StreamChannel {
 
-    private static final Logger LOGGER = LoggerFactory.getLogger(ServletStreamChannel.class);
+    private static final ErrorTypeAwareLogger LOGGER = getErrorTypeAwareLogger(ServletStreamChannel.class);
 
     private final Queue<Object> writeQueue = new ConcurrentLinkedQueue<>();
     private final AtomicBoolean writeable = new AtomicBoolean();
@@ -295,7 +297,7 @@ final class ServletStreamChannel implements H2StreamChannel {
 
     /** A write that cannot be completed means the response is broken: abort, never swallow. */
     private void abortResponse(Throwable t) {
-        LOGGER.warn("Failed to write message", t);
+        LOGGER.warn(INTERNAL_ERROR, "", "", "Failed to write message", t);
         writeQueue.clear();
         writeError(Code.INTERNAL.code, t);
     }
