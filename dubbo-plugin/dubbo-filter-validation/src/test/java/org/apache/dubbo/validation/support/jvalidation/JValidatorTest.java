@@ -23,6 +23,7 @@ import org.apache.dubbo.validation.support.jvalidation.mock.ValidationParameter;
 import javax.validation.ConstraintViolationException;
 import javax.validation.ValidationException;
 
+import java.lang.reflect.Method;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
@@ -197,5 +198,31 @@ class JValidatorTest {
             assertThat(e1.getConstraintViolations().size(), is(1));
             assertThat(e1.getMessage(), containsString("name must not be null"));
         }
+    }
+
+    @Test
+    void testConstraintParameterValidationWithArrayParameters() throws Exception {
+        URL url =
+                URL.valueOf("test://test:11/org.apache.dubbo.validation.support.jvalidation.mock.JValidatorTestTarget");
+        JValidator jValidator = new JValidator(url);
+        Class<?>[] paramTypes = new Class<?>[] {String.class, String[].class, int[][].class};
+
+        ConstraintViolationException violationEx = Assertions.assertThrows(
+                ConstraintViolationException.class,
+                () -> jValidator.validate(
+                        "someMethod8", paramTypes, new Object[] {"", new String[0], new int[][] {{1}}}));
+        assertThat(violationEx.getConstraintViolations().size(), is(2));
+        assertThat(violationEx.getMessage(), containsString("id must not be blank"));
+        assertThat(violationEx.getMessage(), containsString("tags must not be empty"));
+
+        jValidator.validate("someMethod8", paramTypes, new Object[] {"ok", new String[] {"tag1"}, new int[][] {{1}}});
+
+        Method method = JValidatorTestTarget.class.getMethod("someMethod8", paramTypes);
+        String expectedName = JValidatorTestTarget.class.getName()
+                + "_SomeMethod8Parameter_java_lang_String_java_lang_String$Array_int$Array$Array";
+        Assertions.assertEquals(
+                expectedName, JValidator.generateMethodParameterClassName(JValidatorTestTarget.class, method));
+        Assertions.assertEquals(
+                expectedName, JValidatorNew.generateMethodParameterClassName(JValidatorTestTarget.class, method));
     }
 }

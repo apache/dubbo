@@ -202,7 +202,7 @@ public class JValidator implements Validator {
         }
     }
 
-    private static String generateMethodParameterClassName(Class<?> clazz, Method method) {
+    static String generateMethodParameterClassName(Class<?> clazz, Method method) {
         StringBuilder builder = new StringBuilder()
                 .append(clazz.getName())
                 .append('_')
@@ -214,9 +214,23 @@ public class JValidator implements Validator {
             // In order to ensure that the parameter class can be generated correctly,
             // replace "." with "_" to make the package name of the generated parameter class
             // consistent with the package name of the actual parameter class.
-            builder.append('_').append(parameterType.getName().replace(".", "_"));
+            builder.append('_').append(encodeParameterTypeName(parameterType));
         }
 
+        return builder.toString();
+    }
+
+    private static String encodeParameterTypeName(Class<?> parameterType) {
+        int dimensions = 0;
+        Class<?> componentType = parameterType;
+        while (componentType.isArray()) {
+            dimensions++;
+            componentType = componentType.getComponentType();
+        }
+        StringBuilder builder = new StringBuilder(componentType.getName().replace(".", "_"));
+        for (int i = 0; i < dimensions; i++) {
+            builder.append("$Array");
+        }
         return builder.toString();
     }
 
