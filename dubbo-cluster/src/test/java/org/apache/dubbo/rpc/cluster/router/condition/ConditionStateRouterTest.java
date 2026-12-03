@@ -722,12 +722,73 @@ class ConditionStateRouterTest {
         router = new ConditionStateRouterFactory()
                 .getRouter(
                         String.class,
-                        getRouteUrl("attachments[user_id] = ~100 " + " => " + " region = hangzhou")
+                        getRouteUrl("attachments[user_id] = 100~ " + " => " + " region = hangzhou")
+                                .addParameter(FORCE_KEY, String.valueOf(true)));
+        invocation.setAttachment("user_id", "101");
+        filteredInvokers = router.route(
+                invokers.clone(),
+                URL.valueOf("consumer://" + LOCAL_HOST + "/com.foo.BarService"),
+                invocation,
+                false,
+                new Holder<>());
+        Assertions.assertEquals(1, filteredInvokers.size());
+
+        invocation.setAttachment("user_id", "99");
+        filteredInvokers = router.route(
+                invokers.clone(),
+                URL.valueOf("consumer://" + LOCAL_HOST + "/com.foo.BarService"),
+                invocation,
+                false,
+                new Holder<>());
+        Assertions.assertEquals(3, filteredInvokers.size());
+
+        // Non-numeric and negative values should not be coerced to 0
+        router = new ConditionStateRouterFactory()
+                .getRouter(
+                        String.class,
+                        getRouteUrl("attachments[user_id] = 0~100 " + " => " + " region = hangzhou")
+                                .addParameter(FORCE_KEY, String.valueOf(true)));
+        invocation.setAttachment("user_id", "abc");
+        filteredInvokers = router.route(
+                invokers.clone(),
+                URL.valueOf("consumer://" + LOCAL_HOST + "/com.foo.BarService"),
+                invocation,
+                false,
+                new Holder<>());
+        Assertions.assertEquals(3, filteredInvokers.size());
+
+        invocation.setAttachment("user_id", "-5");
+        filteredInvokers = router.route(
+                invokers.clone(),
+                URL.valueOf("consumer://" + LOCAL_HOST + "/com.foo.BarService"),
+                invocation,
+                false,
+                new Holder<>());
+        Assertions.assertEquals(3, filteredInvokers.size());
+
+        router = new ConditionStateRouterFactory()
+                .getRouter(
+                        String.class,
+                        getRouteUrl("attachments[user_id] = -10~-1 " + " => " + " region = hangzhou")
                                 .addParameter(FORCE_KEY, String.valueOf(true)));
         filteredInvokers = router.route(
                 invokers.clone(),
                 URL.valueOf("consumer://" + LOCAL_HOST + "/com.foo.BarService"),
                 invocation,
+                false,
+                new Holder<>());
+        Assertions.assertEquals(1, filteredInvokers.size());
+
+        // Missing argument should not match ~100 as 0
+        router = new ConditionStateRouterFactory()
+                .getRouter(
+                        String.class,
+                        getRouteUrl("arguments[0] = ~100 " + " => " + " region = hangzhou")
+                                .addParameter(FORCE_KEY, String.valueOf(true)));
+        filteredInvokers = router.route(
+                invokers.clone(),
+                URL.valueOf("consumer://" + LOCAL_HOST + "/com.foo.BarService"),
+                new RpcInvocation(),
                 false,
                 new Holder<>());
         Assertions.assertEquals(3, filteredInvokers.size());
