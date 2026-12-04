@@ -113,8 +113,23 @@ public final class HttpUtils {
         c.setMaxAge(cookie.maxAge());
         c.setSecure(cookie.secure());
         c.setHttpOnly(cookie.httpOnly());
-        c.setSameSite(SameSite.valueOf(cookie.sameSite()));
+        String sameSite = cookie.sameSite();
+        if (StringUtils.isNotEmpty(sameSite)) {
+            String trimmed = sameSite.trim();
+            if (!trimmed.isEmpty()) {
+                c.setSameSite(parseSameSite(trimmed));
+            }
+        }
         return ServerCookieEncoder.LAX.encode(c);
+    }
+
+    private static SameSite parseSameSite(String sameSite) {
+        for (SameSite candidate : SameSite.values()) {
+            if (candidate.name().equalsIgnoreCase(sameSite)) {
+                return candidate;
+            }
+        }
+        throw new IllegalArgumentException("Invalid SameSite attribute: " + sameSite);
     }
 
     public static List<String> parseAccept(String header) {
