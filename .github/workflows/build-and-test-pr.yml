@@ -382,7 +382,7 @@ jobs:
           path: test/logs/*
   samples-test-result:
     needs: [check-format, samples-test-job]
-    name: "Samples Test Result on ubuntu-22.04 (JobId: ${{matrix.job_id}} Java: ${{matrix.java}})"
+    name: "Samples Test Result on ubuntu-22.04 (Java: ${{matrix.java}})"
     if: always()
     runs-on: ubuntu-22.04
     env:
@@ -496,7 +496,7 @@ jobs:
           name: integration-test-logs-${{matrix.job_id}}-java${{matrix.java}}
           path: test/logs/*
   integration-test-result:
-    name: "Integration Test Result on ubuntu-22.04 (JobId: ${{matrix.job_id}} Java: ${{matrix.java}})"
+    name: "Integration Test Result on ubuntu-22.04 (Java: ${{matrix.java}})"
     needs: [check-format, integration-test-job]
     if: always()
     runs-on: ubuntu-22.04
@@ -520,7 +520,7 @@ jobs:
         run: ./test/scripts/merge-test-results.sh
 
   samples-jacoco-result-merge:
-    name: "Samples Jacoco Result on ubuntu-22.04 (JobId: ${{matrix.job_id}} Java: ${{matrix.java}})"
+    name: "Samples Jacoco Result on ubuntu-22.04 (Java: ${{matrix.java}})"
     runs-on: ubuntu-22.04
     needs: [check-format, samples-test-result]
     strategy:
@@ -570,7 +570,7 @@ jobs:
           CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
 
   integration-jacoco-result-merge:
-    name: "Integration Jacoco Result on ubuntu-22.04 (JobId: ${{matrix.job_id}} Java: ${{matrix.java}})"
+    name: "Integration Jacoco Result on ubuntu-22.04 (Java: ${{matrix.java}})"
     runs-on: ubuntu-22.04
     needs: [check-format, integration-test-result, samples-test-result]
     strategy:
