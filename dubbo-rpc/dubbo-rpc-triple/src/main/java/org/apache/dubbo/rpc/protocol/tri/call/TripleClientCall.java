@@ -235,7 +235,13 @@ public class TripleClientCall implements ClientCall, ClientStream.Listener {
         if (done) {
             return;
         }
-        onCancelByRemote(TriRpcStatus.CANCELLED);
+        // Only reached when the stream channel dies with its connection (channelInactive).
+        // Report the transport failure as UNAVAILABLE with the disconnection reason so that
+        // callers and retry policies can treat it as retryable, matching gRPC semantics
+        // (grpc-java NettyClientHandler#channelInactive reports
+        // UNAVAILABLE "Network closed for unknown reason"). Stream-level RST_STREAM cancel
+        // from the remote keeps its own cancelByRemote path with CANCELLED.
+        onCancelByRemote(TriRpcStatus.UNAVAILABLE.withDescription("Connection closed"));
     }
 
     @Override
