@@ -113,7 +113,10 @@ public final class HttpUtils {
         c.setMaxAge(cookie.maxAge());
         c.setSecure(cookie.secure());
         c.setHttpOnly(cookie.httpOnly());
-        c.setSameSite(SameSite.valueOf(cookie.sameSite()));
+        String sameSite = cookie.sameSite();
+        if (sameSite != null) {
+            c.setSameSite(SameSite.valueOf(sameSite));
+        }
         return ServerCookieEncoder.LAX.encode(c);
     }
 
