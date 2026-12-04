@@ -20,6 +20,7 @@ import org.apache.dubbo.validation.MethodValidated;
 
 import javax.validation.Valid;
 import javax.validation.constraints.NotNull;
+import javax.validation.constraints.Size;
 
 import java.util.List;
 import java.util.Map;
@@ -45,6 +46,12 @@ public interface JValidatorTestTarget {
             @NotNull(message = "longValue must not be null") Long longValue);
 
     void someMethod7(@NotNull BaseParam<Param> baseParam);
+
+    void someMethod8(
+            @NotBlank(message = "id must not be blank") String id,
+            @NotNull(message = "tags must not be null") @Size(min = 1, message = "tags must not be empty")
+                    String[] tags,
+            int[][] matrix);
 
     @interface Test2 {}
 
