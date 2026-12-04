@@ -314,4 +314,65 @@ class TripleClientStreamTest {
         stream.createTransportListener().onHeader(trailers, true);
         return listener.status;
     }
+
+    @Test
+    public void testDecodeFailureReleasesByteBufAndNotifiesCaller() {
+        // Regression test for #16587:
+        // When deframer.decode() throws (e.g. negative gRPC length field),
+        // the ByteBuf must be released and the error must propagate to the caller.
+        // Previously deframer.close() took a deferred path and never ran in this case,
+        // leaking the ByteBuf. Now deframer.onStreamClosed() closes accumulate directly.
+
+        TripleWriteQueue writeQueue = mock(TripleWriteQueue.class);
+        when(writeQueue.enqueueFuture(any(QueuedCommand.class), any(Executor.class)))
+                .thenReturn(new CompletableFuture<>());
+        when(writeQueue.enqueue(any(QueuedCommand.class)))
+                .thenReturn(new CompletableFuture<>());
+
+        TripleClientStreamListener listener = new TripleClientStreamListener();
+        StreamObserver<Object> streamObserver = new StreamObserver<>() {
+            @Override public void onNext(Object data) {}
+            @Override public void onError(Throwable t) {}
+            @Override public void onCompleted() {}
+            @Override public void setCompletableFuture(CompletableFuture<Object> completableFuture) {}
+        };
+        ClientStream stream = new Http2TripleClientStream(
+                ApplicationModel.defaultModel(),
+                Runnable::run,
+                writeQueue,
+                listener,
+                streamObserver,
+                new SocketStub(),
+                new Metadata(),
+                new Metadata(),
+                Compressor.NONE);
+        stream.initStream();
+
+        H2TransportListener transportListener = stream.createTransportListener();
+
+        // Send valid headers first
+        DefaultHttp2Headers headers = new DefaultHttp2Headers();
+        headers.scheme(HttpScheme.HTTP.name()).status(HttpResponseStatus.OK.codeAsText());
+        headers.set(TripleHeaderEnum.STATUS_KEY.getKey(), TriRpcStatus.OK.code.code + "");
+        headers.set(HttpHeaderNames.CONTENT_TYPE.getKey(), MediaType.APPLICATION_GRPC_PROTO.getName());
+        transportListener.onHeader(headers, false);
+        assertTrue(listener.started);
+
+        stream.request(2);
+
+        // DATA frame with NEGATIVE gRPC length field (0x80000000 = -2147483648)
+        // This makes LengthFieldStreamingDecoder.processHeader() throw RpcException
+        byte[] corruptData = new byte[] {0, (byte)0x80, 0, 0, 1};
+        final ByteBuf buf = Unpooled.wrappedBuffer(corruptData);
+        assertEquals(1, buf.refCnt());
+
+        transportListener.onData(buf, false);
+
+        // ByteBuf MUST be released (refCnt == 0) after decode failure
+        assertEquals(0, buf.refCnt(), "ByteBuf should be released after decode failure");
+
+        // Caller MUST be notified via listener.onComplete (not silently timeout)
+        assertTrue(listener.completed, "listener.onComplete should be called on decode failure");
+        assertNotNull(listener.status, "listener.status should be set on decode failure");
+    }
 }
