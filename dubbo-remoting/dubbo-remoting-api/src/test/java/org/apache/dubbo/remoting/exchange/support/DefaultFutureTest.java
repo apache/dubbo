@@ -21,15 +21,17 @@ import org.apache.dubbo.common.extension.ExtensionLoader;
 import org.apache.dubbo.common.threadpool.ThreadlessExecutor;
 import org.apache.dubbo.common.threadpool.manager.ExecutorRepository;
 import org.apache.dubbo.remoting.Channel;
+import org.apache.dubbo.remoting.RemotingException;
 import org.apache.dubbo.remoting.TimeoutException;
 import org.apache.dubbo.remoting.exchange.Request;
 import org.apache.dubbo.remoting.handler.MockedChannel;
 
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
-import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.SynchronousQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -199,40 +201,24 @@ class DefaultFutureTest {
     }
 
     @Test
-    void testTimeoutWithRejectedExecution() throws Exception {
-        // Create a ThreadPoolExecutor with a queue capacity of 1
-        ThreadPoolExecutor customExecutor = new ThreadPoolExecutor(
-                1, // corePoolSize
-                1, // maxPoolSize
-                60L,
-                TimeUnit.SECONDS,
-                new ArrayBlockingQueue<>(1), // queue capacity is 1
-                new ThreadPoolExecutor.AbortPolicy() // default rejection policy: throws exception
-                );
-        // Submit two tasks to occupy the thread and the queue
-        customExecutor.submit(() -> {
-            try {
-                Thread.sleep(500); // occupy the thread for a while
-            } catch (InterruptedException ignored) {
-            }
-        });
-        customExecutor.submit(() -> {
-            try {
-                Thread.sleep(500); // occupy the queue
-            } catch (InterruptedException ignored) {
-            }
-        });
-        // Create a Dubbo Mock Channel and a request
-        Channel channel = new MockedChannel();
-        Request request = new Request(999);
-        // Use Dubbo's newFuture and pass in the custom thread pool
-        DefaultFuture future = DefaultFuture.newFuture(channel, request, 100, customExecutor);
-        // Mark the request as sent
-        DefaultFuture.sent(channel, request);
-        // Wait for the timeout task to trigger
-        Thread.sleep(300);
-        Assertions.assertNull(DefaultFuture.getFuture(999), "Future should be removed from FUTURES after timeout");
-        customExecutor.shutdown();
+    void testTimeoutWithRejectedExecution() {
+        ThreadPoolExecutor executor = new ThreadPoolExecutor(1, 1, 0, TimeUnit.SECONDS, new SynchronousQueue<>());
+        CompletableFuture<Void> releaseWorker = new CompletableFuture<>();
+        try {
+            executor.execute(releaseWorker::join);
+            Channel channel = new MockedChannel();
+            Request request = new Request();
+            DefaultFuture future = DefaultFuture.newFuture(channel, request, 10, executor);
+
+            ExecutionException failure =
+                    Assertions.assertThrows(ExecutionException.class, () -> future.get(5, TimeUnit.SECONDS));
+            Assertions.assertEquals(RemotingException.class, failure.getCause().getClass());
+            Assertions.assertTrue(failure.getCause().getMessage().contains("Executor rejected the task"));
+            Assertions.assertNull(DefaultFuture.getFuture(request.getId()));
+        } finally {
+            releaseWorker.complete(null);
+            executor.shutdown();
+        }
     }
 
     @Test
