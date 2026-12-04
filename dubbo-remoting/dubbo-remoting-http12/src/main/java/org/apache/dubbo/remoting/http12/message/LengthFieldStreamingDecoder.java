@@ -53,6 +53,8 @@ public class LengthFieldStreamingDecoder implements StreamingDecoder {
 
     private int requiredLength;
 
+    private int creditedBytes;
+
     public LengthFieldStreamingDecoder() {
         this(4);
     }
@@ -165,14 +167,22 @@ public class LengthFieldStreamingDecoder implements StreamingDecoder {
         }
         inDelivery = true;
         try {
-            // Process the uncompressed bytes.
-            while (pendingDeliveries > 0 && hasEnoughBytes()) {
+            int bytesRead = 0;
+            while (pendingDeliveries > 0) {
+                int available = Math.min(requiredLength, accumulate.available());
+                bytesRead += available - creditedBytes;
+                creditedBytes = available;
+                if (available < requiredLength) {
+                    break;
+                }
+                creditedBytes = 0;
                 switch (state) {
                     case HEADER:
                         processHeader();
                         break;
                     case PAYLOAD:
-                        // Read the body and deliver the message.
+                        reportBytesRead(bytesRead);
+                        bytesRead = 0;
                         processBody();
 
                         // Since we've delivered a message, decrement the number of pending
@@ -183,6 +193,7 @@ public class LengthFieldStreamingDecoder implements StreamingDecoder {
                         throw new AssertionError("Invalid state: " + state);
                 }
             }
+            reportBytesRead(bytesRead);
             // only close when stalled (no more data available).
             // This ensures that when disableAutoRequest() is used and more messages are
             // still buffered, the stream won't close prematurely. The application needs
@@ -237,18 +248,7 @@ public class LengthFieldStreamingDecoder implements StreamingDecoder {
     }
 
     private void processBody() throws IOException {
-        // Calculate total bytes read: header (offset + length field) + payload
-        int totalBytesRead = lengthFieldOffset + lengthFieldLength + requiredLength;
-
-        MessageStream messageStream;
-        try {
-            messageStream = readMessageStream(accumulate, requiredLength);
-        } finally {
-            // Notify listener about bytes read for flow control immediately after reading bytes
-            // This must be in finally block to ensure flow control works even if reading fails
-            // Following gRPC's pattern: bytesRead is called as soon as bytes are consumed from input
-            listener.bytesRead(totalBytesRead);
-        }
+        MessageStream messageStream = readMessageStream(accumulate, requiredLength);
 
         invokeListener(messageStream.inputStream, messageStream.length);
 
@@ -351,8 +351,10 @@ public class LengthFieldStreamingDecoder implements StreamingDecoder {
         }
     }
 
-    private boolean hasEnoughBytes() {
-        return requiredLength - accumulate.available() <= 0;
+    private void reportBytesRead(int bytesRead) {
+        if (bytesRead > 0 && listener != null) {
+            listener.bytesRead(bytesRead);
+        }
     }
 
     protected static int bytesToInt(byte[] bytes) {

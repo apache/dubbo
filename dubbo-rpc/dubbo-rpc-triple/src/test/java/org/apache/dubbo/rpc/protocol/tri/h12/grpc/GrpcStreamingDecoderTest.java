@@ -30,8 +30,55 @@ import java.util.List;
 import org.junit.jupiter.api.Test;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class GrpcStreamingDecoderTest {
+
+    @Test
+    void reportsOnlyRequestedBytesAcrossPartialAndCoalescedFrames() {
+        GrpcStreamingDecoder decoder = new GrpcStreamingDecoder();
+        List<Integer> reported = new ArrayList<>();
+        List<String> messages = new ArrayList<>();
+        decoder.setFragmentListener(new StreamingDecoder.FragmentListener() {
+            @Override
+            public void bytesRead(int numBytes) {
+                reported.add(numBytes);
+            }
+
+            @Override
+            public void onFragmentMessage(InputStream rawMessage, int messageLength) {
+                messages.add(readString(rawMessage));
+            }
+        });
+
+        byte[] first = frame("incomplete");
+        byte[] second = frame("next");
+        decoder.decode(new ByteArrayInputStream(Arrays.copyOf(first, 2)));
+        assertEquals(0, sum(reported));
+
+        decoder.request(1);
+        assertEquals(2, sum(reported));
+        decoder.decode(new ByteArrayInputStream(Arrays.copyOfRange(first, 2, first.length - 1)));
+        assertEquals(first.length - 1, sum(reported));
+        assertTrue(messages.isEmpty());
+
+        byte[] lastByte = {first[first.length - 1]};
+        decoder.decode(new ByteArrayInputStream(concat(lastByte, second)));
+        assertEquals(first.length, sum(reported));
+        assertEquals(Arrays.asList("incomplete"), messages);
+
+        decoder.request(1);
+        assertEquals(first.length + second.length, sum(reported));
+        assertEquals(Arrays.asList("incomplete", "next"), messages);
+    }
+
+    private static int sum(List<Integer> values) {
+        int total = 0;
+        for (int value : values) {
+            total += value;
+        }
+        return total;
+    }
 
     @Test
     void continueDecodingWithBufferedPartialFrameAfterListenerSwitch() {

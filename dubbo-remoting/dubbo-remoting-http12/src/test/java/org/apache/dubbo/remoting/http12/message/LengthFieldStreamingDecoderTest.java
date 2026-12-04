@@ -107,11 +107,13 @@ class LengthFieldStreamingDecoderTest {
 
         decoder.decode(new ByteArrayInputStream(Arrays.copyOfRange(frames, 0, split)));
         assertEquals(split == 5 ? 1 : 0, listener.values.size());
+        assertEquals(Arrays.asList(split), listener.bytesRead);
         decoder.decode(new ByteArrayInputStream(Arrays.copyOfRange(frames, split, frames.length)));
 
         assertEquals(Arrays.asList("", "a"), listener.values);
         assertEquals(Arrays.asList(0, 3), listener.lengths);
-        assertEquals(Arrays.asList(5, 8), listener.bytesRead);
+        List<Integer> expectedCredits = split == 5 ? Arrays.asList(5, 8) : Arrays.asList(split, 5 - split, 8);
+        assertEquals(expectedCredits, listener.bytesRead);
     }
 
     private static final class ProtobufFragmentListener implements StreamingDecoder.FragmentListener {
