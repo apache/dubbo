@@ -18,6 +18,7 @@ package org.apache.dubbo.common.utils;
 
 import java.time.Instant;
 import java.time.LocalDate;
+import java.time.LocalTime;
 import java.time.ZoneId;
 import java.time.ZonedDateTime;
 import java.time.format.DateTimeFormatter;
@@ -28,7 +29,6 @@ import java.util.Date;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
-import java.util.TimeZone;
 import java.util.concurrent.CopyOnWriteArrayList;
 
 public final class DateUtils {
@@ -240,20 +240,22 @@ public final class DateUtils {
         if (temporal instanceof Instant) {
             return Date.from((Instant) temporal);
         }
-        long timestamp;
-        if (temporal.isSupported(ChronoField.EPOCH_DAY)) {
-            timestamp = temporal.getLong(ChronoField.EPOCH_DAY) * 86400000;
-        } else {
-            timestamp = LocalDate.now().toEpochDay() * 86400000;
-        }
-        if (temporal.isSupported(ChronoField.MILLI_OF_DAY)) {
-            timestamp += temporal.getLong(ChronoField.MILLI_OF_DAY);
-        }
+
+        long epochDay = temporal.isSupported(ChronoField.EPOCH_DAY)
+                ? temporal.getLong(ChronoField.EPOCH_DAY)
+                : LocalDate.now().toEpochDay();
+        long milliOfDay = temporal.isSupported(ChronoField.MILLI_OF_DAY)
+                ? temporal.getLong(ChronoField.MILLI_OF_DAY)
+                : 0;
+
         if (temporal.isSupported(ChronoField.OFFSET_SECONDS)) {
+            long timestamp = epochDay * 86400000 + milliOfDay;
             timestamp -= temporal.getLong(ChronoField.OFFSET_SECONDS) * 1000;
-        } else {
-            timestamp -= TimeZone.getDefault().getRawOffset();
+            return new Date(timestamp);
         }
-        return new Date(timestamp);
+
+        LocalDate date = LocalDate.ofEpochDay(epochDay);
+        LocalTime time = LocalTime.ofNanoOfDay(milliOfDay * 1_000_000L);
+        return Date.from(ZonedDateTime.of(date, time, ZoneId.systemDefault()).toInstant());
     }
 }
