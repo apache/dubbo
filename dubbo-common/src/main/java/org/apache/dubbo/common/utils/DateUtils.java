@@ -244,9 +244,8 @@ public final class DateUtils {
         long epochDay = temporal.isSupported(ChronoField.EPOCH_DAY)
                 ? temporal.getLong(ChronoField.EPOCH_DAY)
                 : LocalDate.now().toEpochDay();
-        long milliOfDay = temporal.isSupported(ChronoField.MILLI_OF_DAY)
-                ? temporal.getLong(ChronoField.MILLI_OF_DAY)
-                : 0;
+        long milliOfDay =
+                temporal.isSupported(ChronoField.MILLI_OF_DAY) ? temporal.getLong(ChronoField.MILLI_OF_DAY) : 0;
 
         if (temporal.isSupported(ChronoField.OFFSET_SECONDS)) {
             long timestamp = epochDay * 86400000 + milliOfDay;
