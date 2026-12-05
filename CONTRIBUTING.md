@@ -42,7 +42,7 @@ Our code style is almost in line with the standard java conventions (Popular IDE
 A rough outline of an ideal contributors' workflow is as follows:
 
 * Fork the current repository
-* Create a topic branch from where to base the contribution. Mostly, it's the master branch.
+* Create a topic branch from where to base the contribution. Mostly, it's the 3.3 branch.
 * Make commits of logical units.
 * Make sure the commit messages are in the proper format (see below).
 * Push changes in a topic branch to your forked repository.
