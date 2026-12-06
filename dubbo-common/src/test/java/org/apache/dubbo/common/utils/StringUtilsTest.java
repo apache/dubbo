@@ -45,6 +45,7 @@ import static org.hamcrest.Matchers.nullValue;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -382,9 +383,20 @@ class StringUtilsTest {
     @Test
     void testToArgumentString() throws Exception {
         String s = StringUtils.toArgumentString(new Object[] {"a", 0, Collections.singletonMap("enabled", true)});
-        assertThat(s, containsString("a,"));
+        assertThat(s, containsString("\"a\","));
         assertThat(s, containsString("0,"));
         assertThat(s, containsString("{\"enabled\":true}"));
+    }
+
+    @Test
+    void testToArgumentStringKeepsArgumentBoundaries() {
+        assertNotEquals(
+                StringUtils.toArgumentString(new Object[] {"a,b", "c"}),
+                StringUtils.toArgumentString(new Object[] {"a", "b,c"}));
+        assertNotEquals(
+                StringUtils.toArgumentString(new Object[] {null}),
+                StringUtils.toArgumentString(new Object[] {"null"}));
+        assertEquals("\"a,b\",\"c\"", StringUtils.toArgumentString(new Object[] {"a,b", "c"}));
     }
 
     @Test

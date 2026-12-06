@@ -1034,18 +1034,29 @@ public final class StringUtils {
             if (buf.length() > 0) {
                 buf.append(COMMA_SEPARATOR);
             }
-            if (arg == null || ReflectUtils.isPrimitives(arg.getClass())) {
+            if (arg == null) {
+                buf.append(arg);
+            } else if (arg instanceof String || arg instanceof Character) {
+                // A string argument is quoted: appending it raw lets ("a,b",
+                // "c") and ("a", "b,c") render the same key, so a result cache
+                // keyed by this string answers one call with the other value.
+                buf.append(toJsonOrRaw(arg));
+            } else if (ReflectUtils.isPrimitives(arg.getClass())) {
                 buf.append(arg);
             } else {
-                try {
-                    buf.append(JsonUtils.toJson(arg));
-                } catch (Exception e) {
-                    logger.warn(COMMON_JSON_CONVERT_EXCEPTION, "", "", e.getMessage(), e);
-                    buf.append(arg);
-                }
+                buf.append(toJsonOrRaw(arg));
             }
         }
         return buf.toString();
+    }
+
+    private static String toJsonOrRaw(Object arg) {
+        try {
+            return JsonUtils.toJson(arg);
+        } catch (Exception e) {
+            logger.warn(COMMON_JSON_CONVERT_EXCEPTION, "", "", e.getMessage(), e);
+            return String.valueOf(arg);
+        }
     }
 
     public static String trim(String str) {

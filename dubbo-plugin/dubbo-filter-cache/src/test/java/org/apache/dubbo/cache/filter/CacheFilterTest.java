@@ -111,6 +111,29 @@ class CacheFilterTest {
 
     @ParameterizedTest
     @MethodSource("cacheFactories")
+    public void testArgumentsWithCommasDoNotShareACacheEntry(String cacheType, CacheFactory cacheFactory) {
+        setUp(cacheType, cacheFactory);
+        RpcInvocation first = new RpcInvocation();
+        first.setMethodName("echo2");
+        first.setParameterTypes(new Class<?>[] {String.class, String.class});
+        first.setArguments(new Object[] {"a,b", "c"});
+        given(invoker.invoke(first)).willReturn(AsyncRpcResult.newDefaultAsyncResult("first", first));
+
+        RpcInvocation second = new RpcInvocation();
+        second.setMethodName("echo2");
+        second.setParameterTypes(new Class<?>[] {String.class, String.class});
+        second.setArguments(new Object[] {"a", "b,c"});
+        given(invoker.invoke(second)).willReturn(AsyncRpcResult.newDefaultAsyncResult("second", second));
+
+        Assertions.assertEquals("first", cacheFilter.invoke(invoker, first).getValue());
+        Assertions.assertEquals(
+                "second",
+                cacheFilter.invoke(invoker, second).getValue(),
+                "a different argument tuple must not be served from the first one's cache entry");
+    }
+
+    @ParameterizedTest
+    @MethodSource("cacheFactories")
     public void testException(String cacheType, CacheFactory cacheFactory) {
         setUp(cacheType, cacheFactory);
         invocation.setMethodName("echo1");
