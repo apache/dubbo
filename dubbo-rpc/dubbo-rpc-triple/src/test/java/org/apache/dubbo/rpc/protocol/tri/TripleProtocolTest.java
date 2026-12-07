@@ -27,6 +27,7 @@ import org.apache.dubbo.rpc.Protocol;
 import org.apache.dubbo.rpc.ProxyFactory;
 import org.apache.dubbo.rpc.model.ApplicationModel;
 import org.apache.dubbo.rpc.model.ConsumerModel;
+import org.apache.dubbo.rpc.model.FrameworkModel;
 import org.apache.dubbo.rpc.model.ModuleServiceRepository;
 import org.apache.dubbo.rpc.model.ProviderModel;
 import org.apache.dubbo.rpc.model.ServiceDescriptor;
@@ -36,13 +37,19 @@ import org.apache.dubbo.rpc.protocol.tri.support.IGreeterImpl;
 import org.apache.dubbo.rpc.protocol.tri.support.MockStreamObserver;
 import org.apache.dubbo.rpc.service.EchoService;
 
+import java.util.Map;
 import java.util.concurrent.TimeUnit;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
+import static org.apache.dubbo.rpc.Constants.H2_SETTINGS_IGNORE_1_0_0_KEY;
+import static org.apache.dubbo.rpc.Constants.H2_SETTINGS_RESOLVE_FALLBACK_TO_DEFAULT_KEY;
+import static org.apache.dubbo.rpc.Constants.H2_SETTINGS_SUPPORT_NO_LOWER_HEADER_KEY;
 import static org.apache.dubbo.rpc.protocol.tri.support.IGreeter.SERVER_MSG;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class TripleProtocolTest {
 
@@ -119,5 +126,59 @@ class TripleProtocolTest {
         protocol.destroy();
         // resource recycle.
         serviceRepository.destroy();
+    }
+
+    @Test
+    void readsTripleSettingsFromSystemProperties() {
+        System.setProperty(H2_SETTINGS_SUPPORT_NO_LOWER_HEADER_KEY, "false");
+        System.setProperty(H2_SETTINGS_IGNORE_1_0_0_KEY, "true");
+        System.setProperty(H2_SETTINGS_RESOLVE_FALLBACK_TO_DEFAULT_KEY, "false");
+        try {
+            assertSettingsReadByNewProtocol(new FrameworkModel());
+        } finally {
+            System.clearProperty(H2_SETTINGS_SUPPORT_NO_LOWER_HEADER_KEY);
+            System.clearProperty(H2_SETTINGS_IGNORE_1_0_0_KEY);
+            System.clearProperty(H2_SETTINGS_RESOLVE_FALLBACK_TO_DEFAULT_KEY);
+        }
+    }
+
+    @Test
+    void readsTripleSettingsFromApplicationConfiguration() {
+        // Spring Boot properties are copied into the application configuration by DubboContextPostProcessor
+        FrameworkModel frameworkModel = new FrameworkModel();
+        Map<String, String> appConfig =
+                frameworkModel.defaultApplication().modelEnvironment().getAppConfigMap();
+        appConfig.put(H2_SETTINGS_SUPPORT_NO_LOWER_HEADER_KEY, "false");
+        appConfig.put(H2_SETTINGS_IGNORE_1_0_0_KEY, "true");
+        appConfig.put(H2_SETTINGS_RESOLVE_FALLBACK_TO_DEFAULT_KEY, "false");
+        assertSettingsReadByNewProtocol(frameworkModel);
+    }
+
+    private static void assertSettingsReadByNewProtocol(FrameworkModel frameworkModel) {
+        boolean convertNoLowerHeader = TripleProtocol.CONVERT_NO_LOWER_HEADER;
+        boolean ignoreDefaultVersion = TripleProtocol.IGNORE_1_0_0_VERSION;
+        boolean resolveFallbackToDefault = TripleProtocol.RESOLVE_FALLBACK_TO_DEFAULT;
+        boolean verboseEnabled = TripleProtocol.VERBOSE_ENABLED;
+        boolean restEnabled = TripleProtocol.REST_ENABLED;
+        boolean openapiEnabled = TripleProtocol.OPENAPI_ENABLED;
+        try {
+            TripleProtocol.CONVERT_NO_LOWER_HEADER = true;
+            TripleProtocol.IGNORE_1_0_0_VERSION = false;
+            TripleProtocol.RESOLVE_FALLBACK_TO_DEFAULT = true;
+
+            new TripleProtocol(frameworkModel);
+
+            assertFalse(TripleProtocol.CONVERT_NO_LOWER_HEADER);
+            assertTrue(TripleProtocol.IGNORE_1_0_0_VERSION);
+            assertFalse(TripleProtocol.RESOLVE_FALLBACK_TO_DEFAULT);
+        } finally {
+            TripleProtocol.CONVERT_NO_LOWER_HEADER = convertNoLowerHeader;
+            TripleProtocol.IGNORE_1_0_0_VERSION = ignoreDefaultVersion;
+            TripleProtocol.RESOLVE_FALLBACK_TO_DEFAULT = resolveFallbackToDefault;
+            TripleProtocol.VERBOSE_ENABLED = verboseEnabled;
+            TripleProtocol.REST_ENABLED = restEnabled;
+            TripleProtocol.OPENAPI_ENABLED = openapiEnabled;
+            frameworkModel.destroy();
+        }
     }
 }
