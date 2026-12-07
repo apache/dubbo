@@ -14,7 +14,6 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-
 package org.apache.dubbo.common.utils;
 
 import java.time.Instant;
@@ -32,7 +31,9 @@ class DateUtilsTest {
         TimeZone original = TimeZone.getDefault();
         try {
             TimeZone.setDefault(TimeZone.getTimeZone("America/New_York"));
-            assertEquals(Date.from(Instant.parse("2024-07-15T16:00:00Z")), DateUtils.parse("2024-07-15 12:00:00"));
+            assertEquals(
+                    Date.from(Instant.parse("2024-07-15T16:00:00Z")),
+                    DateUtils.parse("2024-07-15 12:00:00"));
             assertEquals(Date.from(Instant.parse("2024-01-15T17:00:00Z")), DateUtils.parse("2024-01-15 12:00:00"));
         } finally {
             TimeZone.setDefault(original);
