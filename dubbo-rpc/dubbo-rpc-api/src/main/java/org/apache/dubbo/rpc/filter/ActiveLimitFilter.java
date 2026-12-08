@@ -62,7 +62,17 @@ public class ActiveLimitFilter implements Filter, Filter.Listener {
                     try {
                         rpcStatus.wait(remain);
                     } catch (InterruptedException e) {
-                        // ignore
+                        // The caller is being cancelled (for example the client went away). Stop
+                        // waiting for a slot, keep the interrupt visible to the caller and report
+                        // the call as failed. LIMIT_EXCEEDED is used so that onError does not
+                        // release a slot that was never acquired.
+                        Thread.currentThread().interrupt();
+                        throw new RpcException(
+                                RpcException.LIMIT_EXCEEDED_EXCEPTION,
+                                "Interrupted while waiting for a free concurrent invoke slot, service: "
+                                        + invoker.getInterface().getName()
+                                        + ", method: " + methodName,
+                                e);
                     }
                     long elapsed = System.currentTimeMillis() - start;
                     remain = timeout - elapsed;
