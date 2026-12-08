@@ -46,7 +46,6 @@ import java.util.function.Predicate;
 import static org.apache.dubbo.common.constants.CommonConstants.ANYHOST_VALUE;
 import static org.apache.dubbo.common.constants.CommonConstants.ANY_VALUE;
 import static org.apache.dubbo.common.constants.CommonConstants.COMMA_SPLIT_PATTERN;
-import static org.apache.dubbo.common.constants.CommonConstants.RECENT_TAG_ROUTER;
 import static org.apache.dubbo.common.constants.CommonConstants.TAG_KEY;
 import static org.apache.dubbo.common.constants.LoggerCodeConstants.CLUSTER_TAG_ROUTE_EMPTY;
 import static org.apache.dubbo.common.constants.LoggerCodeConstants.CLUSTER_TAG_ROUTE_INVALID;
@@ -226,21 +225,14 @@ public class TagStateRouter<T> extends AbstractStateRouter<T> implements Configu
             // tier. The order of the comma-separated dubbo.tag value is the priority: a value
             // at an earlier position is a higher-priority tier. The first (earliest position)
             // non-empty tier wins; later tiers are only consulted when all earlier tiers are
-            // empty. This generalizes the former primary/backup distinction — list order is the
-            // priority.
+            // empty.
             if (CollectionUtils.isEmpty(result)) {
                 result = filterByOrderedTag(invokers, tag);
             }
 
-            boolean forceUseTag = isForceUseTag(invocation);
-            // Nearest-tag ("recent") fallback: when no provider declares the requested tag at any
-            // position and force is not set, pick the ceiling of the requested tag over every
-            // declared tag and route to the providers that declare it. Swimlane-style upward lookup.
-            if (CollectionUtils.isEmpty(result) && isRecentUseTag(invocation) && !forceUseTag) {
-                result = filterRecentTag(invokers, tag);
-            }
-            // Not mandatory, chosen randomly: fall back to providers without a dubbo.tag.
-            if (CollectionUtils.isEmpty(result) && !forceUseTag) {
+            // Not mandatory, chosen randomly: when no provider declares the requested tag at any
+            // position and force is not set, fall back to providers without a dubbo.tag.
+            if (CollectionUtils.isEmpty(result) && !isForceUseTag(invocation)) {
                 result = filterInvoker(
                         invokers,
                         invoker -> StringUtils.isEmpty(invoker.getUrl().getParameter(TAG_KEY)));
@@ -295,40 +287,6 @@ public class TagStateRouter<T> extends AbstractStateRouter<T> implements Configu
         return BitList.emptyList();
     }
 
-    /**
-     * Nearest-tag ("recent") fallback. When no provider declares the requested {@code tag} at any
-     * position, collect every tag declared by every invoker (across all positions of their
-     * {@code dubbo.tag} lists), pick the ceiling of {@code tag} (the smallest declared tag that is
-     * greater than or equal to {@code tag}, in dictionary order), and route to the invokers that
-     * declare that ceiling tag — honoring the same ordered-priority tiering as an exact match.
-     * Returns an empty list when no ceiling exists (every declared tag sorts below the request).
-     */
-    private static <T> BitList<Invoker<T>> filterRecentTag(BitList<Invoker<T>> invokers, String tag) {
-        if (StringUtils.isEmpty(tag)) {
-            return BitList.emptyList();
-        }
-        // collect every declared tag in dictionary order
-        TreeMap<String, ArrayList<Invoker<T>>> tagged = new TreeMap<>();
-        invokers.forEach(invoker -> {
-            String tagParam = invoker.getUrl().getParameter(TAG_KEY);
-            if (StringUtils.isBlank(tagParam)) {
-                return;
-            }
-            for (String value : COMMA_SPLIT_PATTERN.split(tagParam)) {
-                if (StringUtils.isBlank(value)) {
-                    continue;
-                }
-                tagged.computeIfAbsent(value, k -> new ArrayList<>()).add(invoker);
-            }
-        });
-        Entry<String, ArrayList<Invoker<T>>> ceiling = tagged.ceilingEntry(tag);
-        if (ceiling == null) {
-            return BitList.emptyList();
-        }
-        // route to the ceiling tag's providers, with ordered-priority tiering
-        return filterByOrderedTag(invokers, ceiling.getKey());
-    }
-
     @Override
     public boolean isRuntime() {
         return tagRouterRule != null && tagRouterRule.isRuntime();
@@ -343,11 +301,6 @@ public class TagStateRouter<T> extends AbstractStateRouter<T> implements Configu
     private boolean isForceUseTag(Invocation invocation) {
         return Boolean.parseBoolean(
                 invocation.getAttachment(FORCE_USE_TAG, this.getUrl().getParameter(FORCE_USE_TAG, "false")));
-    }
-
-    private boolean isRecentUseTag(Invocation invocation) {
-        return Boolean.parseBoolean(
-                invocation.getAttachment(RECENT_TAG_ROUTER, this.getUrl().getParameter(RECENT_TAG_ROUTER, "false")));
     }
 
     private <T> BitList<Invoker<T>> filterInvoker(BitList<Invoker<T>> invokers, Predicate<Invoker<T>> predicate) {

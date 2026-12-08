@@ -350,14 +350,6 @@ public interface CommonConstants {
     String TAG_KEY = "dubbo.tag";
 
     /**
-     *
-     * When the equivalent matching tag is empty.
-     * Search for the nearest label according to the lexicographic order of multiple labels.
-     * Similar in function to dubbo.force.tag. But the level is lower than dubbo.force.tag
-     */
-    String RECENT_TAG_ROUTER = "dubbo.recent.tag";
-
-    /**
      * To decide whether to make connection when the client is created
      */
     String LAZY_CONNECT_KEY = "lazy";
