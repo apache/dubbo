@@ -53,6 +53,30 @@ public interface JValidatorTestTarget {
                     String[] tags,
             int[][] matrix);
 
+    void collisionFirstArray(@NotBlank(message = "id must not be blank") String id, Holder[] value);
+
+    void collisionFirstArray(@NotBlank(message = "id must not be blank") String id, Holder.Array value);
+
+    void collisionFirstNested(@NotBlank(message = "id must not be blank") String id, Holder.Array value);
+
+    void collisionFirstNested(@NotBlank(message = "id must not be blank") String id, Holder[] value);
+
+    void collisionPairSplit(@NotBlank(message = "id must not be blank") String id, TypeA_B first, TypeC second);
+
+    void collisionPairSplit(@NotBlank(message = "id must not be blank") String id, TypeA first, TypeB_C second);
+
+    class Holder {
+        public static class Array {}
+    }
+
+    class TypeA {}
+
+    class TypeA_B {}
+
+    class TypeC {}
+
+    class TypeB_C {}
+
     @interface Test2 {}
 
     class BaseParam<T> {
