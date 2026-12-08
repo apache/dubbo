@@ -80,14 +80,11 @@ public class TripleProtocol extends AbstractProtocol {
         mappingRegistry = frameworkModel.getOrRegisterBean(DefaultRequestMappingRegistry.class);
         acceptEncodings = String.join(",", frameworkModel.getSupportedExtensions(DeCompressor.class));
 
-        // init env settings
-        Configuration conf = ConfigurationUtils.getEnvConfiguration(ApplicationModel.defaultModel());
-        CONVERT_NO_LOWER_HEADER = conf.getBoolean(H2_SETTINGS_SUPPORT_NO_LOWER_HEADER_KEY, true);
-        IGNORE_1_0_0_VERSION = conf.getBoolean(H2_SETTINGS_IGNORE_1_0_0_KEY, false);
-        RESOLVE_FALLBACK_TO_DEFAULT = conf.getBoolean(H2_SETTINGS_RESOLVE_FALLBACK_TO_DEFAULT_KEY, true);
-
         // init global settings
         Configuration globalConf = ConfigurationUtils.getGlobalConfiguration(frameworkModel.defaultApplication());
+        CONVERT_NO_LOWER_HEADER = globalConf.getBoolean(H2_SETTINGS_SUPPORT_NO_LOWER_HEADER_KEY, true);
+        IGNORE_1_0_0_VERSION = globalConf.getBoolean(H2_SETTINGS_IGNORE_1_0_0_KEY, false);
+        RESOLVE_FALLBACK_TO_DEFAULT = globalConf.getBoolean(H2_SETTINGS_RESOLVE_FALLBACK_TO_DEFAULT_KEY, true);
         VERBOSE_ENABLED = globalConf.getBoolean(H2_SETTINGS_VERBOSE_ENABLED, false);
         REST_ENABLED = globalConf.getBoolean(H2_SETTINGS_REST_ENABLED, true);
         OPENAPI_ENABLED = globalConf.getBoolean(H2_SETTINGS_OPENAPI_ENABLED, false);

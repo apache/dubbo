@@ -59,6 +59,14 @@ class MetadataIdentifierTest {
     }
 
     @Test
+    void testGetUniqueKeyWithGroupSameAsApplication() {
+        MetadataIdentifier identifier =
+                new MetadataIdentifier("org.demo.Svc", "1.0.0", "order", PROVIDER_SIDE, "order");
+        Assertions.assertEquals(
+                "metadata/org.demo.Svc/1.0.0/order/provider/order", identifier.getUniqueKey(KeyTypeEnum.PATH));
+    }
+
+    @Test
     void testPutDuplicateIdentifier() {
         ConcurrentHashMap<MetadataIdentifier, Object> map = new ConcurrentHashMap<>();
         map.put(new MetadataIdentifier("com.ServiceInterface", "1.0.0", "gray", "consumer", "testApp"), new Object());

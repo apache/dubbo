@@ -33,11 +33,14 @@ import org.apache.dubbo.registry.client.event.listener.ServiceInstancesChangedLi
 import org.apache.dubbo.registry.client.metadata.MetadataUtils;
 import org.apache.dubbo.registry.client.metadata.ServiceInstanceMetadataUtils;
 import org.apache.dubbo.registry.client.metadata.store.MetaCacheManager;
+import org.apache.dubbo.registry.support.RegistryDiagnostics;
+import org.apache.dubbo.rpc.diagnostics.RpcDiagnostics;
 import org.apache.dubbo.rpc.model.ApplicationModel;
 
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -168,7 +171,18 @@ public abstract class AbstractServiceDiscovery implements ServiceDiscovery {
             try {
                 reportMetadata(this.metadataInfo);
                 doRegister(this.serviceInstance);
+                instanceDiagnostic(
+                        "instance.register",
+                        "success",
+                        "",
+                        RpcDiagnostics.fields(
+                                "remoteAccepted", true, "revision", getExportedServicesRevision(this.serviceInstance)));
             } catch (Exception e) {
+                instanceDiagnostic(
+                        "instance.register",
+                        "failure",
+                        "REGISTRY_UNAVAILABLE",
+                        RpcDiagnostics.fields("exceptionType", e.getClass().getName(), "remoteAccepted", false));
                 this.serviceInstance = null;
                 throw e;
             }
@@ -201,8 +215,23 @@ public abstract class AbstractServiceDiscovery implements ServiceDiscovery {
             logger.info(String.format(
                     "Metadata of instance changed, updating instance with revision %s.",
                     newServiceInstance.getServiceMetadata().getRevision()));
-            doUpdate(oldServiceInstance, newServiceInstance);
-            this.serviceInstance = newServiceInstance;
+            try {
+                doUpdate(oldServiceInstance, newServiceInstance);
+                instanceDiagnostic(
+                        "instance.update",
+                        "success",
+                        "",
+                        RpcDiagnostics.fields(
+                                "revision", getExportedServicesRevision(newServiceInstance), "remoteAccepted", true));
+                this.serviceInstance = newServiceInstance;
+            } catch (RuntimeException | Error error) {
+                instanceDiagnostic(
+                        "instance.update",
+                        "failure",
+                        "REGISTRY_UNAVAILABLE",
+                        RpcDiagnostics.fields("exceptionType", error.getClass().getName(), "remoteAccepted", false));
+                throw error;
+            }
         }
     }
 
@@ -397,13 +426,42 @@ public abstract class AbstractServiceDiscovery implements ServiceDiscovery {
             if ((DEFAULT_METADATA_STORAGE_TYPE.equals(metadataType) && metadataReport.shouldReportMetadata())
                     || REMOTE_METADATA_STORAGE_TYPE.equals(metadataType)) {
                 MetricsEventBus.post(MetadataEvent.toPushEvent(applicationModel), () -> {
-                    metadataReport.publishAppMetadata(identifier, metadataInfo);
+                    try {
+                        metadataReport.publishAppMetadata(identifier, metadataInfo);
+                        instanceDiagnostic(
+                                "metadata.publish",
+                                "success",
+                                "",
+                                RpcDiagnostics.fields(
+                                        "revision", metadataInfo.getRevision(), "scope", "remote-metadata"));
+                    } catch (RuntimeException | Error error) {
+                        instanceDiagnostic(
+                                "metadata.publish",
+                                "failure",
+                                "METADATA_UNAVAILABLE",
+                                RpcDiagnostics.fields(
+                                        "revision",
+                                        metadataInfo.getRevision(),
+                                        "exceptionType",
+                                        error.getClass().getName()));
+                        throw error;
+                    }
                     return null;
                 });
             }
         }
         MetadataInfo clonedMetadataInfo = metadataInfo.clone();
         metadataInfos.put(metadataInfo.getRevision(), new MetadataInfoStat(clonedMetadataInfo));
+    }
+
+    private void instanceDiagnostic(String operation, String outcome, String reason, Map<String, ?> details) {
+        RegistryDiagnostics.record(
+                registryURL,
+                registryURL.setScopeModel(applicationModel).setPath(serviceName),
+                operation,
+                outcome,
+                reason,
+                details);
     }
 
     protected void unReportMetadata(MetadataInfo metadataInfo) {

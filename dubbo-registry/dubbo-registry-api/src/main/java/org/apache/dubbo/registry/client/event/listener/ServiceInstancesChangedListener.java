@@ -20,6 +20,8 @@ import org.apache.dubbo.common.ProtocolServiceKey;
 import org.apache.dubbo.common.URL;
 import org.apache.dubbo.common.URLBuilder;
 import org.apache.dubbo.common.constants.CommonConstants;
+import org.apache.dubbo.common.diagnostics.DiagnosticRecorder;
+import org.apache.dubbo.common.diagnostics.RegistryPushTrace;
 import org.apache.dubbo.common.logger.ErrorTypeAwareLogger;
 import org.apache.dubbo.common.logger.LoggerFactory;
 import org.apache.dubbo.common.threadpool.manager.FrameworkExecutorRepository;
@@ -38,6 +40,7 @@ import org.apache.dubbo.registry.client.event.RetryServiceInstancesChangedEvent;
 import org.apache.dubbo.registry.client.event.ServiceInstancesChangedEvent;
 import org.apache.dubbo.registry.client.metadata.ServiceInstanceMetadataUtils;
 import org.apache.dubbo.registry.client.metadata.ServiceInstanceNotificationCustomizer;
+import org.apache.dubbo.rpc.diagnostics.RpcDiagnostics;
 import org.apache.dubbo.rpc.model.ApplicationModel;
 import org.apache.dubbo.rpc.model.ScopeModelUtil;
 
@@ -92,6 +95,10 @@ public class ServiceInstancesChangedListener {
     private volatile boolean hasEmptyMetadata;
     private final Set<ServiceInstanceNotificationCustomizer> serviceInstanceNotificationCustomizers;
     private final ApplicationModel applicationModel;
+    private final String diagnosticId = DiagnosticRecorder.newId("instances");
+    private long diagnosticReceivedVersion;
+    private long diagnosticAppliedVersion;
+    private RegistryPushTrace lastAppliedPush;
 
     public ServiceInstancesChangedListener(Set<String> serviceNames, ServiceDiscovery serviceDiscovery) {
         this.serviceNames = serviceNames;
@@ -134,6 +141,20 @@ public class ServiceInstancesChangedListener {
             return;
         }
 
+        diagnosticReceivedVersion++;
+        evidence(
+                "instances.received",
+                "pending",
+                "",
+                RpcDiagnostics.fields(
+                        "providerApplication",
+                        event.getServiceName(),
+                        "instances",
+                        event.getServiceInstances() == null
+                                ? 0
+                                : event.getServiceInstances().size(),
+                        "retry",
+                        event instanceof RetryServiceInstancesChangedEvent));
         refreshInstance(event);
 
         if (logger.isDebugEnabled()) {
@@ -170,7 +191,7 @@ public class ServiceInstancesChangedListener {
                     .filter(Objects::nonNull)
                     .filter(m -> revision.equals(m.getRevision()))
                     .findFirst()
-                    .orElseGet(() -> serviceDiscovery.getRemoteMetadata(revision, subInstances));
+                    .orElseGet(() -> fetchMetadata(revision, subInstances));
 
             parseMetadata(revision, metadata, localServiceToRevisions);
             // update metadata into each instance, in case new instance created.
@@ -195,6 +216,11 @@ public class ServiceInstancesChangedListener {
                         "",
                         "Address refresh failed because of Metadata Server failure, wait for retry or new address refresh event.");
 
+                evidence(
+                        "metadata.rejected",
+                        "rejected",
+                        "ALL_METADATA_UNAVAILABLE",
+                        RpcDiagnostics.fields("failedRevisions", emptyNum, "revisions", revisionToInstances.size()));
                 submitRetryTask(event);
                 return;
             }
@@ -223,10 +249,75 @@ public class ServiceInstancesChangedListener {
         }
 
         this.serviceUrls = newServiceUrls;
+        lastAppliedPush = RegistryPushTrace.current();
         this.notifyAddressChanged();
+        diagnosticAppliedVersion = diagnosticReceivedVersion;
+        evidence(
+                "instances.applied",
+                "success",
+                hasEmptyMetadata ? "PARTIAL_METADATA_UNAVAILABLE" : "",
+                RpcDiagnostics.fields(
+                        "services",
+                        newServiceUrls.size(),
+                        "failedRevisions",
+                        emptyNum,
+                        "revisions",
+                        revisionToInstances.size()));
 
         if (hasEmptyMetadata) {
             submitRetryTask(event);
+        }
+    }
+
+    private MetadataInfo fetchMetadata(String revision, List<ServiceInstance> instances) {
+        long started = System.nanoTime();
+        try {
+            MetadataInfo metadata = serviceDiscovery.getRemoteMetadata(revision, instances);
+            evidence(
+                    "metadata.fetch",
+                    metadata == null || metadata == MetadataInfo.EMPTY ? "failure" : "success",
+                    metadata == null || metadata == MetadataInfo.EMPTY ? "METADATA_UNAVAILABLE" : "",
+                    RpcDiagnostics.fields(
+                            "revision",
+                            revision,
+                            "instances",
+                            instances.size(),
+                            "durationMillis",
+                            TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started)));
+            return metadata;
+        } catch (RuntimeException | Error error) {
+            evidence(
+                    "metadata.fetch",
+                    "failure",
+                    "METADATA_FETCH_FAILED",
+                    RpcDiagnostics.fields(
+                            "revision",
+                            revision,
+                            "exceptionType",
+                            error.getClass().getName()));
+            throw error;
+        }
+    }
+
+    private void evidence(String stage, String outcome, String reason, Map<String, Object> fields) {
+        DiagnosticRecorder recorder = DiagnosticRecorder.get(applicationModel);
+        if (!recorder.isEnabled()) {
+            return;
+        }
+        Map<String, Object> details = RpcDiagnostics.fields(
+                "diagnosticId",
+                diagnosticId,
+                "receivedVersion",
+                diagnosticReceivedVersion,
+                "appliedVersion",
+                diagnosticAppliedVersion);
+        details.putAll(fields);
+        RegistryPushTrace.attach(details);
+        recorder.record(diagnosticId, "discovery", stage, outcome, reason, details);
+        if (stage.equals("instances.applied")) {
+            recorder.updateState(diagnosticId + ":applied", "discovery", stage, outcome, reason, details);
+        } else if (stage.equals("instances.received") || stage.equals("metadata.rejected")) {
+            recorder.updateState(diagnosticId + ":received", "discovery", stage, outcome, reason, details);
         }
     }
 
@@ -238,6 +329,11 @@ public class ServiceInstancesChangedListener {
                 retryFuture.cancel(true);
             }
             try {
+                evidence(
+                        "metadata.retry",
+                        "pending",
+                        "METADATA_RETRY_SCHEDULED",
+                        RpcDiagnostics.fields("delayMillis", 10000, "providerApplication", event.getServiceName()));
                 retryFuture = scheduler.schedule(
                         new AddressRefreshRetryTask(retryPermission, event.getServiceName()),
                         10_000L,
@@ -273,7 +369,7 @@ public class ServiceInstancesChangedListener {
             logger.info(String.format(
                     "Notify serviceKey: %s, listener: %s with %s urls on subscription",
                     protocolServiceKey, listener, urls.size()));
-            listener.notify(urls);
+            RegistryPushTrace.run(lastAppliedPush, () -> listener.notify(urls));
         }
     }
 
@@ -506,6 +602,9 @@ public class ServiceInstancesChangedListener {
             logger.info("Destroying instance listener of  " + this.getServiceNames());
             serviceDiscovery.removeServiceInstancesChangedListener(this);
             synchronized (this) {
+                DiagnosticRecorder recorder = DiagnosticRecorder.get(applicationModel);
+                recorder.removeState(diagnosticId + ":received");
+                recorder.removeState(diagnosticId + ":applied");
                 allInstances.clear();
                 serviceUrls.clear();
                 listeners.clear();
@@ -540,16 +639,18 @@ public class ServiceInstancesChangedListener {
     protected class AddressRefreshRetryTask implements Runnable {
         private final RetryServiceInstancesChangedEvent retryEvent;
         private final Semaphore retryPermission;
+        private final RegistryPushTrace trace;
 
         public AddressRefreshRetryTask(Semaphore semaphore, String serviceName) {
             this.retryEvent = new RetryServiceInstancesChangedEvent(serviceName);
             this.retryPermission = semaphore;
+            this.trace = RegistryPushTrace.current();
         }
 
         @Override
         public void run() {
             retryPermission.release();
-            ServiceInstancesChangedListener.this.onEvent(retryEvent);
+            RegistryPushTrace.run(trace, () -> ServiceInstancesChangedListener.this.onEvent(retryEvent));
         }
     }
 
