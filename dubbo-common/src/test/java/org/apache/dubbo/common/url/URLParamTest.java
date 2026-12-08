@@ -333,10 +333,27 @@ class URLParamTest {
         URL withCallback = base.addParameter("sayHello.1.callback", "true");
         Assertions.assertEquals("true", withCallback.getMethodParameter("sayHello", "1.callback"));
 
-        URL parsedWithCallback = URL.valueOf("dubbo://127.0.0.1:20880/DemoService?sayHello.1.callback=true");
-        URL removedCallback = parsedWithCallback.removeParameter("sayHello.1.callback");
-        Assertions.assertEquals("true", parsedWithCallback.getMethodParameterStrict("sayHello", "1.callback"));
-        Assertions.assertNull(removedCallback.getMethodParameterStrict("sayHello", "1.callback"));
-        Assertions.assertFalse(removedCallback.hasMethodParameter("sayHello"));
+        URL parsedWithCallback =
+                URL.valueOf("dubbo://127.0.0.1:20880/DemoService?methods=method1&method1.1.callback=true");
+        Assertions.assertEquals("true", parsedWithCallback.getMethodParameterStrict("method1", "1.callback"));
+
+        URL overwrittenCallback = parsedWithCallback.addParameter("method1.1.callback", "false");
+        Assertions.assertEquals("true", parsedWithCallback.getMethodParameterStrict("method1", "1.callback"));
+        Assertions.assertEquals("false", overwrittenCallback.getMethodParameterStrict("method1", "1.callback"));
+
+        URL removedCallback = parsedWithCallback.removeParameter("method1.1.callback");
+        Assertions.assertEquals("true", parsedWithCallback.getMethodParameterStrict("method1", "1.callback"));
+        Assertions.assertNull(removedCallback.getMethodParameterStrict("method1", "1.callback"));
+        Assertions.assertFalse(removedCallback.hasMethodParameter("method1"));
+
+        // Keys with three or more dots (e.g. a.b.c.d) should preserve everything after the first dot
+        URL multiDot = base.addParameter("method1.a.b.c", "v1");
+        Assertions.assertEquals("v1", multiDot.getMethodParameterStrict("method1", "a.b.c"));
+        URL multiDotUpdated = multiDot.addParameter("method1.a.b.c", "v2");
+        Assertions.assertEquals("v1", multiDot.getMethodParameterStrict("method1", "a.b.c"));
+        Assertions.assertEquals("v2", multiDotUpdated.getMethodParameterStrict("method1", "a.b.c"));
+        URL multiDotRemoved = multiDotUpdated.removeParameter("method1.a.b.c");
+        Assertions.assertEquals("v2", multiDotUpdated.getMethodParameterStrict("method1", "a.b.c"));
+        Assertions.assertNull(multiDotRemoved.getMethodParameterStrict("method1", "a.b.c"));
     }
 }
