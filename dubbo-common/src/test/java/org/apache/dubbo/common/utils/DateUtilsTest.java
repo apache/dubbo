@@ -17,24 +17,50 @@
 package org.apache.dubbo.common.utils;
 
 import java.time.Instant;
+import java.time.OffsetDateTime;
 import java.util.Date;
 import java.util.TimeZone;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
 class DateUtilsTest {
 
-    @Test
-    void parseUsesOffsetAtTheDateBeingParsed() {
+    @ParameterizedTest
+    @CsvSource({
+        "America/New_York, 2024-07-15 12:00:00, 2024-07-15T16:00:00Z",
+        "America/New_York, 2024-01-15 12:00:00, 2024-01-15T17:00:00Z",
+        "Europe/Berlin, 2024-07-15 12:00:00, 2024-07-15T10:00:00Z",
+        "Europe/Berlin, 2024-01-15 12:00:00, 2024-01-15T11:00:00Z",
+        "Asia/Kolkata, 2024-07-15 12:00:00, 2024-07-15T06:30:00Z",
+        "UTC, 2024-07-15 12:00:00, 2024-07-15T12:00:00Z"
+    })
+    void parseUsesOffsetAtTheDateBeingParsed(String zone, String input, String expected) {
         TimeZone original = TimeZone.getDefault();
         try {
-            TimeZone.setDefault(TimeZone.getTimeZone("America/New_York"));
-            assertEquals(Date.from(Instant.parse("2024-07-15T16:00:00Z")), DateUtils.parse("2024-07-15 12:00:00"));
-            assertEquals(Date.from(Instant.parse("2024-01-15T17:00:00Z")), DateUtils.parse("2024-01-15 12:00:00"));
+            TimeZone.setDefault(TimeZone.getTimeZone(zone));
+            assertEquals(Date.from(Instant.parse(expected)), DateUtils.parse(input));
         } finally {
             TimeZone.setDefault(original);
         }
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+        "2024-07-15T12:00:00+05:30, 2024-07-15T06:30:00Z",
+        "2024-07-15T12:00:00-04:00, 2024-07-15T16:00:00Z",
+        "2024-07-15T12:00:00Z, 2024-07-15T12:00:00Z"
+    })
+    void toDateHonorsAnExplicitOffset(String timestamp, String expected) {
+        assertEquals(Date.from(Instant.parse(expected)), DateUtils.toDate(OffsetDateTime.parse(timestamp)));
+    }
+
+    @Test
+    void parseRejectsInvalidLocalTimestamp() {
+        assertThrows(IllegalArgumentException.class, () -> DateUtils.parse("2024-13-15 12:00:00"));
     }
 }
