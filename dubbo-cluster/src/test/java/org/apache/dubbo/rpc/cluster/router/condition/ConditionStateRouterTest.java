@@ -779,11 +779,24 @@ class ConditionStateRouterTest {
                 new Holder<>());
         Assertions.assertEquals(1, filteredInvokers.size());
 
-        // Missing argument should not match ~100 as 0
+        // Missing argument should not match ~100 as 0 or * in wildcard pattern
         router = new ConditionStateRouterFactory()
                 .getRouter(
                         String.class,
                         getRouteUrl("arguments[0] = ~100 " + " => " + " region = hangzhou")
+                                .addParameter(FORCE_KEY, String.valueOf(true)));
+        filteredInvokers = router.route(
+                invokers.clone(),
+                URL.valueOf("consumer://" + LOCAL_HOST + "/com.foo.BarService"),
+                new RpcInvocation(),
+                false,
+                new Holder<>());
+        Assertions.assertEquals(3, filteredInvokers.size());
+
+        router = new ConditionStateRouterFactory()
+                .getRouter(
+                        String.class,
+                        getRouteUrl("arguments[0] = * " + " => " + " region = hangzhou")
                                 .addParameter(FORCE_KEY, String.valueOf(true)));
         filteredInvokers = router.route(
                 invokers.clone(),

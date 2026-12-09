@@ -22,7 +22,6 @@ import org.apache.dubbo.common.logger.ErrorTypeAwareLogger;
 import org.apache.dubbo.common.logger.LoggerFactory;
 import org.apache.dubbo.common.utils.StringUtils;
 import org.apache.dubbo.rpc.Invocation;
-import org.apache.dubbo.rpc.cluster.router.condition.matcher.AbstractConditionMatcher;
 import org.apache.dubbo.rpc.cluster.router.condition.matcher.pattern.ValuePattern;
 
 import static org.apache.dubbo.common.constants.LoggerCodeConstants.CLUSTER_FAILED_EXEC_CONDITION_ROUTER;
@@ -41,9 +40,6 @@ public class RangeValuePattern implements ValuePattern {
 
     @Override
     public boolean match(String pattern, String value, URL url, Invocation invocation, boolean isWhenCondition) {
-        if (AbstractConditionMatcher.DOES_NOT_FOUND_VALUE.equals(value)) {
-            return false;
-        }
         boolean defaultValue = !isWhenCondition;
         try {
             int intValue = Integer.parseInt(value.trim());

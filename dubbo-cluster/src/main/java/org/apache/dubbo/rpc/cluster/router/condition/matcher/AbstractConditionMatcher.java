@@ -68,7 +68,7 @@ public abstract class AbstractConditionMatcher implements ConditionMatcher {
 
     public boolean isMatch(Map<String, String> sample, URL param, Invocation invocation, boolean isWhenCondition) {
         String value = getValue(sample, param, invocation);
-        if (value == null) {
+        if (value == null || DOES_NOT_FOUND_VALUE.equals(value)) {
             // if key does not present in whichever of url, invocation or attachment based on the matcher type, then
             // return false.
             return false;
