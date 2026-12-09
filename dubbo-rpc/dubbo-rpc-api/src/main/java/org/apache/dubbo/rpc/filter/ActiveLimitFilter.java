@@ -57,22 +57,16 @@ public class ActiveLimitFilter implements Filter, Filter.Listener {
             long timeout = invoker.getUrl().getMethodParameter(RpcUtils.getMethodName(invocation), TIMEOUT_KEY, 0);
             long start = System.currentTimeMillis();
             long remain = timeout;
+            InterruptedException interrupted = null;
             synchronized (rpcStatus) {
                 while (!RpcStatus.beginCount(url, methodName, max)) {
                     try {
                         rpcStatus.wait(remain);
                     } catch (InterruptedException e) {
-                        // The caller is being cancelled (for example the client went away). Stop
-                        // waiting for a slot, keep the interrupt visible to the caller and report
-                        // the call as failed. LIMIT_EXCEEDED is used so that onError does not
-                        // release a slot that was never acquired.
+                        // Keep the interrupt visible to the caller; the loop decides below whether
+                        // the wait is over. Re-waiting would return immediately and spin.
+                        interrupted = e;
                         Thread.currentThread().interrupt();
-                        throw new RpcException(
-                                RpcException.LIMIT_EXCEEDED_EXCEPTION,
-                                "Interrupted while waiting for a free concurrent invoke slot, service: "
-                                        + invoker.getInterface().getName()
-                                        + ", method: " + methodName,
-                                e);
                     }
                     long elapsed = System.currentTimeMillis() - start;
                     remain = timeout - elapsed;
@@ -85,6 +79,17 @@ public class ActiveLimitFilter implements Filter, Filter.Listener {
                                         + elapsed + ", timeout: " + timeout + ". concurrent invokes: "
                                         + rpcStatus.getActive()
                                         + ". max concurrent invoke limit: " + max);
+                    }
+                    if (interrupted != null) {
+                        // The caller is being cancelled (for example the client went away). Report
+                        // the call as failed without acquiring a slot; LIMIT_EXCEEDED keeps onError
+                        // from releasing a slot that was never acquired.
+                        throw new RpcException(
+                                RpcException.LIMIT_EXCEEDED_EXCEPTION,
+                                "Interrupted while waiting for a free concurrent invoke slot, service: "
+                                        + invoker.getInterface().getName()
+                                        + ", method: " + methodName,
+                                interrupted);
                     }
                 }
             }
