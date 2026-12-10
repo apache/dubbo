@@ -37,10 +37,9 @@ import org.apache.dubbo.rpc.cluster.router.tag.model.TagRouterRule;
 import org.apache.dubbo.rpc.cluster.router.tag.model.TagRuleParser;
 
 import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
-import java.util.Map.Entry;
 import java.util.Set;
-import java.util.TreeMap;
 import java.util.function.Predicate;
 
 import static org.apache.dubbo.common.constants.CommonConstants.ANYHOST_VALUE;
@@ -253,6 +252,10 @@ public class TagStateRouter<T> extends AbstractStateRouter<T> implements Configu
         if (StringUtils.isEmpty(tag) || StringUtils.isBlank(tagParam)) {
             return -1;
         }
+        // single-tag fast path: no split needed for the common case
+        if (tag.equals(tagParam)) {
+            return 0;
+        }
         String[] values = COMMA_SPLIT_PATTERN.split(tagParam);
         for (int i = 0; i < values.length; i++) {
             if (tag.equals(values[i])) {
@@ -272,19 +275,24 @@ public class TagStateRouter<T> extends AbstractStateRouter<T> implements Configu
         if (StringUtils.isEmpty(tag)) {
             return BitList.emptyList();
         }
-        // group invokers by the position of the matching tag; TreeMap keeps tiers in priority order
-        TreeMap<Integer, ArrayList<Invoker<T>>> tiered = new TreeMap<>();
-        invokers.forEach(invoker -> {
+        // Only the earliest-position (highest-priority) tier is needed, so track the running
+        // minimum position and its members in a single pass instead of grouping every tier.
+        int bestPosition = Integer.MAX_VALUE;
+        List<Invoker<T>> bestTier = new ArrayList<>();
+        for (Invoker<T> invoker : invokers) {
             int position = indexOfTag(invoker.getUrl().getParameter(TAG_KEY), tag);
-            if (position >= 0) {
-                tiered.computeIfAbsent(position, k -> new ArrayList<>()).add(invoker);
+            if (position < 0) {
+                continue;
             }
-        });
-        Entry<Integer, ArrayList<Invoker<T>>> firstTier = tiered.firstEntry();
-        if (firstTier != null && CollectionUtils.isNotEmpty(firstTier.getValue())) {
-            return new BitList<>(firstTier.getValue());
+            if (position < bestPosition) {
+                bestPosition = position;
+                bestTier.clear();
+            }
+            if (position == bestPosition) {
+                bestTier.add(invoker);
+            }
         }
-        return BitList.emptyList();
+        return bestTier.isEmpty() ? BitList.emptyList() : new BitList<>(bestTier);
     }
 
     @Override
