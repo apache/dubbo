@@ -148,6 +148,16 @@ public interface HttpRequest extends RequestMetadata {
 
     void setInputStream(InputStream is);
 
+    /**
+     * Releases the resources held by the cached form/multipart decoder of this request, if any. The request
+     * must not be accessed for form parameters or multipart parts after this method returns.
+     *
+     * <p>The default implementation does nothing. Implementations that lazily create a decoder when parsing
+     * form parameters should override this method, otherwise the decoder and the data it parsed stay
+     * referenced by the shared data factory for the lifetime of the process.
+     */
+    default void destroyPostDecoder() {}
+
     interface FileUpload {
 
         String name();

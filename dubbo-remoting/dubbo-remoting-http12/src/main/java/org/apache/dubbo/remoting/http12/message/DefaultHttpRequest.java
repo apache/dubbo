@@ -16,6 +16,7 @@
  */
 package org.apache.dubbo.remoting.http12.message;
 
+import org.apache.dubbo.common.logger.ErrorTypeAwareLogger;
 import org.apache.dubbo.common.utils.CollectionUtils;
 import org.apache.dubbo.common.utils.StringUtils;
 import org.apache.dubbo.remoting.http12.HttpChannel;
@@ -52,7 +53,12 @@ import io.netty.handler.codec.http.multipart.InterfaceHttpData;
 import io.netty.handler.codec.http.multipart.InterfaceHttpData.HttpDataType;
 import io.netty.handler.codec.http2.Http2Headers.PseudoHeaderName;
 
+import static org.apache.dubbo.common.constants.LoggerCodeConstants.INTERNAL_ERROR;
+import static org.apache.dubbo.common.logger.LoggerFactory.getErrorTypeAwareLogger;
+
 public class DefaultHttpRequest implements HttpRequest {
+
+    private static final ErrorTypeAwareLogger LOGGER = getErrorTypeAwareLogger(DefaultHttpRequest.class);
 
     private final HttpMetadata metadata;
     private final HttpChannel channel;
@@ -679,6 +685,22 @@ public class DefaultHttpRequest implements HttpRequest {
         if (HttpMethods.isPost(method)) {
             postDecoder = null;
             postParsed = false;
+        }
+    }
+
+    @Override
+    public void destroyPostDecoder() {
+        HttpPostRequestDecoder postDecoder = this.postDecoder;
+        if (postDecoder == null) {
+            return;
+        }
+        this.postDecoder = null;
+        // Keep the parsed flag so that the decoder is not lazily recreated after the request has completed.
+        postParsed = true;
+        try {
+            postDecoder.destroy();
+        } catch (Exception e) {
+            LOGGER.warn(INTERNAL_ERROR, "", "", "Error while destroying the post request decoder", e);
         }
     }
 

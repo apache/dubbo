@@ -27,6 +27,7 @@ import org.apache.dubbo.common.utils.MethodUtils;
 import org.apache.dubbo.common.utils.UrlUtils;
 import org.apache.dubbo.remoting.http12.HttpChannel;
 import org.apache.dubbo.remoting.http12.HttpInputMessage;
+import org.apache.dubbo.remoting.http12.HttpRequest;
 import org.apache.dubbo.remoting.http12.HttpStatus;
 import org.apache.dubbo.remoting.http12.HttpTransportListener;
 import org.apache.dubbo.remoting.http12.RequestMetadata;
@@ -241,6 +242,21 @@ public abstract class AbstractServerTransportListener<HEADER extends RequestMeta
 
     protected void onError(Throwable throwable) {
         throw ExceptionUtils.wrap(throwable);
+    }
+
+    /**
+     * Releases the form/multipart decoder cached on the request once the request has terminated. Application
+     * code must no longer be able to access request parameters or multipart parts when this is called.
+     */
+    protected final void disposeRequest() {
+        RpcInvocationBuildContext context = this.context;
+        if (context == null) {
+            return;
+        }
+        Object request = context.getAttributes().get(TripleConstants.HTTP_REQUEST_KEY);
+        if (request instanceof HttpRequest) {
+            ((HttpRequest) request).destroyPostDecoder();
+        }
     }
 
     private void logError(Throwable t) {
