@@ -42,10 +42,10 @@ public class RangeValuePattern implements ValuePattern {
     public boolean match(String pattern, String value, URL url, Invocation invocation, boolean isWhenCondition) {
         boolean defaultValue = !isWhenCondition;
         try {
-            int intValue = StringUtils.parseInteger(value);
+            int intValue = Integer.parseInt(value.trim());
 
-            String[] arr = pattern.split("~");
-            if (arr.length < 2) {
+            String[] arr = pattern.split("~", -1);
+            if (arr.length != 2) {
                 logger.error(
                         CLUSTER_FAILED_EXEC_CONDITION_ROUTER,
                         "",
@@ -54,26 +54,26 @@ public class RangeValuePattern implements ValuePattern {
                 return defaultValue;
             }
 
-            String rawStart = arr[0];
-            String rawEnd = arr[1];
+            String rawStart = arr[0].trim();
+            String rawEnd = arr[1].trim();
 
             if (StringUtils.isEmpty(rawStart) && StringUtils.isEmpty(rawEnd)) {
                 return defaultValue;
             }
 
             if (StringUtils.isEmpty(rawStart)) {
-                int end = StringUtils.parseInteger(rawEnd);
+                int end = Integer.parseInt(rawEnd);
                 if (intValue > end) {
                     return false;
                 }
             } else if (StringUtils.isEmpty(rawEnd)) {
-                int start = StringUtils.parseInteger(rawStart);
+                int start = Integer.parseInt(rawStart);
                 if (intValue < start) {
                     return false;
                 }
             } else {
-                int start = StringUtils.parseInteger(rawStart);
-                int end = StringUtils.parseInteger(rawEnd);
+                int start = Integer.parseInt(rawStart);
+                int end = Integer.parseInt(rawEnd);
                 if (intValue < start || intValue > end) {
                     return false;
                 }
