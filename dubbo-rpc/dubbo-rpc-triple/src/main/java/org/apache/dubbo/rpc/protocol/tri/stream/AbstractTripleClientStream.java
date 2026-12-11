@@ -227,6 +227,13 @@ public abstract class AbstractTripleClientStream extends AbstractStream implemen
         if (!checkResult.isSuccess()) {
             return checkResult;
         }
+        if (streamChannelFuture == null) {
+            // Stream channel was never allocated (initStream failed before assigning it),
+            // so there is nothing to cancel on the wire. Do not mask the original failure
+            // with an IllegalArgumentException from CancelQueueCommand.
+            rst = true;
+            return parent.newSucceededFuture();
+        }
         final CancelQueueCommand cmd = CancelQueueCommand.createCommand(streamChannelFuture, Http2Error.CANCEL);
 
         rst = true;
