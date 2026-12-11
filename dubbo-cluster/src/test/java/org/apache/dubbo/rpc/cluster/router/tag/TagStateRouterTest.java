@@ -43,6 +43,7 @@ import org.mockito.Mockito;
 
 import static org.apache.dubbo.common.constants.CommonConstants.ANY_VALUE;
 import static org.apache.dubbo.common.constants.CommonConstants.TAG_KEY;
+import static org.apache.dubbo.rpc.Constants.FORCE_USE_TAG;
 import static org.mockito.Mockito.when;
 
 class TagStateRouterTest {
@@ -86,6 +87,175 @@ class TagStateRouterTest {
                 router.route(invokers.clone(), invokers.get(0).getUrl(), invocation, false, new Holder<>());
         Assertions.assertEquals(1, filteredInvokers.size());
         Assertions.assertEquals(invoker1, filteredInvokers.get(0));
+    }
+
+    /**
+     * When no provider declares the requested tag at position 0, the router falls back to the
+     * next priority tier — providers that declare the tag at a later position in their ordered
+     * {@code dubbo.tag} list.
+     */
+    @Test
+    void testTagRouteFallbackToLowerPriorityPosition() {
+        StateRouter router = new TagStateRouterFactory().getRouter(TagRouterRule.class, url);
+
+        List<Invoker<String>> originInvokers = new ArrayList<>();
+
+        // provider that serves tag2 only as its second-priority tag (position 1)
+        URL url1 = URL.valueOf("test://127.0.0.1:7777/DemoInterface?dubbo.tag=tagX,tag2")
+                .setScopeModel(moduleModel);
+        // provider without any tag
+        URL url2 = URL.valueOf("test://127.0.0.1:7778/DemoInterface").setScopeModel(moduleModel);
+        // provider with a different tag (must not be picked)
+        URL url3 = URL.valueOf("test://127.0.0.1:7779/DemoInterface?dubbo.tag=tagY")
+                .setScopeModel(moduleModel);
+        Invoker<String> invoker1 = new MockInvoker<>(url1, true);
+        Invoker<String> invoker2 = new MockInvoker<>(url2, true);
+        Invoker<String> invoker3 = new MockInvoker<>(url3, true);
+        originInvokers.add(invoker1);
+        originInvokers.add(invoker2);
+        originInvokers.add(invoker3);
+        BitList<Invoker<String>> invokers = new BitList<>(originInvokers);
+
+        RpcInvocation invocation = new RpcInvocation();
+        invocation.setAttachment(TAG_KEY, "tag2");
+        List<Invoker<String>> filteredInvokers =
+                router.route(invokers.clone(), invokers.get(0).getUrl(), invocation, false, new Holder<>());
+
+        // no provider has tag2 at position 0; invoker1 declares it at position 1 -> fallback tier
+        Assertions.assertEquals(1, filteredInvokers.size());
+        Assertions.assertEquals(invoker1, filteredInvokers.get(0));
+    }
+
+    /**
+     * A provider may declare several tags in {@code dubbo.tag} (comma-separated, ordered); the
+     * router matches the requested tag at whichever position it appears.
+     */
+    @Test
+    void testTagRouteMultipleTagsInList() {
+        StateRouter router = new TagStateRouterFactory().getRouter(TagRouterRule.class, url);
+
+        List<Invoker<String>> originInvokers = new ArrayList<>();
+
+        URL url1 = URL.valueOf("test://127.0.0.1:7777/DemoInterface?dubbo.tag=tag1,tag2,tag3")
+                .setScopeModel(moduleModel);
+        URL url2 = URL.valueOf("test://127.0.0.1:7778/DemoInterface?dubbo.tag=tag1,tag3")
+                .setScopeModel(moduleModel);
+        Invoker<String> invoker1 = new MockInvoker<>(url1, true);
+        Invoker<String> invoker2 = new MockInvoker<>(url2, true);
+        originInvokers.add(invoker1);
+        originInvokers.add(invoker2);
+        BitList<Invoker<String>> invokers = new BitList<>(originInvokers);
+
+        RpcInvocation invocation = new RpcInvocation();
+        invocation.setAttachment(TAG_KEY, "tag2");
+        List<Invoker<String>> filteredInvokers =
+                router.route(invokers.clone(), invokers.get(0).getUrl(), invocation, false, new Holder<>());
+
+        // only invoker1 declares tag2 (at position 1)
+        Assertions.assertEquals(1, filteredInvokers.size());
+        Assertions.assertEquals(invoker1, filteredInvokers.get(0));
+    }
+
+    /**
+     * The order of the comma-separated {@code dubbo.tag} value is the priority: among providers
+     * that can serve the requested tag, those declaring it at an earlier position form a
+     * higher-priority tier and are returned alone; providers declaring it at a later position
+     * are only used when no earlier tier is non-empty.
+     */
+    @Test
+    void testTagRouteOrderedPriorityEarlierPositionWins() {
+        StateRouter router = new TagStateRouterFactory().getRouter(TagRouterRule.class, url);
+
+        List<Invoker<String>> originInvokers = new ArrayList<>();
+
+        // invoker1: tagB is its second-priority tag (position 1)
+        URL url1 = URL.valueOf("test://127.0.0.1:7777/DemoInterface?dubbo.tag=tagA,tagB")
+                .setScopeModel(moduleModel);
+        // invoker2: tagB is its first-priority tag (position 0) -> higher priority
+        URL url2 = URL.valueOf("test://127.0.0.1:7778/DemoInterface?dubbo.tag=tagB")
+                .setScopeModel(moduleModel);
+        Invoker<String> invoker1 = new MockInvoker<>(url1, true);
+        Invoker<String> invoker2 = new MockInvoker<>(url2, true);
+        originInvokers.add(invoker1);
+        originInvokers.add(invoker2);
+        BitList<Invoker<String>> invokers = new BitList<>(originInvokers);
+
+        // request tagB: position-0 tier {invoker2} is non-empty -> wins, invoker1 (position 1) excluded
+        RpcInvocation invocation = new RpcInvocation();
+        invocation.setAttachment(TAG_KEY, "tagB");
+        List<Invoker<String>> filteredInvokers =
+                router.route(invokers.clone(), invokers.get(0).getUrl(), invocation, false, new Holder<>());
+        Assertions.assertEquals(1, filteredInvokers.size());
+        Assertions.assertEquals(invoker2, filteredInvokers.get(0));
+
+        // request tagA: only invoker1 declares tagA (at position 0)
+        invocation = new RpcInvocation();
+        invocation.setAttachment(TAG_KEY, "tagA");
+        filteredInvokers = router.route(invokers.clone(), invokers.get(0).getUrl(), invocation, false, new Holder<>());
+        Assertions.assertEquals(1, filteredInvokers.size());
+        Assertions.assertEquals(invoker1, filteredInvokers.get(0));
+    }
+
+    /**
+     * When no provider declares the requested tag at any position, the router falls back to
+     * providers without a {@code dubbo.tag}.
+     */
+    @Test
+    void testTagRouteFallbackToNoTagProviders() {
+        StateRouter router = new TagStateRouterFactory().getRouter(TagRouterRule.class, url);
+
+        List<Invoker<String>> originInvokers = new ArrayList<>();
+
+        URL url1 = URL.valueOf("test://127.0.0.1:7777/DemoInterface?dubbo.tag=tagX")
+                .setScopeModel(moduleModel);
+        URL url2 = URL.valueOf("test://127.0.0.1:7778/DemoInterface").setScopeModel(moduleModel);
+        // carries a dubbo.tag (non-matching) so it is NOT a no-tag fallback candidate
+        URL url3 = URL.valueOf("test://127.0.0.1:7779/DemoInterface?dubbo.tag=tagY")
+                .setScopeModel(moduleModel);
+        Invoker<String> invoker1 = new MockInvoker<>(url1, true);
+        Invoker<String> invoker2 = new MockInvoker<>(url2, true);
+        Invoker<String> invoker3 = new MockInvoker<>(url3, true);
+        originInvokers.add(invoker1);
+        originInvokers.add(invoker2);
+        originInvokers.add(invoker3);
+        BitList<Invoker<String>> invokers = new BitList<>(originInvokers);
+
+        RpcInvocation invocation = new RpcInvocation();
+        invocation.setAttachment(TAG_KEY, "tag2");
+        List<Invoker<String>> filteredInvokers =
+                router.route(invokers.clone(), invokers.get(0).getUrl(), invocation, false, new Holder<>());
+
+        // only invoker2 has no dubbo.tag -> the sole no-tag fallback candidate
+        Assertions.assertEquals(1, filteredInvokers.size());
+        Assertions.assertEquals(invoker2, filteredInvokers.get(0));
+    }
+
+    /**
+     * With {@code dubbo.force.tag=true}, no fallback (neither a lower-priority tag tier nor
+     * no-tag providers) is allowed when the requested tag matches nothing; the result is empty.
+     */
+    @Test
+    void testTagRouteForceUseTagReturnsEmpty() {
+        StateRouter router = new TagStateRouterFactory().getRouter(TagRouterRule.class, url);
+
+        List<Invoker<String>> originInvokers = new ArrayList<>();
+
+        URL url1 = URL.valueOf("test://127.0.0.1:7777/DemoInterface?dubbo.tag=tagX")
+                .setScopeModel(moduleModel);
+        URL url2 = URL.valueOf("test://127.0.0.1:7778/DemoInterface").setScopeModel(moduleModel);
+        Invoker<String> invoker1 = new MockInvoker<>(url1, true);
+        Invoker<String> invoker2 = new MockInvoker<>(url2, true);
+        originInvokers.add(invoker1);
+        originInvokers.add(invoker2);
+        BitList<Invoker<String>> invokers = new BitList<>(originInvokers);
+
+        RpcInvocation invocation = new RpcInvocation();
+        invocation.setAttachment(TAG_KEY, "tag2");
+        invocation.setAttachment(FORCE_USE_TAG, "true");
+        List<Invoker<String>> filteredInvokers =
+                router.route(invokers.clone(), invokers.get(0).getUrl(), invocation, false, new Holder<>());
+
+        Assertions.assertTrue(filteredInvokers.isEmpty());
     }
 
     @Test
