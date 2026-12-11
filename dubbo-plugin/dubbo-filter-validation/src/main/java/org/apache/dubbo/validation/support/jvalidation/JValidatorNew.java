@@ -195,7 +195,7 @@ public class JValidatorNew implements Validator {
         }
     }
 
-    private static String generateMethodParameterClassName(Class<?> clazz, Method method) {
+    static String generateMethodParameterClassName(Class<?> clazz, Method method) {
         StringBuilder builder = new StringBuilder()
                 .append(clazz.getName())
                 .append('_')
@@ -205,11 +205,38 @@ public class JValidatorNew implements Validator {
         Class<?>[] parameterTypes = method.getParameterTypes();
         for (Class<?> parameterType : parameterTypes) {
             // In order to ensure that the parameter class can be generated correctly,
-            // replace "." with "_" to make the package name of the generated parameter class
-            // consistent with the package name of the actual parameter class.
-            builder.append('_').append(parameterType.getName().replace(".", "_"));
+            // use injective escaping over binary names and parameter/array boundaries
+            // while keeping the generated class in the same package as clazz.
+            builder.append("$p").append(encodeParameterTypeName(parameterType));
         }
 
+        return builder.toString();
+    }
+
+    private static String encodeParameterTypeName(Class<?> parameterType) {
+        int dimensions = 0;
+        Class<?> componentType = parameterType;
+        while (componentType.isArray()) {
+            dimensions++;
+            componentType = componentType.getComponentType();
+        }
+        String name = componentType.getName();
+        StringBuilder builder = new StringBuilder(name.length() + dimensions * 2 + 4);
+        for (int i = 0; i < name.length(); i++) {
+            char c = name.charAt(i);
+            if (c == '.') {
+                builder.append('_');
+            } else if (c == '_') {
+                builder.append("$u");
+            } else if (c == '$') {
+                builder.append("$$");
+            } else {
+                builder.append(c);
+            }
+        }
+        for (int i = 0; i < dimensions; i++) {
+            builder.append("$a");
+        }
         return builder.toString();
     }
 
