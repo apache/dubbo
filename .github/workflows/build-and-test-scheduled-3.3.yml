@@ -2,7 +2,7 @@ name: Build and Test Scheduled On 3.3
 
 on:
   schedule:
-    - cron: '0 0/6 * * *'
+    - cron: '23 3 * * *'
   workflow_dispatch:
 
 permissions:
