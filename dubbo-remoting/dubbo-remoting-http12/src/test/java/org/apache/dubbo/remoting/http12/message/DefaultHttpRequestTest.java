@@ -109,32 +109,32 @@ class DefaultHttpRequestTest {
     }
 
     @Test
-    @SuppressWarnings("unchecked")
     void destroyPostDecoderReleasesParsedFormAndIsIdempotent() throws Exception {
         HttpHeaders headers = HttpHeaders.create();
         headers.set(HttpHeaderNames.CONTENT_TYPE.getKey(), MediaType.APPLICATION_FROM_URLENCODED.getName());
         DefaultHttpRequest request = new DefaultHttpRequest(new Http1RequestMetadata(headers, "POST", "/"), null);
         request.setInputStream(new ByteArrayInputStream("name=Sam&age=8".getBytes(StandardCharsets.UTF_8)));
         // DefaultHttpDataFactory keeps every parsed request until the decoder is destroyed, which is
-        // the only place that exposes whether the request has been released.
+        // the only place that exposes whether the request has been released. The factory is shared
+        // process-wide, so assert the delta instead of an absolute size.
+        int baseline = trackedPostRequests();
+        assertEquals("Sam", request.parameter("name"));
+        assertEquals(baseline + 1, trackedPostRequests());
+
+        request.destroyPostDecoder();
+
+        assertEquals(baseline, trackedPostRequests());
+        // the decoder must not be lazily recreated once the request has been released
+        assertNull(request.parameter("name"));
+        assertEquals(baseline, trackedPostRequests());
+        request.destroyPostDecoder();
+        assertEquals(baseline, trackedPostRequests());
+    }
+
+    @SuppressWarnings("unchecked")
+    private static int trackedPostRequests() throws Exception {
         Field trackedRequests = DefaultHttpDataFactory.class.getDeclaredField("requestFileDeleteMap");
         trackedRequests.setAccessible(true);
-        Map<Object, ?> tracked = (Map<Object, ?>) trackedRequests.get(HttpUtils.DATA_FACTORY);
-        tracked.clear();
-        try {
-            assertEquals("Sam", request.parameter("name"));
-            assertEquals(1, tracked.size());
-
-            request.destroyPostDecoder();
-
-            assertEquals(0, tracked.size());
-            // the decoder must not be lazily recreated once the request has been released
-            assertNull(request.parameter("name"));
-            assertEquals(0, tracked.size());
-            request.destroyPostDecoder();
-            assertEquals(0, tracked.size());
-        } finally {
-            tracked.clear();
-        }
+        return ((Map<Object, ?>) trackedRequests.get(HttpUtils.DATA_FACTORY)).size();
     }
 }

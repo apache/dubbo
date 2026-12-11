@@ -284,7 +284,8 @@ public class GenericHttp2ServerTransportListener extends AbstractServerTransport
 
     @Override
     public void cancelByRemote(long errorCode) {
-        disposeRequest();
+        // The form/multipart decoder is released by close() once the stream channel is closed, so that
+        // application code still reading multipart parts is not racing with the release.
         closeInputs();
         responseObserver.cancel(CancelStreamException.fromRemote(errorCode));
         if (serverCallListener != null) {

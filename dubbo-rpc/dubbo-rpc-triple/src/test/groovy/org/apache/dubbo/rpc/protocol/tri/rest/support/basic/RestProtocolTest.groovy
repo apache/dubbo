@@ -217,20 +217,19 @@ class RestProtocolTest extends BaseServiceTest {
     @SuppressWarnings('GroovyAccessibility')
     def "completed form requests should not accumulate in the post data factory"() {
         given:
-            HttpUtils.DATA_FACTORY.cleanAllHttpData()
             def request = new TestRequest(
                 path: '/argTest',
                 contentType: MediaType.APPLICATION_FROM_URLENCODED,
                 body: 'name=Sam&age=8'
             )
+            // the data factory is shared process-wide, so assert the delta instead of an absolute size
+            def baseline = trackedPostRequests()
         when:
             def results = (1..20).collect { runner.post(request) }
         then:
             results.every { it == 'Sam is 8 years old' }
         and:
-            trackedPostRequests() == 0
-        cleanup:
-            HttpUtils.DATA_FACTORY.cleanAllHttpData()
+            trackedPostRequests() == baseline
     }
 
     private static int trackedPostRequests() {
