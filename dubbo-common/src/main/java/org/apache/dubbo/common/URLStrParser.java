@@ -152,7 +152,11 @@ public final class URLStrParser {
         String host = null;
         int port = 0;
         int hostEndIdx = lastIndexOf(decodedBody, ':', starIdx, endIdx);
-        if (hostEndIdx > 0 && hostEndIdx < decodedBody.length() - 1) {
+        // Bracketed IPv6 host without a port, e.g. [::1]: the colons inside the
+        // brackets belong to the address, not to a host:port separator.
+        boolean bracketedHostWithoutPort =
+                endIdx > starIdx && decodedBody.charAt(starIdx) == '[' && decodedBody.charAt(endIdx - 1) == ']';
+        if (!bracketedHostWithoutPort && hostEndIdx > 0 && hostEndIdx < decodedBody.length() - 1) {
             if (lastIndexOf(decodedBody, '%', starIdx, endIdx) > hostEndIdx) {
                 // ipv6 address with scope id
                 // e.g. fe80:0:0:0:894:aeec:f37d:23e1%en0

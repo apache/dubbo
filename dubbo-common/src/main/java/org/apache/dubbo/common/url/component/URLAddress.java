@@ -185,12 +185,14 @@ public class URLAddress implements Serializable {
         int port = 0;
 
         int i = decodeStr.lastIndexOf(':');
-        if (i >= 0 && i < decodeStr.length() - 1) {
+        // Bracketed IPv6 host without a port, e.g. [::1]: no host:port separator.
+        boolean bracketedHostWithoutPort = decodeStr.startsWith("[") && decodeStr.endsWith("]");
+        if (!bracketedHostWithoutPort && i >= 0 && i < decodeStr.length() - 1) {
             if (decodeStr.lastIndexOf('%') > i) {
                 // ipv6 address with scope id
                 // e.g. fe80:0:0:0:894:aeec:f37d:23e1%en0
                 // see https://howdoesinternetwork.com/2013/ipv6-zone-id
-                // ignore
+                host = decodeStr;
             } else {
                 port = Integer.parseInt(decodeStr.substring(i + 1));
                 host = decodeStr.substring(0, i);
@@ -241,16 +243,20 @@ public class URLAddress implements Serializable {
             decodeStr = decodeStr.substring(i + 1);
         }
         i = decodeStr.lastIndexOf(':');
-        if (i >= 0 && i < decodeStr.length() - 1) {
+        // Bracketed IPv6 host without a port, e.g. [::1]: no host:port separator.
+        boolean bracketedHostWithoutPort = decodeStr.startsWith("[") && decodeStr.endsWith("]");
+        if (!bracketedHostWithoutPort && i >= 0 && i < decodeStr.length() - 1) {
             if (decodeStr.lastIndexOf('%') > i) {
                 // ipv6 address with scope id
                 // e.g. fe80:0:0:0:894:aeec:f37d:23e1%en0
                 // see https://howdoesinternetwork.com/2013/ipv6-zone-id
-                // ignore
+                host = decodeStr;
             } else {
                 port = Integer.parseInt(decodeStr.substring(i + 1));
                 host = decodeStr.substring(0, i);
             }
+        } else if (decodeStr.length() > 0) {
+            host = decodeStr;
         }
 
         // check cache

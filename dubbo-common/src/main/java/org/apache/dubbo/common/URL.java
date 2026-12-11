@@ -340,8 +340,10 @@ public /*final**/ class URL implements Serializable {
 
     static String appendDefaultPort(String address, int defaultPort) {
         if (StringUtils.isNotEmpty(address) && defaultPort > 0) {
-            int i = address.indexOf(':');
-            if (i < 0) {
+            // For a bracketed IPv6 host the port separator is the colon after ']',
+            // e.g. [::1] or [::1]:0; colons inside the brackets are address parts.
+            int i = address.startsWith("[") ? address.indexOf("]:") + 1 : address.lastIndexOf(':');
+            if (i <= 0) {
                 return address + ":" + defaultPort;
             } else if (Integer.parseInt(address.substring(i + 1)) == 0) {
                 return address.substring(0, i + 1) + defaultPort;
