@@ -119,8 +119,7 @@ class Http1ServerChannelObserverTerminationTest {
     }
 
     private static Http1UnaryServerChannelObserver newUnaryObserver(RecordingChannel channel) {
-        Http1UnaryServerChannelObserver observer =
-                new Http1UnaryServerChannelObserver(channel, channel::release);
+        Http1UnaryServerChannelObserver observer = new Http1UnaryServerChannelObserver(channel, channel::release);
         observer.setResponseEncoder(JsonCodec.INSTANCE);
         return observer;
     }

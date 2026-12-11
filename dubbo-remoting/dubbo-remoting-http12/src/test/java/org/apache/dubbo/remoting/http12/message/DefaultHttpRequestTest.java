@@ -114,8 +114,7 @@ class DefaultHttpRequestTest {
         HttpHeaders headers = HttpHeaders.create();
         headers.set(HttpHeaderNames.CONTENT_TYPE.getKey(), MediaType.APPLICATION_FROM_URLENCODED.getName());
         DefaultHttpRequest request = new DefaultHttpRequest(new Http1RequestMetadata(headers, "POST", "/"), null);
-        request.setInputStream(
-                new ByteArrayInputStream("name=Sam&age=8".getBytes(StandardCharsets.UTF_8)));
+        request.setInputStream(new ByteArrayInputStream("name=Sam&age=8".getBytes(StandardCharsets.UTF_8)));
         // DefaultHttpDataFactory keeps every parsed request until the decoder is destroyed, which is
         // the only place that exposes whether the request has been released.
         Field trackedRequests = DefaultHttpDataFactory.class.getDeclaredField("requestFileDeleteMap");
