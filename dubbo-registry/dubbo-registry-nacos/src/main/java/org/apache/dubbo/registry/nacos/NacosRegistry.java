@@ -19,6 +19,7 @@ package org.apache.dubbo.registry.nacos;
 import org.apache.dubbo.common.URL;
 import org.apache.dubbo.common.URLBuilder;
 import org.apache.dubbo.common.constants.CommonConstants;
+import org.apache.dubbo.common.diagnostics.RegistryPushTrace;
 import org.apache.dubbo.common.logger.ErrorTypeAwareLogger;
 import org.apache.dubbo.common.logger.LoggerFactory;
 import org.apache.dubbo.common.url.component.DubboServiceAddressURL;
@@ -805,7 +806,9 @@ public class NacosRegistry extends FailbackRegistry {
         public void onEvent(Event event) {
             if (event instanceof NamingEvent) {
                 NamingEvent e = (NamingEvent) event;
-                notifier.notify(e.getInstances());
+                List<Instance> instances = e.getInstances();
+                RegistryPushTrace trace = RegistryPushTrace.start(consumerUrl, "interface", instances.size());
+                RegistryPushTrace.run(trace, () -> notifier.notify(instances));
             }
         }
 

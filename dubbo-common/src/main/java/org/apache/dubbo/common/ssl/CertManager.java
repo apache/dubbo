@@ -21,6 +21,7 @@ import org.apache.dubbo.rpc.model.FrameworkModel;
 
 import java.net.SocketAddress;
 import java.util.List;
+import java.util.function.Function;
 
 public class CertManager {
     private final List<CertProvider> certProviders;
@@ -31,9 +32,17 @@ public class CertManager {
     }
 
     public ProviderCert getProviderConnectionConfig(URL localAddress, SocketAddress remoteAddress) {
+        return getProviderConnectionConfig(
+                localAddress,
+                remoteAddress,
+                provider -> provider.getProviderConnectionConfig(localAddress, remoteAddress));
+    }
+
+    public ProviderCert getProviderConnectionConfig(
+            URL localAddress, SocketAddress remoteAddress, Function<CertProvider, ProviderCert> resolve) {
         for (CertProvider certProvider : certProviders) {
             if (certProvider.isSupport(localAddress, remoteAddress)) {
-                ProviderCert cert = certProvider.getProviderConnectionConfig(localAddress, remoteAddress);
+                ProviderCert cert = resolve.apply(certProvider);
                 if (cert != null) {
                     return cert;
                 }
@@ -43,9 +52,14 @@ public class CertManager {
     }
 
     public Cert getConsumerConnectionConfig(URL remoteAddress) {
+        return getConsumerConnectionConfig(
+                remoteAddress, provider -> provider.getConsumerConnectionConfig(remoteAddress));
+    }
+
+    public Cert getConsumerConnectionConfig(URL remoteAddress, Function<CertProvider, Cert> resolve) {
         for (CertProvider certProvider : certProviders) {
             if (certProvider.isSupport(remoteAddress)) {
-                Cert cert = certProvider.getConsumerConnectionConfig(remoteAddress);
+                Cert cert = resolve.apply(certProvider);
                 if (cert != null) {
                     return cert;
                 }

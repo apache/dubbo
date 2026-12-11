@@ -25,6 +25,7 @@ import org.apache.dubbo.rpc.RpcException;
 import org.apache.dubbo.rpc.cluster.Constants;
 import org.apache.dubbo.rpc.cluster.governance.GovernanceRuleRepository;
 import org.apache.dubbo.rpc.cluster.router.RouterSnapshotNode;
+import org.apache.dubbo.rpc.diagnostics.RpcDiagnostics;
 import org.apache.dubbo.rpc.model.ModuleModel;
 
 /***
@@ -122,6 +123,7 @@ public abstract class AbstractStateRouter<T> implements StateRouter<T> {
             nodeHolder.set(currentNode);
         }
         BitList<Invoker<T>> routeResult;
+        int diagnosticInput = invokers.size();
 
         routeResult = doRoute(invokers, url, invocation, needToPrintMessage, nodeHolder, messageHolder);
         if (routeResult != invokers) {
@@ -129,6 +131,13 @@ public abstract class AbstractStateRouter<T> implements StateRouter<T> {
         }
         // check if router support call continue route by itself
         if (!supportContinueRoute()) {
+            RpcDiagnostics.route(
+                    invocation,
+                    getClass().getSimpleName(),
+                    diagnosticInput,
+                    routeResult.size(),
+                    isForce(),
+                    isRuntime());
             // use current node's result as next node's parameter
             if (!shouldFailFast || !routeResult.isEmpty()) {
                 routeResult = continueRoute(routeResult, url, invocation, needToPrintMessage, nodeHolder);
@@ -179,6 +188,10 @@ public abstract class AbstractStateRouter<T> implements StateRouter<T> {
             Invocation invocation,
             boolean needToPrintMessage,
             Holder<RouterSnapshotNode<T>> nodeHolder) {
+        if (supportContinueRoute()) {
+            // Custom routers call continueRoute themselves; capture their own output before the next router runs.
+            RpcDiagnostics.route(invocation, getClass().getSimpleName(), -1, invokers.size(), isForce(), isRuntime());
+        }
         if (nextRouter != null) {
             return nextRouter.route(invokers, url, invocation, needToPrintMessage, nodeHolder);
         } else {

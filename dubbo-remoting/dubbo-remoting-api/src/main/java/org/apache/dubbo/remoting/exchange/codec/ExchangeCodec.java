@@ -18,6 +18,7 @@ package org.apache.dubbo.remoting.exchange.codec;
 
 import org.apache.dubbo.common.Version;
 import org.apache.dubbo.common.config.ConfigurationUtils;
+import org.apache.dubbo.common.diagnostics.DiagnosticSpan;
 import org.apache.dubbo.common.io.Bytes;
 import org.apache.dubbo.common.io.StreamUtils;
 import org.apache.dubbo.common.logger.ErrorTypeAwareLogger;
@@ -44,6 +45,7 @@ import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.text.SimpleDateFormat;
+import java.util.Collections;
 import java.util.Date;
 
 import static org.apache.dubbo.common.constants.LoggerCodeConstants.PROTOCOL_TIMEOUT_SERVER;
@@ -87,6 +89,13 @@ public class ExchangeCodec extends TelnetCodec {
     @Override
     public Object decode(Channel channel, ChannelBuffer buffer) throws IOException {
         int readable = buffer.readableBytes();
+        if (readable > 0
+                && isServerSide(channel)
+                && (readable < 2
+                        || buffer.getByte(buffer.readerIndex()) != MAGIC_HIGH
+                        || buffer.getByte(buffer.readerIndex() + 1) != MAGIC_LOW)) {
+            checkPayload(channel, readable);
+        }
         byte[] header = new byte[Math.min(readable, HEADER_LENGTH)];
         buffer.readBytes(header);
         return decode(channel, buffer, readable, header);
@@ -255,56 +264,72 @@ public class ExchangeCodec extends TelnetCodec {
     }
 
     protected void encodeRequest(Channel channel, ChannelBuffer buffer, Request req) throws IOException {
-        Serialization serialization = getSerialization(channel, req);
-        // header.
-        byte[] header = new byte[HEADER_LENGTH];
-        // set magic number.
-        Bytes.short2bytes(MAGIC, header);
+        try {
+            Serialization serialization = getSerialization(channel, req);
+            // header.
+            byte[] header = new byte[HEADER_LENGTH];
+            // set magic number.
+            Bytes.short2bytes(MAGIC, header);
 
-        // set request and serialization flag.
-        header[2] = (byte) (FLAG_REQUEST | serialization.getContentTypeId());
+            // set request and serialization flag.
+            header[2] = (byte) (FLAG_REQUEST | serialization.getContentTypeId());
 
-        if (req.isTwoWay()) {
-            header[2] |= FLAG_TWOWAY;
-        }
-        if (req.isEvent()) {
-            header[2] |= FLAG_EVENT;
-        }
-
-        // set request id.
-        Bytes.long2bytes(req.getId(), header, 4);
-
-        // encode request data.
-        int savedWriteIndex = buffer.writerIndex();
-        buffer.writerIndex(savedWriteIndex + HEADER_LENGTH);
-        ChannelBufferOutputStream bos = new ChannelBufferOutputStream(buffer);
-
-        if (req.isHeartbeat()) {
-            // heartbeat request data is always null
-            bos.write(CodecSupport.getNullBytesOf(serialization));
-        } else {
-            ObjectOutput out = serialization.serialize(channel.getUrl(), bos);
+            if (req.isTwoWay()) {
+                header[2] |= FLAG_TWOWAY;
+            }
             if (req.isEvent()) {
-                encodeEventData(channel, out, req.getData());
+                header[2] |= FLAG_EVENT;
+            }
+
+            // set request id.
+            Bytes.long2bytes(req.getId(), header, 4);
+
+            // encode request data.
+            int savedWriteIndex = buffer.writerIndex();
+            buffer.writerIndex(savedWriteIndex + HEADER_LENGTH);
+            ChannelBufferOutputStream bos = new ChannelBufferOutputStream(buffer);
+
+            if (req.isHeartbeat()) {
+                // heartbeat request data is always null
+                bos.write(CodecSupport.getNullBytesOf(serialization));
             } else {
-                encodeRequestData(channel, out, req.getData(), req.getVersion());
+                ObjectOutput out = serialization.serialize(channel.getUrl(), bos);
+                if (req.isEvent()) {
+                    encodeEventData(channel, out, req.getData());
+                } else {
+                    encodeRequestData(channel, out, req.getData(), req.getVersion());
+                }
+                out.flushBuffer();
+                if (out instanceof Cleanable) {
+                    ((Cleanable) out).cleanup();
+                }
             }
-            out.flushBuffer();
-            if (out instanceof Cleanable) {
-                ((Cleanable) out).cleanup();
-            }
+
+            bos.flush();
+            bos.close();
+            int len = bos.writtenBytes();
+            checkPayload(channel, req.getPayload(), len);
+            Bytes.int2bytes(len, header, 12);
+
+            // write
+            buffer.writerIndex(savedWriteIndex);
+            buffer.writeBytes(header); // write header.
+            buffer.writerIndex(savedWriteIndex + HEADER_LENGTH + len);
+            DiagnosticSpan.observe(
+                    req.getDiagnosticSpan(),
+                    "codec.client.encode",
+                    "success",
+                    "",
+                    Collections.singletonMap("requestId", req.getId()));
+        } catch (IOException | RuntimeException | Error error) {
+            DiagnosticSpan.observe(
+                    req.getDiagnosticSpan(),
+                    "codec.client.encode",
+                    "failure",
+                    "SERIALIZATION",
+                    Collections.singletonMap("exceptionType", error.getClass().getName()));
+            throw error;
         }
-
-        bos.flush();
-        bos.close();
-        int len = bos.writtenBytes();
-        checkPayload(channel, req.getPayload(), len);
-        Bytes.int2bytes(len, header, 12);
-
-        // write
-        buffer.writerIndex(savedWriteIndex);
-        buffer.writeBytes(header); // write header.
-        buffer.writerIndex(savedWriteIndex + HEADER_LENGTH + len);
     }
 
     protected void encodeResponse(Channel channel, ChannelBuffer buffer, Response res) throws IOException {
@@ -366,7 +391,19 @@ public class ExchangeCodec extends TelnetCodec {
             buffer.writerIndex(savedWriteIndex);
             buffer.writeBytes(header); // write header.
             buffer.writerIndex(savedWriteIndex + HEADER_LENGTH + len);
+            DiagnosticSpan.observe(
+                    res.getDiagnosticSpan(),
+                    "codec.provider.encode",
+                    "success",
+                    "",
+                    Collections.singletonMap("requestId", res.getId()));
         } catch (Throwable t) {
+            DiagnosticSpan.observe(
+                    res.getDiagnosticSpan(),
+                    "codec.provider.encode",
+                    "failure",
+                    "SERIALIZATION",
+                    Collections.singletonMap("exceptionType", t.getClass().getName()));
             // clear buffer
             buffer.writerIndex(savedWriteIndex);
             // send error message to Consumer, otherwise, Consumer will wait till timeout.
