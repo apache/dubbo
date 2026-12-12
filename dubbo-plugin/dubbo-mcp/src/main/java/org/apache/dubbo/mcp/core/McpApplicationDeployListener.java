@@ -21,6 +21,7 @@ import org.apache.dubbo.common.config.ConfigurationUtils;
 import org.apache.dubbo.common.constants.CommonConstants;
 import org.apache.dubbo.common.constants.LoggerCodeConstants;
 import org.apache.dubbo.common.deploy.ApplicationDeployListener;
+import org.apache.dubbo.common.extension.Activate;
 import org.apache.dubbo.common.logger.ErrorTypeAwareLogger;
 import org.apache.dubbo.common.logger.LoggerFactory;
 import org.apache.dubbo.common.resource.Disposable;
@@ -54,6 +55,11 @@ import io.modelcontextprotocol.spec.McpSchema;
 
 import static org.apache.dubbo.metadata.util.MetadataServiceVersionUtils.V1;
 
+// The MCP transport types this listener references are provided by the optional MCP SDK
+// (io.modelcontextprotocol.sdk:mcp), which is not bundled into the shaded dubbo jar. Keep the
+// extension deactivated on classpaths without the SDK so its registration does not fail with
+// NoClassDefFoundError during instance injection (see ExtensionLoader.loadClassIfActive).
+@Activate(onClass = "io.modelcontextprotocol.spec.McpServerTransportProvider")
 public class McpApplicationDeployListener implements ApplicationDeployListener {
 
     private static final ErrorTypeAwareLogger logger =
