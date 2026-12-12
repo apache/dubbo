@@ -19,6 +19,8 @@ package org.apache.dubbo.config;
 import org.apache.dubbo.common.utils.NetUtils;
 import org.apache.dubbo.config.bootstrap.DubboBootstrap;
 import org.apache.dubbo.config.context.ConfigManager;
+import org.apache.dubbo.config.nested.CorsConfig;
+import org.apache.dubbo.config.nested.TripleConfig;
 
 import java.util.Collection;
 import java.util.Collections;
@@ -56,6 +58,27 @@ class ProtocolConfigTest {
     @AfterAll
     public static void afterAll() {
         DubboBootstrap.reset();
+    }
+
+    @Test
+    void refreshPreservesTripleMediaAndCorsAllowlists() {
+        ProtocolConfig protocol = new ProtocolConfig("tri");
+        TripleConfig triple = protocol.getTripleOrDefault();
+        triple.setContentTypes("application/grpc+proto", "application/json");
+        CorsConfig cors = triple.getRestOrDefault().getCorsOrDefault();
+        cors.setAllowedOrigins(new String[] {"https://client.example"});
+        cors.setAllowedMethods(new String[] {"POST"});
+        cors.setAllowedHeaders(new String[] {"Content-Type", "TRI-Service-Group"});
+        cors.setMaxAge(0L);
+
+        protocol.refresh();
+        TripleConfig refreshed = protocol.getTriple();
+        Assertions.assertArrayEquals(
+                new String[] {"application/grpc+proto", "application/json"}, refreshed.getContentTypes());
+        CorsConfig actual = refreshed.getRest().getCors();
+        Assertions.assertArrayEquals(new String[] {"https://client.example"}, actual.getAllowedOrigins());
+        Assertions.assertArrayEquals(new String[] {"POST"}, actual.getAllowedMethods());
+        Assertions.assertArrayEquals(new String[] {"Content-Type", "TRI-Service-Group"}, actual.getAllowedHeaders());
     }
 
     @Test

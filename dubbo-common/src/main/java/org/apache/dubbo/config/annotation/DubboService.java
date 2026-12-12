@@ -271,6 +271,9 @@ public @interface DubboService {
      */
     String[] parameters() default {};
 
+    /** Accepted Triple request media types. */
+    String[] contentTypes() default {};
+
     /**
      * Application spring bean name
      * @deprecated This attribute was deprecated, use bind application/module of spring ApplicationContext

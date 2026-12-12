@@ -42,6 +42,7 @@ import org.apache.dubbo.rpc.protocol.tri.rest.mapping.DefaultRequestMappingRegis
 import org.apache.dubbo.rpc.protocol.tri.rest.mapping.RequestMappingRegistry;
 import org.apache.dubbo.rpc.protocol.tri.service.TriBuiltinService;
 
+import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.ExecutorService;
 
@@ -104,6 +105,9 @@ public class TripleProtocol extends AbstractProtocol {
     public <T> Exporter<T> export(Invoker<T> invoker) throws RpcException {
         URL url = invoker.getUrl();
         String key = serviceKey(url);
+        Map<String, String> capabilities = url.getServiceModel() == null
+                ? null
+                : TripleContentType.capabilities(url, url.getServiceModel().getServiceModel(), REST_ENABLED);
 
         // create exporter
         AbstractExporter<T> exporter = new AbstractExporter<T>(invoker) {
@@ -149,6 +153,10 @@ public class TripleProtocol extends AbstractProtocol {
         // optimize serialization
         optimizeSerialization(url);
 
+        // A failed bind or registration must not replace the published capabilities.
+        if (capabilities != null && url.getServiceModel().getServiceMetadata() != null) {
+            url.getServiceModel().getServiceMetadata().addAttribute("tri.capabilities." + url.getPort(), capabilities);
+        }
         return exporter;
     }
 
@@ -191,9 +199,11 @@ public class TripleProtocol extends AbstractProtocol {
     public <T> Invoker<T> refer(Class<T> type, URL url) throws RpcException {
         optimizeSerialization(url);
         ExecutorService streamExecutor = getOrCreateStreamExecutor(url.getOrDefaultApplicationModel(), url);
-        AbstractConnectionClient connectionClient = Http3Exchanger.isEnabled(url)
-                ? Http3Exchanger.connect(url)
-                : PortUnificationExchanger.connect(url, new DefaultPuHandler());
+        AbstractConnectionClient connectionClient = "1.1".equals(url.getParameter(TripleContentType.HTTP_VERSION))
+                ? null
+                : Http3Exchanger.isEnabled(url)
+                        ? Http3Exchanger.connect(url)
+                        : PortUnificationExchanger.connect(url, new DefaultPuHandler());
         TripleInvoker<T> invoker =
                 new TripleInvoker<>(type, url, acceptEncodings, connectionClient, invokers, streamExecutor);
         invokers.add(invoker);
