@@ -253,6 +253,26 @@ class TripleClientStreamTest {
     }
 
     @Test
+    void cancelByLocalBeforeStreamChannelAllocated() {
+        URL url = URL.valueOf("tri://127.0.0.1:8080/foo.bar.service");
+        TripleWriteQueue writeQueue = mock(TripleWriteQueue.class);
+        EmbeddedChannel channel = new EmbeddedChannel();
+        Http2StreamChannel http2StreamChannel = mock(Http2StreamChannel.class);
+        when(http2StreamChannel.parent()).thenReturn(channel);
+        AbstractTripleClientStream stream = new Http2TripleClientStream(
+                url.getOrDefaultFrameworkModel(),
+                ImmediateEventExecutor.INSTANCE,
+                writeQueue,
+                new MockClientStreamListener(),
+                http2StreamChannel);
+        // initStream() never ran, so streamChannelFuture is still null: cancelling
+        // must be a no-op instead of throwing and masking the original failure.
+        Assertions.assertTrue(stream.cancelByLocal(TriRpcStatus.CANCELLED).isSuccess());
+        verify(writeQueue, times(0)).enqueue(any(CancelQueueCommand.class));
+        channel.finishAndReleaseAll();
+    }
+
+    @Test
     void statusDetailsMessageWithPercentSign() {
         // grpc-java and grpc-go percent-encode grpc-message, but not the message inside grpc-status-details-bin
         TriRpcStatus status = receiveErrorTrailers("C++ quota 100%25 used", "C++ quota 100% used");
