@@ -16,6 +16,7 @@
  */
 package org.apache.dubbo.rpc.protocol.tri.call;
 
+import org.apache.dubbo.common.URL;
 import org.apache.dubbo.remoting.api.connection.AbstractConnectionClient;
 import org.apache.dubbo.rpc.TriRpcStatus;
 import org.apache.dubbo.rpc.model.FrameworkModel;
@@ -126,8 +127,7 @@ class SerializedRequestTest {
                     spy(com.google.protobuf.StringValue.of(new String(new char[8192]).replace('\0', '\u4e2d')));
             PackableMethod method;
             if (reflection) {
-                org.apache.dubbo.common.URL url = org.apache.dubbo.common.URL.valueOf("tri://localhost/test");
-                url.setScopeModel(framework.newApplication());
+                URL url = URL.valueOf("tri://localhost/test", framework.newApplication());
                 method = org.apache.dubbo.rpc.protocol.tri.TripleRequestPacker.create(
                         url,
                         new org.apache.dubbo.rpc.model.ReflectionMethodDescriptor(ProtobufService.class.getMethod(

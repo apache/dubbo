@@ -53,8 +53,8 @@ class XdsFaultExecutorTest {
     @Test
     void cancellingAnAttemptReleasesTheActiveWaitWithoutDispatchingOrBorrowingAnotherPermit() throws Exception {
         FrameworkModel framework = new FrameworkModel();
-        URL url = URL.valueOf("tri://localhost/active-wait?actives=1&async=true&timeout=5000");
-        url.setScopeModel(framework.newApplication());
+        URL url = URL.valueOf(
+                "tri://localhost/active-wait?actives=1&async=true&timeout=5000", framework.newApplication());
         Invoker<?> target = mock(Invoker.class);
         when(target.getUrl()).thenReturn(url);
         ActiveLimitFilter filter = new ActiveLimitFilter();
@@ -95,8 +95,7 @@ class XdsFaultExecutorTest {
         FrameworkModel framework = new FrameworkModel();
         try (XdsFaultExecutor first = new XdsFaultExecutor();
                 XdsFaultExecutor second = new XdsFaultExecutor()) {
-            URL url = URL.valueOf("tri://localhost/test?async=true");
-            url.setScopeModel(framework.newApplication());
+            URL url = URL.valueOf("tri://localhost/test?async=true", framework.newApplication());
             List<CompletableFuture<AppResponse>> calls = new ArrayList<>();
             for (int i = 0; i < XdsExecutionPool.REFERENCE_CALLS; i++) {
                 RpcInvocation invocation = invocation(MethodDescriptor.RpcType.UNARY, null);
@@ -145,8 +144,7 @@ class XdsFaultExecutorTest {
         CountDownLatch release = new CountDownLatch(1);
         CountDownLatch terminal = new CountDownLatch(1);
         try (XdsFaultExecutor executor = new XdsFaultExecutor()) {
-            URL url = URL.valueOf("tri://localhost/test?async=true");
-            url.setScopeModel(framework.newApplication());
+            URL url = URL.valueOf("tri://localhost/test?async=true", framework.newApplication());
             StreamObserver<Object> response = mock(StreamObserver.class);
             doAnswer(ignored -> {
                         terminal.countDown();
@@ -189,8 +187,7 @@ class XdsFaultExecutorTest {
         try (XdsExecutionPool.Lease lease = XdsExecutionPool.acquire();
                 XdsFaultExecutor faults = new XdsFaultExecutor(lease);
                 XdsRetryExecutor retries = new XdsRetryExecutor(lease)) {
-            URL url = URL.valueOf("tri://localhost/test?async=true");
-            url.setScopeModel(framework.newApplication());
+            URL url = URL.valueOf("tri://localhost/test?async=true", framework.newApplication());
             for (int i = 0; i < XdsExecutionPool.REFERENCE_CALLS - 1; i++) {
                 retries.newCall(
                         invocation(MethodDescriptor.RpcType.UNARY, null),
@@ -257,8 +254,7 @@ class XdsFaultExecutorTest {
                     });
                 }
                 assertTrue(entered.await(3, TimeUnit.SECONDS));
-                URL url = URL.valueOf("tri://localhost/test?async=true");
-                url.setScopeModel(framework.newApplication());
+                URL url = URL.valueOf("tri://localhost/test?async=true", framework.newApplication());
                 StreamObserver<Object> response = mock(StreamObserver.class);
                 doAnswer(ignored -> {
                             assertTrue(Thread.currentThread().getName().startsWith("dubbo-xds-worker"));
@@ -308,8 +304,7 @@ class XdsFaultExecutorTest {
         try (XdsFaultExecutor executor = new XdsFaultExecutor();
                 XdsFaultExecutor independent = new XdsFaultExecutor()) {
             try {
-                URL url = URL.valueOf("tri://localhost/test?async=true");
-                url.setScopeModel(framework.newApplication());
+                URL url = URL.valueOf("tri://localhost/test?async=true", framework.newApplication());
                 CompletableFuture<AppResponse> source = new CompletableFuture<>();
                 source.whenComplete((response, error) -> {
                     callbackThread.set(Thread.currentThread().getName());
@@ -373,8 +368,7 @@ class XdsFaultExecutorTest {
         CountDownLatch terminal = new CountDownLatch(1);
         java.util.concurrent.ExecutorService caller = java.util.concurrent.Executors.newSingleThreadExecutor();
         try (XdsFaultExecutor executor = new XdsFaultExecutor()) {
-            URL url = URL.valueOf("tri://localhost/test?async=true");
-            url.setScopeModel(framework.newApplication());
+            URL url = URL.valueOf("tri://localhost/test?async=true", framework.newApplication());
             StreamObserver<Object> response = mock(StreamObserver.class);
             doAnswer(args -> {
                         assertTrue(Thread.currentThread().getName().startsWith("dubbo-xds-worker"));
@@ -444,8 +438,7 @@ class XdsFaultExecutorTest {
         CountDownLatch terminal = new CountDownLatch(1);
         java.util.concurrent.atomic.AtomicInteger written = new java.util.concurrent.atomic.AtomicInteger();
         try (XdsFaultExecutor executor = new XdsFaultExecutor()) {
-            URL url = URL.valueOf("tri://localhost/test?async=true");
-            url.setScopeModel(framework.newApplication());
+            URL url = URL.valueOf("tri://localhost/test?async=true", framework.newApplication());
             StreamObserver<Object> response = mock(StreamObserver.class);
             doAnswer(args -> {
                         terminal.countDown();

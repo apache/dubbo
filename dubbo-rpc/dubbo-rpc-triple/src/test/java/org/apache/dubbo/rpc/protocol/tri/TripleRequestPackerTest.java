@@ -48,8 +48,7 @@ class TripleRequestPackerTest {
                         .modelEnvironment()
                         .setAppExternalConfigMap(
                                 Collections.singletonMap(DUBBO_PACKABLE_METHOD_FACTORY, "deferred-test"));
-                URL url = URL.valueOf("tri://localhost/test");
-                url.setScopeModel(application);
+                URL url = URL.valueOf("tri://localhost/test", application);
                 MethodDescriptor method = mock(MethodDescriptor.class);
                 PackableMethod codec = TripleRequestPacker.create(url, method);
                 assertSame(TestFactory.CODEC, codec);

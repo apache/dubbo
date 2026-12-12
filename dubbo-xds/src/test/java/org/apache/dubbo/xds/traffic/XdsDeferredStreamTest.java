@@ -181,8 +181,7 @@ class XdsDeferredStreamTest {
     void actualPojoAndIdlCodecsRejectOversizedMessagesByEncodedLength() throws Exception {
         FrameworkModel framework = new FrameworkModel();
         try {
-            URL url = URL.valueOf("tri://localhost:50051/test?serialization=hessian2");
-            url.setScopeModel(framework.newApplication());
+            URL url = URL.valueOf("tri://localhost:50051/test?serialization=hessian2", framework.newApplication());
             framework
                     .getBeanFactory()
                     .getBean(org.apache.dubbo.common.utils.SerializeSecurityManager.class)
