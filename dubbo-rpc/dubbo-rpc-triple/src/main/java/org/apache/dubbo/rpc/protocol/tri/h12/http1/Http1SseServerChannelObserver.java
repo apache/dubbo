@@ -30,8 +30,18 @@ public class Http1SseServerChannelObserver extends Http1ServerChannelObserver {
 
     private HttpMessageEncoder originalResponseEncoder;
 
+    private final Runnable onTerminated;
+
     public Http1SseServerChannelObserver(HttpChannel httpChannel) {
+        this(httpChannel, null);
+    }
+
+    /**
+     * @param onTerminated invoked once the response has been fully written, on both success and failure
+     */
+    public Http1SseServerChannelObserver(HttpChannel httpChannel, Runnable onTerminated) {
         super(httpChannel);
+        this.onTerminated = onTerminated;
     }
 
     @Override
@@ -42,10 +52,16 @@ public class Http1SseServerChannelObserver extends Http1ServerChannelObserver {
 
     @Override
     protected void doOnCompleted(Throwable throwable) {
-        if (!isHeaderSent()) {
-            sendMetadata(encodeHttpMetadata(true));
+        try {
+            if (!isHeaderSent()) {
+                sendMetadata(encodeHttpMetadata(true));
+            }
+            super.doOnCompleted(throwable);
+        } finally {
+            if (onTerminated != null) {
+                onTerminated.run();
+            }
         }
-        super.doOnCompleted(throwable);
     }
 
     @Override

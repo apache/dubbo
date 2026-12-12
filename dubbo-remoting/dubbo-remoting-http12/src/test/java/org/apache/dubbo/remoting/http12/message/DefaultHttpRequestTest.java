@@ -20,19 +20,26 @@ import org.apache.dubbo.remoting.http12.HttpChannel;
 import org.apache.dubbo.remoting.http12.HttpConstants;
 import org.apache.dubbo.remoting.http12.HttpHeaderNames;
 import org.apache.dubbo.remoting.http12.HttpHeaders;
+import org.apache.dubbo.remoting.http12.HttpUtils;
 import org.apache.dubbo.remoting.http12.h1.Http1RequestMetadata;
 import org.apache.dubbo.remoting.http12.h2.Http2MetadataFrame;
 
+import java.io.ByteArrayInputStream;
+import java.lang.reflect.Field;
 import java.net.InetSocketAddress;
+import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.Locale;
+import java.util.Map;
 
+import io.netty.handler.codec.http.multipart.DefaultHttpDataFactory;
 import io.netty.handler.codec.http2.Http2Headers.PseudoHeaderName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
@@ -99,5 +106,35 @@ class DefaultHttpRequestTest {
 
         assertEquals(Arrays.asList(Locale.SIMPLIFIED_CHINESE, Locale.ENGLISH), request.locales());
         assertEquals(Locale.SIMPLIFIED_CHINESE, request.locale());
+    }
+
+    @Test
+    void destroyPostDecoderReleasesParsedFormAndIsIdempotent() throws Exception {
+        HttpHeaders headers = HttpHeaders.create();
+        headers.set(HttpHeaderNames.CONTENT_TYPE.getKey(), MediaType.APPLICATION_FROM_URLENCODED.getName());
+        DefaultHttpRequest request = new DefaultHttpRequest(new Http1RequestMetadata(headers, "POST", "/"), null);
+        request.setInputStream(new ByteArrayInputStream("name=Sam&age=8".getBytes(StandardCharsets.UTF_8)));
+        // DefaultHttpDataFactory keeps every parsed request until the decoder is destroyed, which is
+        // the only place that exposes whether the request has been released. The factory is shared
+        // process-wide, so assert the delta instead of an absolute size.
+        int baseline = trackedPostRequests();
+        assertEquals("Sam", request.parameter("name"));
+        assertEquals(baseline + 1, trackedPostRequests());
+
+        request.destroyPostDecoder();
+
+        assertEquals(baseline, trackedPostRequests());
+        // the decoder must not be lazily recreated once the request has been released
+        assertNull(request.parameter("name"));
+        assertEquals(baseline, trackedPostRequests());
+        request.destroyPostDecoder();
+        assertEquals(baseline, trackedPostRequests());
+    }
+
+    @SuppressWarnings("unchecked")
+    private static int trackedPostRequests() throws Exception {
+        Field trackedRequests = DefaultHttpDataFactory.class.getDeclaredField("requestFileDeleteMap");
+        trackedRequests.setAccessible(true);
+        return ((Map<Object, ?>) trackedRequests.get(HttpUtils.DATA_FACTORY)).size();
     }
 }
