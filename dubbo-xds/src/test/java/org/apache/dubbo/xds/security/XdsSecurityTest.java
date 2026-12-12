@@ -23,6 +23,7 @@ import org.apache.dubbo.remoting.transport.netty4.ssl.SslContexts;
 import org.apache.dubbo.rpc.model.FrameworkModel;
 import org.apache.dubbo.xds.bootstrap.Bootstrapper;
 import org.apache.dubbo.xds.bootstrap.Bootstrapper.BootstrapInfo;
+import org.apache.dubbo.xds.client.XdsClient;
 import org.apache.dubbo.xds.client.XdsResourceGraph.Snapshot;
 import org.apache.dubbo.xds.client.XdsRuntimePool;
 import org.apache.dubbo.xds.registry.DiscoveryTarget;
@@ -32,6 +33,7 @@ import org.apache.dubbo.xds.security.CertificateFiles.Status;
 
 import java.io.ByteArrayInputStream;
 import java.io.StringWriter;
+import java.lang.reflect.Field;
 import java.math.BigInteger;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
@@ -40,13 +42,25 @@ import java.nio.file.Path;
 import java.security.KeyPair;
 import java.security.KeyPairGenerator;
 import java.security.cert.CertificateException;
+import java.security.cert.CertificateExpiredException;
+import java.security.cert.CertificateFactory;
 import java.security.cert.X509Certificate;
+import java.time.Duration;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Date;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 
 import com.google.protobuf.Any;
 import com.google.protobuf.BoolValue;
@@ -92,9 +106,15 @@ import org.bouncycastle.openssl.jcajce.JcaPEMWriter;
 import org.bouncycastle.operator.jcajce.JcaContentSignerBuilder;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.mockito.MockedStatic;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockStatic;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.when;
 
 class XdsSecurityTest {
@@ -146,6 +166,129 @@ class XdsSecurityTest {
     }
 
     @Test
+    void fullIdentityChainIsValidatedBeforeAcceptingAnUpdate() throws Exception {
+        Authority root = new Authority();
+        Authority other = new Authority();
+        Identity identity = root.identity(PRINCIPAL);
+        Identity unrelated = other.identity(PRINCIPAL);
+        writeIdentity(identity, root);
+        CertificateFiles files =
+                new CertificateFiles(bootstrap().getCertificateProviders().get("default"));
+        assertTrue(files.refresh());
+        Material good = files.current();
+        Status accepted = files.inspect();
+        Files.write(
+                directory.resolve("cert.pem"),
+                concatenate(pem(identity.certificate), pem(root.certificate), pem(unrelated.certificate)));
+        // Even an exact trust-bundle member cannot turn a non-CA workload into an appended root.
+        Files.write(directory.resolve("root.pem"), concatenate(pem(root.certificate), pem(unrelated.certificate)));
+        assertFalse(files.refresh());
+        assertSame(good, files.current());
+        assertEquals(Status.State.READY, files.inspect().getState());
+        assertEquals("IllegalArgumentException", files.inspect().getLastRefreshError());
+        assertEquals(accepted.getLastSuccessfulRefreshMillis(), files.inspect().getLastSuccessfulRefreshMillis());
+        assertEquals(accepted.getIdentityNotAfterMillis(), files.inspect().getIdentityNotAfterMillis());
+        writeIdentity(identity, root);
+        assertFalse(files.refresh(), "Rejected bytes must not advance the accepted fingerprint");
+        assertNull(files.inspect().getLastRefreshError());
+        assertSame(good, files.current());
+
+        Files.write(
+                directory.resolve("cert.pem"),
+                concatenate(pem(identity.certificate), pem(root.certificate), pem(other.certificate)));
+        assertTrue(files.refresh(), "A retired appended self-signed CA is not restored to trust");
+        assertEquals(
+                2,
+                CertificateFactory.getInstance("X.509")
+                        .generateCertificates(new ByteArrayInputStream(files.current().chain))
+                        .size());
+        assertArrayEquals(pem(root.certificate), files.current().roots);
+    }
+
+    @Test
+    void expiredIdentityIssuerIsRejectedEvenWhenTheLeafIsValid() throws Exception {
+        Authority root = new Authority();
+        Authority intermediate = new Authority(root);
+        Identity identity = intermediate.identity(PRINCIPAL);
+        writeIdentity(identity, root);
+        CertificateFiles files =
+                new CertificateFiles(bootstrap().getCertificateProviders().get("default"));
+        assertTrue(files.refresh());
+        Material good = files.current();
+        long now = System.currentTimeMillis();
+        JcaX509v3CertificateBuilder builder = new JcaX509v3CertificateBuilder(
+                root.name,
+                BigInteger.valueOf(SERIAL.getAndIncrement()),
+                new Date(now - 120_000),
+                new Date(now - 60_000),
+                intermediate.name,
+                intermediate.keys.getPublic());
+        builder.addExtension(Extension.basicConstraints, true, new BasicConstraints(0));
+        X509Certificate expiredIssuer = root.sign(builder);
+        Files.write(
+                directory.resolve("cert.pem"),
+                concatenate(pem(identity.certificate), pem(expiredIssuer), pem(root.certificate)));
+        assertFalse(files.refresh());
+        assertSame(good, files.current());
+        assertEquals("IllegalArgumentException", files.inspect().getLastRefreshError());
+    }
+
+    @Test
+    void cachedEndpointRejectsAnIssuerThatExpiresWithoutAnEpochChange() throws Exception {
+        Authority root = new Authority();
+        Authority intermediate = new Authority(root);
+        long now = System.currentTimeMillis();
+        Identity identity = intermediate.identity(PRINCIPAL, now - 60_000, now + 7_200_000);
+        writeIdentity(identity, root);
+        Files.write(
+                directory.resolve("cert.pem"), concatenate(pem(identity.certificate), pem(intermediate.certificate)));
+        BootstrapInfo bootstrap = bootstrap();
+        AtomicReference<Runnable> polling = new AtomicReference<>();
+        try (XdsSecurityRuntime runtime = manualRuntime(bootstrap, polling)) {
+            XdsEndpoint endpoint = endpoint(runtime, cluster(common(PRINCIPAL)));
+            assertThrows(IllegalStateException.class, endpoint::getCertificate);
+            pollNow(runtime, polling);
+            CertificateFiles files = registeredFiles(runtime, "default");
+            Material material = files.current();
+            // Control only the accepted issuer's validity clock; keep real PEM, key and signatures.
+            Field chain = Material.class.getDeclaredField("identityChain");
+            chain.setAccessible(true);
+            X509Certificate[] acceptedChain = (X509Certificate[]) chain.get(material);
+            assertEquals(2, acceptedChain.length);
+            AtomicReference<Date> clock = new AtomicReference<>(new Date(now));
+            X509Certificate issuer = spy(acceptedChain[1]);
+            doAnswer(invocation -> {
+                        intermediate.certificate.checkValidity(clock.get());
+                        return null;
+                    })
+                    .when(issuer)
+                    .checkValidity();
+            acceptedChain[1] = issuer;
+            NativeCertificate cached = endpoint.getCertificate();
+            long epoch = runtime.getEpoch();
+            String version = cached.getVersion();
+            assertSame(cached, endpoint.getCertificate());
+            assertSame(material, files.current());
+
+            clock.set(new Date(intermediate.certificate.getNotAfter().getTime() + 1));
+            identity.certificate.checkValidity(clock.get());
+            assertThrows(CertificateExpiredException.class, issuer::checkValidity);
+            try (MockedStatic<Files> ignored = mockStatic(Files.class, invocation -> {
+                throw new AssertionError("Cached validity checks must not read credential files");
+            })) {
+                assertInstanceOf(
+                        CertificateExpiredException.class,
+                        assertThrows(IllegalStateException.class, endpoint::getCertificate)
+                                .getCause());
+                assertThrows(IllegalStateException.class, cached::checkValidity);
+                assertThrows(IllegalStateException.class, files::current);
+            }
+            assertEquals(epoch, runtime.getEpoch());
+            assertEquals(version, cached.getVersion());
+        }
+    }
+
+    @Test
     void certificateInspectionKeepsAcceptedValidityAndClearsRecoveredRefreshErrors() throws Exception {
         Authority ca = new Authority();
         Identity identity = ca.identity(PRINCIPAL);
@@ -181,6 +324,123 @@ class XdsSecurityTest {
     }
 
     @Test
+    void certificateInspectionDoesNotWaitForFileRefreshAndPublishesOnlyCompletedChanges() throws Exception {
+        Authority ca = new Authority();
+        Identity first = ca.identity(PRINCIPAL);
+        writeIdentity(first, ca);
+        CertificateFiles files =
+                new CertificateFiles(bootstrap().getCertificateProviders().get("default"));
+        assertTrue(files.refresh());
+        Material retained = files.current();
+        Status accepted = files.inspect();
+
+        Files.delete(directory.resolve("key.pem"));
+        assertFalse(refreshWhileInspecting(files, during -> {
+            assertEquals(Status.State.READY, during.getState());
+            assertEquals(accepted.getIdentityNotBeforeMillis(), during.getIdentityNotBeforeMillis());
+            assertEquals(accepted.getIdentityNotAfterMillis(), during.getIdentityNotAfterMillis());
+            assertEquals(accepted.getLastSuccessfulRefreshMillis(), during.getLastSuccessfulRefreshMillis());
+            assertNull(during.getLastRefreshError());
+            assertSame(retained, files.current());
+        }));
+        Status failed = files.inspect();
+        assertEquals(Status.State.READY, failed.getState());
+        assertEquals("NoSuchFileException", failed.getLastRefreshError());
+        assertEquals(accepted.getLastSuccessfulRefreshMillis(), failed.getLastSuccessfulRefreshMillis());
+        assertSame(retained, files.current());
+
+        long now = System.currentTimeMillis();
+        Identity next = ca.identity(PRINCIPAL, now - 30_000, now + 7_200_000);
+        writeIdentity(next, ca);
+        assertTrue(refreshWhileInspecting(files, during -> {
+            assertEquals(Status.State.READY, during.getState());
+            assertEquals(failed.getIdentityNotBeforeMillis(), during.getIdentityNotBeforeMillis());
+            assertEquals(failed.getIdentityNotAfterMillis(), during.getIdentityNotAfterMillis());
+            assertEquals(failed.getLastSuccessfulRefreshMillis(), during.getLastSuccessfulRefreshMillis());
+            assertEquals("NoSuchFileException", during.getLastRefreshError());
+            assertSame(retained, files.current());
+        }));
+        Status rotated = files.inspect();
+        assertEquals(Status.State.READY, rotated.getState());
+        assertEquals(next.certificate.getNotBefore().getTime(), rotated.getIdentityNotBeforeMillis());
+        assertEquals(next.certificate.getNotAfter().getTime(), rotated.getIdentityNotAfterMillis());
+        assertTrue(rotated.getLastSuccessfulRefreshMillis() > accepted.getLastSuccessfulRefreshMillis());
+        assertNull(rotated.getLastRefreshError());
+        assertNotSame(retained, files.current());
+        assertNull(accepted.getLastRefreshError());
+        assertEquals("NoSuchFileException", failed.getLastRefreshError());
+    }
+
+    @Test
+    void certificateInspectionPublishesMissingAndInvalidInitialRefreshes() throws Exception {
+        CertificateFiles files =
+                new CertificateFiles(bootstrap().getCertificateProviders().get("default"));
+        assertFalse(refreshWhileInspecting(files, during -> {
+            assertEquals(Status.State.NOT_LOADED, during.getState());
+            assertNull(during.getLastRefreshError());
+            assertNull(during.getLastSuccessfulRefreshMillis());
+        }));
+        Status missing = files.inspect();
+        assertEquals(Status.State.UNAVAILABLE, missing.getState());
+        assertEquals("NoSuchFileException", missing.getLastRefreshError());
+        assertNull(missing.getIdentityNotBeforeMillis());
+        assertNull(missing.getIdentityNotAfterMillis());
+        assertNull(missing.getLastSuccessfulRefreshMillis());
+        assertThrows(IllegalStateException.class, files::current);
+
+        Files.write(directory.resolve("cert.pem"), "invalid certificate".getBytes(StandardCharsets.US_ASCII));
+        Files.write(
+                directory.resolve("key.pem"),
+                "private key must not appear in diagnostics".getBytes(StandardCharsets.US_ASCII));
+        Files.write(directory.resolve("root.pem"), "invalid roots".getBytes(StandardCharsets.US_ASCII));
+        assertFalse(refreshWhileInspecting(files, during -> {
+            assertEquals(Status.State.UNAVAILABLE, during.getState());
+            assertEquals("NoSuchFileException", during.getLastRefreshError());
+        }));
+        Status invalid = files.inspect();
+        assertEquals(Status.State.UNAVAILABLE, invalid.getState());
+        assertEquals("CertificateException", invalid.getLastRefreshError());
+        assertEquals(files.getLastError(), invalid.getLastRefreshError());
+        assertNull(invalid.getIdentityNotBeforeMillis());
+        assertNull(invalid.getIdentityNotAfterMillis());
+        assertNull(invalid.getLastSuccessfulRefreshMillis());
+        assertThrows(IllegalStateException.class, files::current);
+        assertEquals("NoSuchFileException", missing.getLastRefreshError());
+    }
+
+    private boolean refreshWhileInspecting(CertificateFiles files, Consumer<Status> inspection) throws Exception {
+        Path certificate = directory.resolve("cert.pem");
+        CountDownLatch reading = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        Future<Boolean> refresh = executor.submit(() -> {
+            // Static mocks are thread-local: only the refresh worker's file IO is delayed.
+            try (MockedStatic<Files> ignored = mockStatic(Files.class, invocation -> {
+                if (invocation.getMethod().getName().equals("newInputStream")
+                        && certificate.equals(invocation.getArgument(0))) {
+                    assertTrue(Thread.holdsLock(files), "Refresh must be blocked while holding its monitor");
+                    reading.countDown();
+                    assertTrue(release.await(10, TimeUnit.SECONDS), "Blocked file read was not released");
+                }
+                return invocation.callRealMethod();
+            })) {
+                return files.refresh();
+            }
+        });
+        try {
+            assertTrue(reading.await(5, TimeUnit.SECONDS), "Refresh did not reach file IO");
+            inspection.accept(assertTimeoutPreemptively(Duration.ofMillis(250), files::inspect));
+            assertFalse(refresh.isDone(), "Inspection must finish before the blocked refresh");
+            release.countDown();
+            return refresh.get(5, TimeUnit.SECONDS);
+        } finally {
+            release.countDown();
+            executor.shutdownNow();
+            assertTrue(executor.awaitTermination(5, TimeUnit.SECONDS), "Refresh worker did not stop");
+        }
+    }
+
+    @Test
     void runtimeCertificateInspectionDoesNotLoadFilesAndSharedOwnersObserveRecovery() throws Exception {
         BootstrapInfo bootstrap = bootstrap("900s");
         try (XdsRuntimePool.Lease first = XdsRuntimePool.acquire(bootstrap);
@@ -213,9 +473,293 @@ class XdsSecurityTest {
                     .get("default")
                     .getLastRefreshError());
             assertEquals(Status.State.NOT_LOADED, unloaded.get("default").getState());
+            Map<String, Status> accepted = first.getSecurity().inspectCertificateProviders();
             second.getSecurity().close();
-            assertTrue(first.getSecurity().inspectCertificateProviders().isEmpty());
+            assertTrue(assertTimeoutPreemptively(
+                            Duration.ofMillis(250), () -> first.getSecurity().inspectCertificateProviders())
+                    .isEmpty());
+            assertTrue(second.getSecurity().inspectCertificateProviders().isEmpty());
+            assertThrows(IllegalStateException.class, () -> first.getSecurity().certificate(policy));
+            assertEquals(Status.State.READY, accepted.get("default").getState());
+            assertNull(accepted.get("default").getLastRefreshError());
+            assertEquals(Status.State.UNAVAILABLE, missing.getState());
+            assertEquals("NoSuchFileException", missing.getLastRefreshError());
         }
+    }
+
+    @Test
+    void readinessAndNativeConstructionUseOnlyAcceptedMaterialForThePolicy() throws Exception {
+        Authority root = new Authority();
+        Identity identity = root.identity(PRINCIPAL);
+        Identity unrelated = root.identity("spiffe://unrelated");
+        writeIdentity(identity, root);
+        BootstrapInfo bootstrap = bootstrap();
+        AtomicReference<Runnable> polling = new AtomicReference<>();
+        try (XdsSecurityRuntime runtime = manualRuntime(bootstrap, polling)) {
+            TlsPolicy policy = TlsPolicy.client(cluster(common(PRINCIPAL)), bootstrap);
+            AtomicInteger notifications = new AtomicInteger();
+            runtime.watchCertificates(notifications::incrementAndGet);
+            try (MockedStatic<Files> ignored = mockStatic(Files.class, invocation -> {
+                throw new AssertionError("Inspection and initial registration must not read files");
+            })) {
+                assertFalse(runtime.credentialsReady(policy));
+                assertThrows(IllegalStateException.class, () -> runtime.currentCertificate(policy));
+                assertFalse(runtime.credentialsReady(policy));
+                assertEquals(
+                        Status.State.NOT_LOADED,
+                        runtime.inspectCertificateProviders().get("default").getState());
+            }
+            pollNow(runtime, polling);
+            long epoch = runtime.getEpoch();
+            NativeCertificate accepted = runtime.currentCertificate(policy);
+            assertTrue(runtime.credentialsReady(policy));
+            assertNotNull(nativeClientContext(accepted));
+            int delivered = notifications.get();
+            Files.write(
+                    directory.resolve("cert.pem"), concatenate(pem(identity.certificate), pem(unrelated.certificate)));
+            pollNow(runtime, polling);
+            assertEquals(epoch, runtime.getEpoch());
+            assertEquals(delivered, notifications.get());
+            assertEquals(
+                    "IllegalArgumentException",
+                    runtime.inspectCertificateProviders().get("default").getLastRefreshError());
+            try (MockedStatic<Files> ignored = mockStatic(Files.class, invocation -> {
+                throw new AssertionError("Accepted material checks must never perform file IO");
+            })) {
+                assertTrue(assertTimeoutPreemptively(Duration.ofMillis(250), () -> runtime.credentialsReady(policy)));
+                assertEquals(
+                        accepted.getVersion(),
+                        runtime.currentCertificate(policy).getVersion());
+            }
+            Files.write(directory.resolve("cert.pem"), pem(identity.certificate));
+            pollNow(runtime, polling);
+            assertEquals(epoch, runtime.getEpoch());
+            assertNull(runtime.inspectCertificateProviders().get("default").getLastRefreshError());
+        }
+    }
+
+    @Test
+    void identityOnlyAndIndependentRootsOnlyProviderSupportRootBundleRotation() throws Exception {
+        Authority root = new Authority();
+        Authority retired = new Authority();
+        Authority intermediate = new Authority(root);
+        Identity identity = intermediate.identity(PRINCIPAL);
+        writeIdentity(identity, root);
+        Files.write(
+                directory.resolve("cert.pem"),
+                concatenate(
+                        pem(identity.certificate),
+                        pem(intermediate.certificate),
+                        pem(root.certificate),
+                        pem(retired.certificate)));
+        byte[] overlap = concatenate(pem(root.certificate), pem(retired.certificate));
+        Files.write(directory.resolve("root.pem"), overlap);
+        BootstrapInfo bootstrap = separateProvidersBootstrap();
+        CommonTlsContext common = common(PRINCIPAL).toBuilder()
+                .clearTlsCertificateCertificateProviderInstance()
+                .setCombinedValidationContext(common(PRINCIPAL).getCombinedValidationContext().toBuilder()
+                        .clearValidationContextCertificateProviderInstance()
+                        .setDefaultValidationContext(validation(PRINCIPAL).toBuilder()
+                                .setCaCertificateProviderInstance(CertificateProviderPluginInstance.newBuilder()
+                                        .setInstanceName("roots")
+                                        .setCertificateName("ROOTCA"))))
+                .build();
+        TlsPolicy policy = TlsPolicy.client(cluster(common), bootstrap);
+        AtomicReference<Runnable> polling = new AtomicReference<>();
+        try (XdsSecurityRuntime runtime = manualRuntime(bootstrap, polling)) {
+            assertThrows(IllegalStateException.class, () -> runtime.currentCertificate(policy));
+            pollNow(runtime, polling);
+            assertTrue(runtime.credentialsReady(policy));
+            NativeCertificate before = runtime.currentCertificate(policy);
+            assertArrayEquals(overlap, before.getTrustCert());
+            assertNotNull(nativeClientContext(before));
+            Status roots = runtime.inspectCertificateProviders().get("roots");
+            assertEquals(Status.State.READY, roots.getState());
+            assertNull(roots.getIdentityNotAfterMillis());
+            long epoch = runtime.getEpoch();
+            Files.write(directory.resolve("root.pem"), pem(root.certificate));
+            pollNow(runtime, polling);
+            NativeCertificate after = runtime.currentCertificate(policy);
+            assertTrue(runtime.credentialsReady(policy));
+            assertTrue(runtime.getEpoch() > epoch);
+            assertNotEquals(before.getVersion(), after.getVersion());
+            assertArrayEquals(before.getKeyCertChain(), after.getKeyCertChain());
+            assertArrayEquals(pem(root.certificate), after.getTrustCert());
+            new XdsTrustManager(after.getTrustCert(), validation(PRINCIPAL))
+                    .checkServerTrusted(new X509Certificate[] {identity.certificate, intermediate.certificate}, "RSA");
+            Identity retiredIdentity = retired.identity(PRINCIPAL);
+            assertThrows(
+                    CertificateException.class, () -> new XdsTrustManager(after.getTrustCert(), validation(PRINCIPAL))
+                            .checkServerTrusted(new X509Certificate[] {retiredIdentity.certificate}, "RSA"));
+            Files.write(directory.resolve("root.pem"), "invalid roots".getBytes(StandardCharsets.US_ASCII));
+            epoch = runtime.getEpoch();
+            pollNow(runtime, polling);
+            assertEquals(epoch, runtime.getEpoch());
+            assertTrue(runtime.credentialsReady(policy));
+            assertEquals(after.getVersion(), runtime.currentCertificate(policy).getVersion());
+            assertNotNull(runtime.inspectCertificateProviders().get("roots").getLastRefreshError());
+        }
+    }
+
+    @Test
+    void endpointDecorationFailsFastDuringFirstReadAndRecoversOnCertificateWatch() throws Exception {
+        Authority root = new Authority();
+        writeIdentity(root.identity(PRINCIPAL), root);
+        BootstrapInfo bootstrap = bootstrap();
+        AtomicReference<Runnable> polling = new AtomicReference<>();
+        CountDownLatch reading = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        ExecutorService executor = Executors.newFixedThreadPool(5);
+        FrameworkModel framework = new FrameworkModel();
+        framework.newApplication();
+        try (XdsSecurityRuntime runtime = manualRuntime(bootstrap, polling)) {
+            XdsEndpoint endpoint = endpoint(runtime, cluster(common(PRINCIPAL)));
+            URL url = URL.valueOf("tri://127.0.0.1:17070/SecurityTest")
+                    .setScopeModel(framework.getApplicationModels().get(0))
+                    .putAttribute(XdsEndpoint.ATTRIBUTE, endpoint);
+            AtomicReference<URL> recovered = new AtomicReference<>();
+            CountDownLatch ready = new CountDownLatch(1);
+            try (AutoCloseable watch = runtime.watchCertificates(() -> {
+                recovered.set(NativeTlsAdapter.decorate(url));
+                ready.countDown();
+            })) {
+                assertTimeoutPreemptively(
+                        Duration.ofMillis(250),
+                        () -> assertThrows(IllegalStateException.class, endpoint::getCertificate));
+                Future<?> firstRead = executor.submit(() -> {
+                    try (MockedStatic<Files> ignored = mockStatic(Files.class, invocation -> {
+                        if (invocation.getMethod().getName().equals("newInputStream")) {
+                            reading.countDown();
+                            assertTrue(release.await(10, TimeUnit.SECONDS));
+                        }
+                        return invocation.callRealMethod();
+                    })) {
+                        polling.get().run();
+                    }
+                });
+                assertTrue(reading.await(5, TimeUnit.SECONDS));
+                // This is the decoration invoked by PointToPointMetadataFetcher before its RPC budget.
+                List<Future<IllegalStateException>> attempts = new ArrayList<>();
+                for (int i = 0; i < 4; i++) {
+                    attempts.add(executor.submit(
+                            () -> assertThrows(IllegalStateException.class, () -> NativeTlsAdapter.decorate(url))));
+                }
+                for (Future<IllegalStateException> attempt : attempts) {
+                    assertNotNull(attempt.get(1, TimeUnit.SECONDS));
+                }
+                assertFalse(firstRead.isDone(), "All four metadata workers must finish before certificate IO");
+                assertEquals(0, runtime.getEpoch());
+                assertNull(recovered.get());
+                release.countDown();
+                firstRead.get(5, TimeUnit.SECONDS);
+                assertTrue(ready.await(1, TimeUnit.SECONDS));
+                assertTrue(runtime.getEpoch() > 0);
+                NativeCertificate certificate = endpoint.getCertificate();
+                assertTrue(certificate.isTlsEnabled());
+                assertSame(certificate, recovered.get().getAttribute(NativeTlsAdapter.CERTIFICATE_ATTRIBUTE));
+                assertSame(
+                        certificate,
+                        NativeTlsAdapter.decorate(url).getAttribute(NativeTlsAdapter.CERTIFICATE_ATTRIBUTE));
+            }
+        } finally {
+            release.countDown();
+            executor.shutdownNow();
+            assertTrue(executor.awaitTermination(5, TimeUnit.SECONDS));
+            framework.destroy();
+        }
+    }
+
+    @Test
+    void blockedFirstReadDoesNotBlockCloseInspectOrInboundDeadlineAndCannotPublishLate() throws Exception {
+        Authority root = new Authority();
+        writeIdentity(root.identity(PRINCIPAL), root);
+        BootstrapInfo bootstrap = bootstrap();
+        TlsPolicy policy = TlsPolicy.client(cluster(common(PRINCIPAL)), bootstrap);
+        AtomicReference<Runnable> polling = new AtomicReference<>();
+        CountDownLatch reading = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        ExecutorService executor = Executors.newFixedThreadPool(2);
+        try (XdsSecurityRuntime runtime = manualRuntime(bootstrap, polling)) {
+            AtomicInteger notifications = new AtomicInteger();
+            runtime.watchCertificates(notifications::incrementAndGet);
+            assertThrows(IllegalStateException.class, () -> runtime.currentCertificate(policy));
+            CertificateFiles files = registeredFiles(runtime, "default");
+            Future<?> firstRead = executor.submit(() -> {
+                try (MockedStatic<Files> ignored = mockStatic(Files.class, invocation -> {
+                    if (invocation.getMethod().getName().equals("newInputStream")) {
+                        reading.countDown();
+                        assertTrue(release.await(10, TimeUnit.SECONDS));
+                    }
+                    return invocation.callRealMethod();
+                })) {
+                    polling.get().run();
+                }
+            });
+            assertTrue(reading.await(5, TimeUnit.SECONDS));
+            Future<?> outbound =
+                    executor.submit(() -> assertThrows(IllegalStateException.class, () -> runtime.certificate(policy)));
+            assertTimeoutPreemptively(Duration.ofMillis(250), () -> {
+                assertEquals(
+                        Status.State.NOT_LOADED,
+                        runtime.inspectCertificateProviders().get("default").getState());
+                assertEquals(Status.State.NOT_LOADED, files.inspect().getState());
+                assertFalse(runtime.credentialsReady(policy));
+                assertThrows(IllegalStateException.class, () -> runtime.currentCertificate(policy));
+            });
+            assertFalse(firstRead.isDone());
+            assertTimeoutPreemptively(Duration.ofMillis(250), runtime::close);
+            outbound.get(1, TimeUnit.SECONDS);
+            assertTrue(runtime.inspectCertificateProviders().isEmpty());
+            assertEquals(0, registeredSlots(runtime).size());
+            assertEquals(0, runtime.getEpoch());
+            assertFalse(firstRead.isDone(), "Close must not depend on first IO completing");
+            release.countDown();
+            firstRead.get(5, TimeUnit.SECONDS);
+            assertEquals(0, registeredSlots(runtime).size());
+            assertEquals(Status.State.NOT_LOADED, files.inspect().getState());
+            assertThrows(IllegalStateException.class, files::current);
+            assertThrows(IllegalStateException.class, () -> runtime.currentCertificate(policy));
+            assertThrows(IllegalStateException.class, () -> runtime.watchCertificates(() -> {}));
+            assertEquals(0, runtime.getEpoch());
+            assertEquals(0, notifications.get());
+        } finally {
+            release.countDown();
+            executor.shutdownNow();
+            assertTrue(executor.awaitTermination(5, TimeUnit.SECONDS));
+        }
+    }
+
+    private XdsSecurityRuntime manualRuntime(BootstrapInfo bootstrap, AtomicReference<Runnable> polling) {
+        ScheduledExecutorService monitor = mock(ScheduledExecutorService.class);
+        doAnswer(invocation -> {
+                    polling.set(invocation.getArgument(0));
+                    return null;
+                })
+                .when(monitor)
+                .scheduleWithFixedDelay(any(Runnable.class), anyLong(), anyLong(), any(TimeUnit.class));
+        return new XdsSecurityRuntime(bootstrap, mock(XdsClient.class), monitor);
+    }
+
+    private static Map<?, ?> registeredSlots(XdsSecurityRuntime runtime) throws Exception {
+        Field providers = XdsSecurityRuntime.class.getDeclaredField("providers");
+        providers.setAccessible(true);
+        return (Map<?, ?>) providers.get(runtime);
+    }
+
+    private static CertificateFiles registeredFiles(XdsSecurityRuntime runtime, String name) throws Exception {
+        Object slot = registeredSlots(runtime).get(name);
+        Field files = slot.getClass().getDeclaredField("files");
+        files.setAccessible(true);
+        return (CertificateFiles) files.get(slot);
+    }
+
+    private static void pollNow(XdsSecurityRuntime runtime, AtomicReference<Runnable> polling) throws Exception {
+        for (Object slot : registeredSlots(runtime).values()) {
+            Field nextPoll = slot.getClass().getDeclaredField("nextPoll");
+            nextPoll.setAccessible(true);
+            nextPoll.setLong(slot, System.nanoTime());
+        }
+        polling.get().run();
     }
 
     @Test
@@ -228,18 +772,32 @@ class XdsSecurityTest {
                 new CertificateFiles(bootstrap().getCertificateProviders().get("default"));
         assertTrue(files.refresh());
         Status ready = files.inspect();
-        long limit = System.nanoTime() + TimeUnit.SECONDS.toNanos(6);
-        while (System.currentTimeMillis() <= identity.certificate.getNotAfter().getTime() && System.nanoTime() < limit)
-            Thread.sleep(20);
-        Status expired = files.inspect();
-        assertEquals(Status.State.EXPIRED, expired.getState());
-        assertEquals(ready.getIdentityNotAfterMillis(), expired.getIdentityNotAfterMillis());
-        assertThrows(IllegalStateException.class, files::current);
-        assertFalse(files.refresh());
+        assertFalse(refreshWhileInspecting(files, during -> {
+            assertEquals(Status.State.READY, during.getState());
+            Status expired = assertTimeoutPreemptively(Duration.ofSeconds(6), () -> {
+                long limit = System.nanoTime() + TimeUnit.SECONDS.toNanos(6);
+                while (System.currentTimeMillis()
+                                <= identity.certificate.getNotAfter().getTime()
+                        && System.nanoTime() < limit) {
+                    Thread.sleep(20);
+                }
+                return assertTimeoutPreemptively(Duration.ofMillis(250), files::inspect);
+            });
+            assertEquals(Status.State.EXPIRED, expired.getState());
+            assertTrue(expired.getObservedAtMillis() > expired.getIdentityNotAfterMillis());
+            assertEquals(ready.getIdentityNotBeforeMillis(), expired.getIdentityNotBeforeMillis());
+            assertEquals(ready.getIdentityNotAfterMillis(), expired.getIdentityNotAfterMillis());
+            assertEquals(ready.getLastSuccessfulRefreshMillis(), expired.getLastSuccessfulRefreshMillis());
+            assertNull(expired.getLastRefreshError());
+            assertThrows(IllegalStateException.class, files::current);
+        }));
         Status unavailable = files.inspect();
         assertEquals(Status.State.UNAVAILABLE, unavailable.getState());
         assertEquals("CertificateExpiredException", unavailable.getLastRefreshError());
+        assertEquals(ready.getIdentityNotBeforeMillis(), unavailable.getIdentityNotBeforeMillis());
         assertEquals(ready.getIdentityNotAfterMillis(), unavailable.getIdentityNotAfterMillis());
+        assertEquals(ready.getLastSuccessfulRefreshMillis(), unavailable.getLastSuccessfulRefreshMillis());
+        assertThrows(IllegalStateException.class, files::current);
         assertEquals(Status.State.READY, ready.getState());
         writeIdentity(ca.identity(PRINCIPAL), ca);
         assertTrue(files.refresh());
@@ -368,8 +926,14 @@ class XdsSecurityTest {
         Files.write(directory.resolve("root.pem"), concatenate(pem(root.certificate), pem(other.certificate)));
         BootstrapInfo bootstrap = bootstrap();
         try (XdsRuntimePool.Lease lease = XdsRuntimePool.acquire(bootstrap)) {
-            assertThrows(IllegalArgumentException.class, () -> lease.getSecurity()
-                    .certificate(TlsPolicy.client(cluster(common(PRINCIPAL)), bootstrap)));
+            TlsPolicy policy = TlsPolicy.client(cluster(common(PRINCIPAL)), bootstrap);
+            assertFalse(lease.getSecurity().credentialsReady(policy));
+            assertThrows(IllegalStateException.class, () -> lease.getSecurity().certificate(policy));
+            assertFalse(lease.getSecurity().credentialsReady(policy));
+            Status status = lease.getSecurity().inspectCertificateProviders().get("default");
+            assertEquals(Status.State.UNAVAILABLE, status.getState());
+            assertEquals("IllegalArgumentException", status.getLastRefreshError());
+            assertEquals(0, lease.getSecurity().getEpoch());
         }
     }
 
@@ -424,6 +988,10 @@ class XdsSecurityTest {
         FrameworkModel framework = new FrameworkModel();
         framework.newApplication();
         try (XdsRuntimePool.Lease lease = XdsRuntimePool.acquire(bootstrap())) {
+            // This test exercises already-loaded credentials; endpoint decoration no longer waits for IO.
+            lease.getSecurity()
+                    .certificate(TlsPolicy.client(
+                            cluster(common(PRINCIPAL)), lease.getSecurity().getBootstrap()));
             URL first = clientUrl(lease, cluster(common(PRINCIPAL)), framework);
             URL other = clientUrl(lease, cluster(common("spiffe://different-policy")), framework);
             assertTrue(framework.getExtensionLoader(CertProvider.class).hasExtension("xds"));
@@ -562,18 +1130,23 @@ class XdsSecurityTest {
         Authority ca = new Authority();
         BootstrapInfo bootstrap = bootstrap("900s");
         try (XdsRuntimePool.Lease lease = XdsRuntimePool.acquire(bootstrap)) {
-            TlsPolicy policy = TlsPolicy.client(cluster(common(PRINCIPAL)), bootstrap);
-            assertThrows(IllegalStateException.class, () -> lease.getSecurity().certificate(policy));
+            XdsEndpoint endpoint = endpoint(lease.getSecurity(), cluster(common(PRINCIPAL)));
+            assertTimeoutPreemptively(
+                    Duration.ofMillis(250), () -> assertThrows(IllegalStateException.class, endpoint::getCertificate));
+            // Complete an actual failed initial read, then prove the 900-second interval cannot stall recovery.
+            assertThrows(IllegalStateException.class, () -> lease.getSecurity()
+                    .certificate(TlsPolicy.client(endpoint.getCluster(), bootstrap)));
             CountDownLatch ready = new CountDownLatch(1);
             try (AutoCloseable watch = lease.getSecurity().watchCertificates(ready::countDown)) {
                 writeIdentity(ca.identity(PRINCIPAL), ca);
                 assertTrue(ready.await(5, TimeUnit.SECONDS));
-                assertTrue(lease.getSecurity().certificate(policy).isTlsEnabled());
+                assertTrue(endpoint.getCertificate().isTlsEnabled());
+                assertSame(endpoint.getCertificate(), endpoint.getCertificate());
             }
         }
     }
 
-    private static URL clientUrl(XdsRuntimePool.Lease lease, Cluster cluster, FrameworkModel framework) {
+    private static XdsEndpoint endpoint(XdsSecurityRuntime security, Cluster cluster) {
         Snapshot snapshot = mock(Snapshot.class);
         when(snapshot.getClusters()).thenReturn(Collections.singletonMap(cluster.getName(), cluster));
         when(snapshot.getTarget()).thenReturn(new DiscoveryTarget("echo.test.svc.cluster.local", 7070, "tri"));
@@ -584,12 +1157,24 @@ class XdsSecurityTest {
                                         .setAddress("127.0.0.1")
                                         .setPortValue(17070))))
                 .build();
-        XdsEndpoint endpoint =
-                new XdsEndpoint(snapshot, cluster, LocalityLbEndpoints.getDefaultInstance(), lb, lease.getSecurity());
+        return new XdsEndpoint(snapshot, cluster, LocalityLbEndpoints.getDefaultInstance(), lb, security);
+    }
+
+    private static URL clientUrl(XdsRuntimePool.Lease lease, Cluster cluster, FrameworkModel framework) {
+        XdsEndpoint endpoint = endpoint(lease.getSecurity(), cluster);
         URL url = URL.valueOf("tri://127.0.0.1:17070/SecurityTest")
                 .setScopeModel(framework.getApplicationModels().get(0));
         url = url.putAttribute(XdsEndpoint.ATTRIBUTE, endpoint);
         return NativeTlsAdapter.decorate(url);
+    }
+
+    private static SslContext nativeClientContext(NativeCertificate certificate) throws Exception {
+        return SslContextBuilder.forClient()
+                .keyManager(
+                        new ByteArrayInputStream(certificate.getKeyCertChain()),
+                        new ByteArrayInputStream(certificate.getPrivateKey()))
+                .trustManager(certificate.getTrustManagerFactory())
+                .build();
     }
 
     private static boolean handshake(SslContext server, NativeCertificate client, boolean identity) throws Exception {
@@ -664,6 +1249,16 @@ class XdsSecurityTest {
                         + directory.resolve("key.pem")
                         + "\",\"ca_certificate_file\":\"" + directory.resolve("root.pem")
                         + "\",\"refresh_interval\":\"" + interval + "\"}}}}");
+    }
+
+    private BootstrapInfo separateProvidersBootstrap() throws Exception {
+        return Bootstrapper.parse(
+                "{\"xds_servers\":[{\"server_uri\":\"127.0.0.1:1\",\"channel_creds\":[{\"type\":\"insecure\"}],\"server_features\":[\"xds_v3\"]}],"
+                        + "\"node\":{\"id\":\"security-test\"},\"certificate_providers\":{\"default\":{\"plugin_name\":\"file_watcher\",\"config\":{"
+                        + "\"certificate_file\":\"" + directory.resolve("cert.pem") + "\",\"private_key_file\":\""
+                        + directory.resolve("key.pem") + "\",\"refresh_interval\":\"0.1s\"}},"
+                        + "\"roots\":{\"plugin_name\":\"file_watcher\",\"config\":{\"ca_certificate_file\":\""
+                        + directory.resolve("root.pem") + "\",\"refresh_interval\":\"0.1s\"}}}}");
     }
 
     private void writeIdentity(Identity identity, Authority ca) throws Exception {

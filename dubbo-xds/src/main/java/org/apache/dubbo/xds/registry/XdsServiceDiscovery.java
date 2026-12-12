@@ -27,13 +27,16 @@ import org.apache.dubbo.rpc.TriRpcStatus;
 import org.apache.dubbo.rpc.model.ApplicationModel;
 import org.apache.dubbo.xds.bootstrap.Bootstrapper;
 import org.apache.dubbo.xds.bootstrap.Bootstrapper.BootstrapInfo;
+import org.apache.dubbo.xds.client.XdsClient;
 import org.apache.dubbo.xds.client.XdsResourceGraph;
 import org.apache.dubbo.xds.client.XdsResourceGraph.Snapshot;
 import org.apache.dubbo.xds.client.XdsRuntimePool;
 import org.apache.dubbo.xds.security.CertificateFiles;
+import org.apache.dubbo.xds.traffic.XdsLoadBalance;
 import org.apache.dubbo.xds.traffic.XdsLoadStats;
 
 import java.io.IOException;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.IdentityHashMap;
@@ -45,13 +48,16 @@ import java.util.Set;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.Executors;
-import java.util.concurrent.Future;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.RejectedExecutionException;
-import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
+import java.util.concurrent.Semaphore;
+import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 
 import com.google.protobuf.Value;
@@ -69,15 +75,28 @@ import static org.apache.dubbo.common.constants.RegistryConstants.PROVIDER_PORT;
 public final class XdsServiceDiscovery extends AbstractServiceDiscovery {
     private final BootstrapInfo bootstrap;
     private final XdsRuntimePool.Lease runtime;
+    private final XdsLoadStats.ScopeLease loadStatsLease;
     private final AutoCloseable certificateWatch;
-    private final ScheduledExecutorService state;
+    private final ScheduledThreadPoolExecutor state;
     private final ThreadPoolExecutor workers;
     private final MetadataFetcher metadataFetcher;
     private final Map<String, Binding> bindings = new ConcurrentHashMap<>();
     private final long ttlMillis;
     private final long refreshMillis;
     private final int maxEndpoints;
+    private final int concurrency;
     private final AtomicLong discardedMetadataResults = new AtomicLong();
+    // Only the state thread changes admission, target/endpoint order and counters.
+    private final ArrayDeque<Binding> schedulingTargets = new ArrayDeque<>();
+    private final Semaphore inspectionSlots = new Semaphore(32);
+    private final Map<CompletableFuture<?>, Runnable> inspectionClosers = new ConcurrentHashMap<>();
+    private final Set<XdsResourceGraph> diagnosticGraphs = ConcurrentHashMap.newKeySet();
+    private final Set<CompletableFuture<Void>> graphHandoffs = ConcurrentHashMap.newKeySet();
+    private volatile int submittedTasks;
+    private volatile long rejectedTasks;
+    private volatile long cancelledTasks;
+    private boolean dispatchScheduled;
+    private ScheduledFuture<?> wakeup;
 
     public XdsServiceDiscovery(ApplicationModel applicationModel, URL registryURL) {
         this(applicationModel, registryURL, null);
@@ -97,25 +116,29 @@ public final class XdsServiceDiscovery extends AbstractServiceDiscovery {
         ttlMillis = registryURL.getParameter("xds.metadata.ttl", 60_000L);
         refreshMillis = registryURL.getParameter("xds.metadata.refresh", 30_000L);
         maxEndpoints = registryURL.getParameter("xds.metadata.max-endpoints", 2048);
-        int concurrency = registryURL.getParameter("xds.metadata.concurrency", 4);
+        concurrency = registryURL.getParameter("xds.metadata.concurrency", 4);
+        XdsRuntimePool.Lease acquiredRuntime = null;
         try {
-            runtime = XdsRuntimePool.acquire(bootstrap);
+            acquiredRuntime = XdsRuntimePool.acquire(bootstrap);
+            loadStatsLease = acquiredRuntime.getClient().getLoadStats().acquireScope(applicationModel);
+            runtime = acquiredRuntime;
         } catch (RuntimeException error) {
+            if (acquiredRuntime != null) acquiredRuntime.close();
             refreshCacheFuture.cancel(true);
             metaCacheManager.destroy();
             throw error;
         }
-        state = Executors.newSingleThreadScheduledExecutor(task -> daemon(task, "dubbo-xds-discovery"));
+        state = new ScheduledThreadPoolExecutor(1, task -> daemon(task, "dubbo-xds-discovery"));
+        state.setRemoveOnCancelPolicy(true);
         workers = new ThreadPoolExecutor(
                 concurrency,
                 concurrency,
                 0,
                 TimeUnit.MILLISECONDS,
-                new ArrayBlockingQueue<>(256),
+                new ArrayBlockingQueue<>(concurrency),
                 task -> daemon(task, "dubbo-xds-metadata"));
         this.metadataFetcher =
                 metadataFetcher == null ? new PointToPointMetadataFetcher(applicationModel) : metadataFetcher;
-        state.scheduleWithFixedDelay(this::refresh, 500, 500, TimeUnit.MILLISECONDS);
         certificateWatch = runtime.getSecurity()
                 .watchCertificates(() -> execute(() -> {
                     for (Binding binding : bindings.values()) {
@@ -234,6 +257,7 @@ public final class XdsServiceDiscovery extends AbstractServiceDiscovery {
                 close(bindings.remove(key));
             }
         }
+        requestDispatch();
     }
 
     private void start(Binding binding) {
@@ -244,8 +268,11 @@ public final class XdsServiceDiscovery extends AbstractServiceDiscovery {
                 runtime.getClient(),
                 bootstrap,
                 binding.target,
-                snapshot -> execute(() -> update(binding, snapshot)),
-                error -> binding.lastError = error.getClass().getSimpleName());
+                snapshot -> dispatchGraph(() -> update(binding, snapshot)),
+                error -> binding.lastError = error.getClass().getSimpleName(),
+                loadStatsLease.getStats());
+        diagnosticGraphs.add(binding.graph);
+        schedulingTargets.addLast(binding);
     }
 
     private MetadataContext metadataContext(Binding binding, DiscoveryTarget target) {
@@ -257,14 +284,16 @@ public final class XdsServiceDiscovery extends AbstractServiceDiscovery {
                 runtime.getClient(),
                 bootstrap,
                 target,
-                snapshot -> execute(() -> {
+                snapshot -> dispatchGraph(() -> {
                     if (bindings.get(binding.target.toString()) != binding
                             || binding.metadataContexts.get(target) != context
                             || isDestroy()) return;
                     context.snapshot = snapshot;
                     if (binding.snapshot != null) update(binding, binding.snapshot);
                 }),
-                error -> binding.lastError = "MetadataGraph" + error.getClass().getSimpleName());
+                error -> binding.lastError = "MetadataGraph" + error.getClass().getSimpleName(),
+                loadStatsLease.getStats());
+        diagnosticGraphs.add(context.graph);
         return context;
     }
 
@@ -303,8 +332,9 @@ public final class XdsServiceDiscovery extends AbstractServiceDiscovery {
             }
         }
         for (DiscoveryTarget target : new ArrayList<>(binding.metadataContexts.keySet())) {
-            if (!requiredMetadata.contains(target))
-                binding.metadataContexts.remove(target).graph.close();
+            if (!requiredMetadata.contains(target)) {
+                closeGraph(binding.metadataContexts.remove(target).graph);
+            }
         }
         desired.forEach((identity, endpoint) -> {
             DiscoveryTarget destination =
@@ -329,9 +359,7 @@ public final class XdsServiceDiscovery extends AbstractServiceDiscovery {
                     || (old.metadataEndpoint == null
                             ? metadata.get(identity) != null
                             : !old.metadataEndpoint.hasSameMetadataContext(metadata.get(identity)))) {
-                if (old.task != null) {
-                    old.task.cancel(true);
-                }
+                cancel(old);
                 binding.entries.remove(identity);
             }
         }
@@ -340,7 +368,6 @@ public final class XdsServiceDiscovery extends AbstractServiceDiscovery {
             if (entry == null && binding.entries.size() < maxEndpoints) {
                 entry = new Entry(item.getValue(), metadata.get(item.getKey()), options.get(item.getKey()));
                 binding.entries.put(item.getKey(), entry);
-                fetch(binding, entry);
             } else if (entry != null) {
                 entry.endpoint = item.getValue();
                 entry.metadataEndpoint = metadata.get(item.getKey());
@@ -349,6 +376,7 @@ public final class XdsServiceDiscovery extends AbstractServiceDiscovery {
             }
         }
         publish(binding);
+        requestDispatch();
     }
 
     private Map<String, XdsEndpoint> addresses(Snapshot snapshot, Supplier<Snapshot> current) {
@@ -368,7 +396,7 @@ public final class XdsServiceDiscovery extends AbstractServiceDiscovery {
                     if ((endpoint.getHealthStatus() != HealthStatus.UNKNOWN
                                     && endpoint.getHealthStatus() != HealthStatus.HEALTHY)
                             || (!("tri".equals(snapshot.getTarget().getProtocol())
-                                            && cluster.getLbPolicy() == Cluster.LbPolicy.LEAST_REQUEST)
+                                            && XdsLoadBalance.ignoresEndpointWeights(cluster))
                                     && endpoint.hasLoadBalancingWeight()
                                     && endpoint.getLoadBalancingWeight().getValue() == 0)) {
                         continue;
@@ -382,29 +410,55 @@ public final class XdsServiceDiscovery extends AbstractServiceDiscovery {
         return desired;
     }
 
+    private void requestDispatch() {
+        if (dispatchScheduled || isDestroy()) return;
+        dispatchScheduled = true;
+        execute(() -> {
+            dispatchScheduled = false;
+            refresh();
+        });
+    }
+
     private void fetch(Binding binding, Entry entry) {
-        if (entry.task != null || entry.metadataEndpoint == null || isDestroy()) {
-            return;
-        }
-        XdsEndpoint endpoint = entry.endpoint;
-        XdsEndpoint metadataEndpoint = entry.metadataEndpoint;
+        MetadataTask task = new MetadataTask(binding, entry);
+        entry.task = task;
+        submittedTasks++;
         try {
-            entry.task = workers.submit(() -> {
-                MetadataInfo metadata = null;
-                Throwable failure = null;
-                try {
-                    metadata = metadataFetcher.fetch(endpoint, metadataEndpoint, entry.options);
-                } catch (Exception error) {
-                    failure = error;
-                }
-                MetadataInfo value = metadata;
-                Throwable error = failure;
-                execute(() -> complete(binding, entry, value, error));
-            });
+            workers.execute(task);
         } catch (RejectedExecutionException rejected) {
-            entry.nextAttempt = System.currentTimeMillis() + 1000;
+            entry.task = null;
+            release(task);
+            rejectedTasks++;
+            entry.nextAttempt = System.currentTimeMillis()
+                    + retryDelay(1, ThreadLocalRandom.current().nextDouble());
             binding.lastError = "MetadataQueueFull";
         }
+    }
+
+    private void release(MetadataTask task) {
+        if (!task.released) {
+            task.released = true;
+            submittedTasks--;
+        }
+    }
+
+    private void cancel(Entry entry) {
+        MetadataTask task = entry.task;
+        if (task == null) return;
+        entry.task = null;
+        if (task.cancel(true)) cancelledTasks++;
+        // FutureTask.cancel alone leaves a tombstone in ThreadPoolExecutor's queue.
+        // A running, interruption-ignoring task retains admission until its run() actually exits.
+        if (workers.remove(task)) release(task);
+    }
+
+    private void finished(MetadataTask task) {
+        release(task);
+        if (task.result.invoked) {
+            if (task.isCancelled() || task.entry.task != task) discardedMetadataResults.incrementAndGet();
+            else complete(task.binding, task.entry, task.result.metadata, task.result.failure);
+        }
+        requestDispatch();
     }
 
     private void complete(Binding binding, Entry entry, MetadataInfo metadata, Throwable failure) {
@@ -422,7 +476,11 @@ public final class XdsServiceDiscovery extends AbstractServiceDiscovery {
             entry.failureCauses = Collections.emptyList();
             entry.metadata = metadata;
             entry.expires = now + ttlMillis;
-            entry.nextAttempt = now + refreshMillis;
+            entry.nextAttempt = now
+                    + refreshDelay(
+                            ttlMillis,
+                            refreshMillis,
+                            ThreadLocalRandom.current().nextDouble());
             entry.failures = 0;
             if (binding.entries.values().stream().allMatch(item -> item.metadataEndpoint != null)) {
                 binding.lastError = null;
@@ -434,7 +492,8 @@ public final class XdsServiceDiscovery extends AbstractServiceDiscovery {
                     : TriRpcStatus.getStatus(failure).code.name();
             entry.failureCauses = failureCauses(failure);
             entry.failures = Math.min(entry.failures + 1, 5);
-            entry.nextAttempt = now + Math.min(30_000, 1000L << (entry.failures - 1));
+            entry.nextAttempt =
+                    now + retryDelay(entry.failures, ThreadLocalRandom.current().nextDouble());
             binding.lastError =
                     failure == null ? "EmptyMetadata" : failure.getClass().getSimpleName();
         }
@@ -442,25 +501,69 @@ public final class XdsServiceDiscovery extends AbstractServiceDiscovery {
     }
 
     private void refresh() {
-        if (isDestroy()) {
-            return;
-        }
+        if (isDestroy()) return;
+        if (wakeup != null) wakeup.cancel(false);
         long now = System.currentTimeMillis();
-        for (Binding binding : bindings.values()) {
+        for (Binding binding : schedulingTargets) {
             boolean expired = false;
             for (Entry entry : binding.entries.values()) {
                 if (entry.metadata != null && now >= entry.expires) {
                     entry.metadata = null;
                     expired = true;
                 }
-                if (now >= entry.nextAttempt) {
-                    fetch(binding, entry);
+            }
+            if (expired) publish(binding);
+        }
+        // No speculative backlog: at most concurrency tasks are admitted, including
+        // cancelled calls that have not stopped. Each target gets one turn per round.
+        int idleTargets = 0;
+        int attempts = 0;
+        while (submittedTasks < concurrency && attempts < concurrency && idleTargets < schedulingTargets.size()) {
+            Binding binding = schedulingTargets.removeFirst();
+            schedulingTargets.addLast(binding);
+            Entry ready = null;
+            for (Entry entry : binding.entries.values()) {
+                if (entry.task == null && entry.metadataEndpoint != null && now >= entry.nextAttempt) {
+                    ready = entry;
+                    break;
                 }
             }
-            if (expired) {
-                publish(binding);
+            if (ready == null) {
+                idleTargets++;
+            } else {
+                idleTargets = 0;
+                // Rotate endpoints too, so retries cannot indefinitely overtake unseen endpoints.
+                String identity = ready.endpoint.identity();
+                binding.entries.remove(identity);
+                binding.entries.put(identity, ready);
+                attempts++;
+                fetch(binding, ready);
             }
         }
+        long next = Long.MAX_VALUE;
+        for (Binding binding : schedulingTargets) {
+            for (Entry entry : binding.entries.values()) {
+                if (entry.metadata != null) next = Math.min(next, entry.expires);
+                if (entry.task == null && entry.metadataEndpoint != null && entry.nextAttempt > now)
+                    next = Math.min(next, entry.nextAttempt);
+            }
+        }
+        // Due work at full capacity waits for a completion, not a zero-delay polling loop.
+        wakeup = next == Long.MAX_VALUE
+                ? null
+                : state.schedule(this::refresh, Math.max(0, next - System.currentTimeMillis()), TimeUnit.MILLISECONDS);
+    }
+
+    /** Early-only 20% jitter, with a TTL safety margin even when refresh equals TTL. */
+    static long refreshDelay(long ttl, long refresh, double sample) {
+        long latest = Math.min(refresh, ttl - Math.max(1, ttl / 10));
+        return Math.min(latest, (long) (latest * (0.8 + 0.2 * sample)));
+    }
+
+    /** Exponential retry delay with +/-20% jitter and a hard 30-second upper bound. */
+    static long retryDelay(int failures, double sample) {
+        long base = Math.min(30_000, 1000L << (Math.min(Math.max(failures, 1), 5) - 1));
+        return Math.min(30_000, (long) (base * (0.8 + 0.4 * sample)));
     }
 
     private void publish(Binding binding) {
@@ -483,6 +586,28 @@ public final class XdsServiceDiscovery extends AbstractServiceDiscovery {
         }
     }
 
+    private void dispatchGraph(Runnable update) {
+        CompletableFuture<Void> accepted = new CompletableFuture<>();
+        graphHandoffs.add(accepted);
+        try {
+            if (isDestroy()) return;
+            runtime.getClient().trackDiscoveryHandoff(accepted);
+            state.execute(() -> {
+                // Acknowledge dequeue before doing work that could depend on later ADS responses.
+                graphHandoffs.remove(accepted);
+                accepted.complete(null);
+                if (!isDestroy()) update.run();
+            });
+        } catch (RejectedExecutionException shutdown) {
+            if (!isDestroy()) throw shutdown;
+        } finally {
+            if (isDestroy() || state.isShutdown()) {
+                graphHandoffs.remove(accepted);
+                accepted.complete(null);
+            }
+        }
+    }
+
     private void execute(Runnable task) {
         if (!isDestroy()) {
             try {
@@ -500,9 +625,43 @@ public final class XdsServiceDiscovery extends AbstractServiceDiscovery {
         return Collections.unmodifiableSet(new LinkedHashSet<>(bindings.keySet()));
     }
 
+    /** Connection state of the existing runtime; inspection never acquires another ADS lease. */
+    public String inspectConnectionState() {
+        return isDestroy() ? "CLOSED" : runtime.getClient().getConnectionState();
+    }
+
+    /** Shared session counters contain no target names. Handoff count is local to this discovery. */
+    public Map<String, Long> inspectAdsFlowControl() {
+        if (isDestroy()) return Collections.emptyMap();
+        Map<String, Long> status = new LinkedHashMap<>(runtime.getClient().inspectAdsFlowControl());
+        status.put("pendingDiscoveryUpdates", (long) graphHandoffs.size());
+        return Collections.unmodifiableMap(status);
+    }
+
+    /** Only this discovery's subscriptions; sharing ADS must not expose another application's topology. */
+    public Map<String, XdsClient.ResourceMetadata> inspectResources() {
+        if (isDestroy()) return Collections.emptyMap();
+        Map<String, XdsClient.ResourceMetadata> all = runtime.getClient().getResourceMetadata();
+        Map<String, XdsClient.ResourceMetadata> scoped = new LinkedHashMap<>();
+        for (XdsResourceGraph graph : diagnosticGraphs) {
+            for (String name : graph.inspectResourceNames()) {
+                XdsClient.ResourceMetadata metadata = all.get(name);
+                if (metadata != null) scoped.put(name, metadata);
+            }
+        }
+        return Collections.unmodifiableMap(scoped);
+    }
+
     /** LRS states use bootstrap server indexes and never expose channel credentials or addresses. */
     public Map<String, String> inspectLoadReporting() {
         return isDestroy() ? Collections.emptyMap() : runtime.getClient().getLoadReportingStates();
+    }
+
+    /** LRS backlog is shared by this runtime, just like the reporting streams. */
+    public Map<String, Long> inspectLoadReportBacklog() {
+        return isDestroy()
+                ? Collections.emptyMap()
+                : runtime.getClient().getLoadStats().getReports().inspectBacklog();
     }
 
     /** Shared certificate state excludes bootstrap configuration and never initiates file loading. */
@@ -510,43 +669,140 @@ public final class XdsServiceDiscovery extends AbstractServiceDiscovery {
         return isDestroy() ? Collections.emptyMap() : runtime.getSecurity().inspectCertificateProviders();
     }
 
-    /** Shared workload totals include business and metadata attempts across all references and registries. */
+    /** Opaque identity used to avoid double-counting a shared accounting view in one application. */
+    public Object getLoadStatsIdentity() {
+        return loadStatsLease.getStats();
+    }
+
+    /** Application totals include business and metadata attempts across its references and registries. */
     public List<XdsLoadStats.Snapshot> inspectLoadStats() {
-        return isDestroy()
-                ? Collections.emptyList()
-                : runtime.getClient().getLoadStats().snapshot();
+        return isDestroy() ? Collections.emptyList() : loadStatsLease.getStats().snapshot();
     }
 
     /** A serialized diagnostic snapshot; it excludes bootstrap contents, credentials and metadata payloads. */
     public CompletableFuture<Map<String, TargetStatus>> inspectTargets() {
-        if (isDestroy()) {
-            return CompletableFuture.completedFuture(Collections.emptyMap());
+        return inspection(
+                () -> {
+                    Map<String, TargetStatus> statuses = new LinkedHashMap<>();
+                    bindings.forEach((name, binding) -> statuses.put(
+                            name,
+                            new TargetStatus(
+                                    binding.entries.size(),
+                                    binding.instances.size(),
+                                    binding.graph == null ? 0 : binding.graph.getCandidateGeneration(),
+                                    binding.snapshot == null ? 0 : binding.snapshot.getRouteGeneration(),
+                                    binding.graph == null ? null : binding.graph.getWaitingFor(),
+                                    binding.snapshot != null
+                                            && binding.snapshot.isReady()
+                                            && binding.metadataContexts.values().stream()
+                                                    .allMatch(context ->
+                                                            context.snapshot != null && context.snapshot.isReady()),
+                                    binding.lastError,
+                                    binding.metadataSuccesses,
+                                    binding.metadataFailures,
+                                    metadataFailures(binding),
+                                    metadataFailureCauses(binding))));
+                    return Collections.unmodifiableMap(statuses);
+                },
+                Collections::emptyMap);
+    }
+
+    /**
+     * Pull-only executor gauges for metrics. Pending endpoint counts require the serialized
+     * inspectMetadataScheduler query and are intentionally not computed by this view.
+     */
+    public MetadataSchedulerStatus inspectMetadataExecutor() {
+        return new MetadataSchedulerStatus(
+                concurrency,
+                workers.getQueue().size(),
+                workers.getActiveCount(),
+                isDestroy() ? 0 : submittedTasks,
+                0,
+                rejectedTasks,
+                cancelledTasks,
+                Collections.emptyMap());
+    }
+
+    /**
+     * State-serialized admission diagnostics. Pending endpoints are due, fetchable entries without
+     * a submitted task; backoff and unavailable addresses are excluded. Executor gauges are live,
+     * not an atomic pair. Closed snapshots retain totals and executor gauges, not pending state.
+     */
+    public CompletableFuture<MetadataSchedulerStatus> inspectMetadataScheduler() {
+        return inspection(
+                () -> {
+                    Map<String, Integer> pending = new LinkedHashMap<>();
+                    long now = System.currentTimeMillis();
+                    int total = 0;
+                    for (Binding binding : schedulingTargets) {
+                        int count = 0;
+                        for (Entry entry : binding.entries.values()) {
+                            if (entry.task == null && entry.metadataEndpoint != null && now >= entry.nextAttempt)
+                                count++;
+                        }
+                        pending.put(binding.target.toString(), count);
+                        total += count;
+                    }
+                    return new MetadataSchedulerStatus(
+                            concurrency,
+                            workers.getQueue().size(),
+                            workers.getActiveCount(),
+                            submittedTasks,
+                            total,
+                            rejectedTasks,
+                            cancelledTasks,
+                            pending);
+                },
+                this::closedSchedulerStatus);
+    }
+
+    /** Bound diagnostic work as well as its response; cancelled queries are removed from the state queue. */
+    private <T> CompletableFuture<T> inspection(Supplier<T> snapshot, Supplier<T> closedSnapshot) {
+        if (isDestroy()) return CompletableFuture.completedFuture(closedSnapshot.get());
+        CompletableFuture<T> result = new CompletableFuture<>();
+        if (!inspectionSlots.tryAcquire()) {
+            result.completeExceptionally(new RejectedExecutionException("xDS diagnostic queue is saturated"));
+            return result;
         }
-        CompletableFuture<Map<String, TargetStatus>> result = new CompletableFuture<>();
+        AtomicReference<ScheduledFuture<?>> task = new AtomicReference<>();
+        inspectionClosers.put(result, () -> result.complete(closedSnapshot.get()));
+        result.whenComplete((value, error) -> {
+            inspectionClosers.remove(result);
+            ScheduledFuture<?> queued = task.get();
+            if (queued != null) queued.cancel(false);
+            inspectionSlots.release();
+        });
         try {
-            state.execute(() -> {
-                Map<String, TargetStatus> statuses = new LinkedHashMap<>();
-                bindings.forEach((name, binding) -> statuses.put(
-                        name,
-                        new TargetStatus(
-                                binding.entries.size(),
-                                binding.instances.size(),
-                                binding.snapshot != null
-                                        && binding.snapshot.isReady()
-                                        && binding.metadataContexts.values().stream()
-                                                .allMatch(context ->
-                                                        context.snapshot != null && context.snapshot.isReady()),
-                                binding.lastError,
-                                binding.metadataSuccesses,
-                                binding.metadataFailures,
-                                metadataFailures(binding),
-                                metadataFailureCauses(binding))));
-                result.complete(Collections.unmodifiableMap(statuses));
-            });
+            task.set(state.schedule(
+                    () -> {
+                        if (result.isDone()) return;
+                        try {
+                            result.complete(isDestroy() ? closedSnapshot.get() : snapshot.get());
+                        } catch (Throwable error) {
+                            result.completeExceptionally(error);
+                        }
+                    },
+                    0,
+                    TimeUnit.NANOSECONDS));
+            // Completion can race scheduling or shutdown before the handle is installed.
+            if (result.isDone()) task.get().cancel(false);
+            else if (isDestroy()) result.complete(closedSnapshot.get());
         } catch (RejectedExecutionException closed) {
-            result.complete(Collections.emptyMap());
+            result.complete(closedSnapshot.get());
         }
         return result;
+    }
+
+    private MetadataSchedulerStatus closedSchedulerStatus() {
+        return new MetadataSchedulerStatus(
+                concurrency,
+                workers.getQueue().size(),
+                workers.getActiveCount(),
+                0,
+                0,
+                rejectedTasks,
+                cancelledTasks,
+                Collections.emptyMap());
     }
 
     public long getDiscardedMetadataResults() {
@@ -590,21 +846,23 @@ public final class XdsServiceDiscovery extends AbstractServiceDiscovery {
         /* Preserve the local metadata lifecycle in the superclass. */
     }
 
-    private static void close(Binding binding) {
+    private void closeGraph(XdsResourceGraph graph) {
+        diagnosticGraphs.remove(graph);
+        graph.close();
+    }
+
+    private void close(Binding binding) {
         if (binding == null) {
             return;
         }
+        schedulingTargets.remove(binding);
         binding.snapshot = null;
         if (binding.graph != null) {
-            binding.graph.close();
+            closeGraph(binding.graph);
         }
-        binding.metadataContexts.values().forEach(context -> context.graph.close());
+        binding.metadataContexts.values().forEach(context -> closeGraph(context.graph));
         binding.metadataContexts.clear();
-        binding.entries.values().forEach(entry -> {
-            if (entry.task != null) {
-                entry.task.cancel(true);
-            }
-        });
+        binding.entries.values().forEach(this::cancel);
         binding.entries.clear();
     }
 
@@ -612,14 +870,21 @@ public final class XdsServiceDiscovery extends AbstractServiceDiscovery {
     protected void doDestroy() throws Exception {
         certificateWatch.close();
         state.shutdownNow();
+        graphHandoffs.forEach(accepted -> accepted.complete(null));
+        graphHandoffs.clear();
         try {
             state.awaitTermination(5, TimeUnit.SECONDS);
         } finally {
-            bindings.values().forEach(XdsServiceDiscovery::close);
+            bindings.values().forEach(this::close);
             bindings.clear();
             instanceListeners.clear();
             workers.shutdownNow();
-            runtime.close();
+            inspectionClosers.values().forEach(Runnable::run);
+            try {
+                loadStatsLease.close();
+            } finally {
+                runtime.close();
+            }
         }
     }
 
@@ -655,6 +920,52 @@ public final class XdsServiceDiscovery extends AbstractServiceDiscovery {
         return Collections.unmodifiableList(causes);
     }
 
+    private final class MetadataTask extends FutureTask<Void> {
+        final Binding binding;
+        final Entry entry;
+        final FetchResult result;
+        boolean released;
+
+        MetadataTask(Binding binding, Entry entry) {
+            this(binding, entry, entry.endpoint, entry.metadataEndpoint, new FetchResult());
+        }
+
+        private MetadataTask(
+                Binding binding, Entry entry, XdsEndpoint endpoint, XdsEndpoint metadataEndpoint, FetchResult result) {
+            super(() -> {
+                result.invoked = true;
+                try {
+                    result.metadata = metadataFetcher.fetch(endpoint, metadataEndpoint, entry.options);
+                } catch (Exception error) {
+                    result.failure = error;
+                }
+                return null;
+            });
+            this.binding = binding;
+            this.entry = entry;
+            this.result = result;
+        }
+
+        @Override
+        public void run() {
+            try {
+                super.run();
+            } finally {
+                // FutureTask.done runs on cancel, before an uncooperative transport has stopped.
+                // Release capacity only here (or after successfully removing a queued task).
+                if (isDestroy()) {
+                    if (result.invoked) discardedMetadataResults.incrementAndGet();
+                } else execute(() -> finished(this));
+            }
+        }
+    }
+
+    private static final class FetchResult {
+        boolean invoked;
+        MetadataInfo metadata;
+        Throwable failure;
+    }
+
     private static final class Binding {
         final DiscoveryTarget target;
         final MetadataEntryConfig config;
@@ -684,7 +995,7 @@ public final class XdsServiceDiscovery extends AbstractServiceDiscovery {
         XdsEndpoint endpoint;
         XdsEndpoint metadataEndpoint;
         MetadataInfo metadata;
-        Future<?> task;
+        MetadataTask task;
         long expires;
         long nextAttempt;
         int failures;
@@ -698,9 +1009,78 @@ public final class XdsServiceDiscovery extends AbstractServiceDiscovery {
         }
     }
 
+    public static final class MetadataSchedulerStatus {
+        private final int concurrencyLimit;
+        private final int queuedTasks;
+        private final int activeTasks;
+        private final int submittedTasks;
+        private final int pendingEndpoints;
+        private final long rejectedTasks;
+        private final long cancelledTasks;
+        private final Map<String, Integer> pendingEndpointsByTarget;
+
+        private MetadataSchedulerStatus(
+                int concurrencyLimit,
+                int queuedTasks,
+                int activeTasks,
+                int submittedTasks,
+                int pendingEndpoints,
+                long rejectedTasks,
+                long cancelledTasks,
+                Map<String, Integer> pending) {
+            this.concurrencyLimit = concurrencyLimit;
+            this.queuedTasks = queuedTasks;
+            this.activeTasks = activeTasks;
+            this.submittedTasks = submittedTasks;
+            this.pendingEndpoints = pendingEndpoints;
+            this.rejectedTasks = rejectedTasks;
+            this.cancelledTasks = cancelledTasks;
+            this.pendingEndpointsByTarget = Collections.unmodifiableMap(new LinkedHashMap<>(pending));
+        }
+
+        public int getConcurrencyLimit() {
+            return concurrencyLimit;
+        }
+
+        public int getQueuedTasks() {
+            return queuedTasks;
+        }
+
+        /** Includes cancelled calls until the worker actually stops. */
+        public int getActiveTasks() {
+            return activeTasks;
+        }
+
+        /** Admitted tasks awaiting actual worker exit and state completion; never above the limit. */
+        public int getSubmittedTasks() {
+            return submittedTasks;
+        }
+
+        public int getPendingEndpoints() {
+            return pendingEndpoints;
+        }
+
+        public Map<String, Integer> getPendingEndpointsByTarget() {
+            return pendingEndpointsByTarget;
+        }
+
+        /** Cumulative executor submission rejections, not endpoints deferred by admission control. */
+        public long getRejectedTasks() {
+            return rejectedTasks;
+        }
+
+        /** Cumulative successful FutureTask cancellations, including removed queued tasks. */
+        public long getCancelledTasks() {
+            return cancelledTasks;
+        }
+    }
+
     public static final class TargetStatus {
         private final int discoveredEndpoints;
         private final int availableInstances;
+        private final long candidateGeneration;
+        private final long routeGeneration;
+        private final String waitingFor;
         private final boolean graphReady;
         private final String lastError;
         private final long metadataSuccesses;
@@ -711,6 +1091,9 @@ public final class XdsServiceDiscovery extends AbstractServiceDiscovery {
         TargetStatus(
                 int discoveredEndpoints,
                 int availableInstances,
+                long candidateGeneration,
+                long routeGeneration,
+                String waitingFor,
                 boolean graphReady,
                 String lastError,
                 long metadataSuccesses,
@@ -719,12 +1102,27 @@ public final class XdsServiceDiscovery extends AbstractServiceDiscovery {
                 Map<String, List<String>> metadataFailureCauses) {
             this.discoveredEndpoints = discoveredEndpoints;
             this.availableInstances = availableInstances;
+            this.candidateGeneration = candidateGeneration;
+            this.routeGeneration = routeGeneration;
+            this.waitingFor = waitingFor;
             this.graphReady = graphReady;
             this.lastError = lastError;
             this.metadataSuccesses = metadataSuccesses;
             this.metadataFailures = metadataFailures;
             this.metadataFailureStatuses = metadataFailureStatuses;
             this.metadataFailureCauses = metadataFailureCauses;
+        }
+
+        public long getCandidateGeneration() {
+            return candidateGeneration;
+        }
+
+        public long getRouteGeneration() {
+            return routeGeneration;
+        }
+
+        public String getWaitingFor() {
+            return waitingFor;
         }
 
         public long getMetadataSuccesses() {

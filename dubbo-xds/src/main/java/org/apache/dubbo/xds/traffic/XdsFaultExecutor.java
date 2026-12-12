@@ -18,7 +18,6 @@ package org.apache.dubbo.xds.traffic;
 
 import org.apache.dubbo.common.URL;
 import org.apache.dubbo.common.stream.StreamObserver;
-import org.apache.dubbo.common.utils.NamedThreadFactory;
 import org.apache.dubbo.rpc.AppResponse;
 import org.apache.dubbo.rpc.AsyncRpcResult;
 import org.apache.dubbo.rpc.CancellationContext;
@@ -33,6 +32,7 @@ import org.apache.dubbo.rpc.TriRpcStatus;
 import org.apache.dubbo.rpc.model.MethodDescriptor.RpcType;
 import org.apache.dubbo.rpc.protocol.dubbo.FutureAdapter;
 import org.apache.dubbo.rpc.protocol.tri.TripleInvoker;
+import org.apache.dubbo.rpc.protocol.tri.TripleRequestPacker;
 import org.apache.dubbo.rpc.support.RpcUtils;
 import org.apache.dubbo.xds.traffic.XdsFaultPolicy.Decision;
 
@@ -41,18 +41,13 @@ import java.util.HashMap;
 import java.util.Iterator;
 import java.util.Map;
 import java.util.Set;
-import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.FutureTask;
-import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledFuture;
-import java.util.concurrent.ScheduledThreadPoolExecutor;
-import java.util.concurrent.Semaphore;
-import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Function;
@@ -60,21 +55,26 @@ import java.util.function.Function;
 /** Bounded fault and endpoint-readiness gate. No timer thread runs application callbacks. */
 public final class XdsFaultExecutor implements AutoCloseable {
     static final String RESUME_ATTRIBUTE = "dubbo.xds.fault-resume";
-    private final ScheduledThreadPoolExecutor timer =
-            new ScheduledThreadPoolExecutor(1, new NamedThreadFactory("dubbo-xds-fault-timer", true));
-    private final ThreadPoolExecutor workers = new ThreadPoolExecutor(
-            2,
-            4,
-            30,
-            TimeUnit.SECONDS,
-            new ArrayBlockingQueue<>(1024),
-            new NamedThreadFactory("dubbo-xds-fault", true));
-    private final Semaphore slots = new Semaphore(1024);
+    private final XdsExecutionPool.Lease resources;
+    private final boolean ownsLease;
     private final Set<Call> calls = ConcurrentHashMap.newKeySet();
     private volatile boolean closed;
 
     public XdsFaultExecutor() {
-        timer.setRemoveOnCancelPolicy(true);
+        this(XdsExecutionPool.acquire(), true);
+    }
+
+    XdsFaultExecutor(XdsExecutionPool.Lease resources) {
+        this(resources, false);
+    }
+
+    private XdsFaultExecutor(XdsExecutionPool.Lease resources, boolean ownsLease) {
+        this.resources = resources;
+        this.ownsLease = ownsLease;
+    }
+
+    public XdsExecutionPool.Snapshot snapshot() {
+        return resources.snapshot();
     }
 
     public Result invoke(
@@ -83,31 +83,24 @@ public final class XdsFaultExecutor implements AutoCloseable {
             Collection<XdsFaultPolicy> policies,
             Map<String, String> headers,
             Function<RpcInvocation, Result> action) {
-        if (closed || !slots.tryAcquire())
-            throw TriRpcStatus.fromCode(TriRpcStatus.Code.RESOURCE_EXHAUSTED)
-                    .withDescription("Native xDS fault executor is closed or saturated")
-                    .asException();
-        if (invocation instanceof RpcInvocation) {
-            ((RpcInvocation) invocation).setInvokeMode(RpcUtils.getInvokeMode(url, invocation));
-        }
         Call call;
-        try {
-            call = new Call(url, invocation, policies, headers, action);
-        } catch (RuntimeException | Error error) {
-            slots.release();
-            throw error;
-        }
         synchronized (this) {
-            if (closed) {
-                slots.release();
+            if (closed)
                 throw TriRpcStatus.CANCELLED
                         .withDescription("Native xDS fault executor has been closed")
                         .asException();
+            XdsExecutionPool.Permit permit = resources.admit();
+            try {
+                if (invocation instanceof RpcInvocation)
+                    ((RpcInvocation) invocation).setInvokeMode(RpcUtils.getInvokeMode(url, invocation));
+                call = new Call(url, invocation, policies, headers, action, permit);
+                calls.add(call);
+            } catch (RuntimeException | Error error) {
+                permit.close();
+                throw error;
             }
-            calls.add(call);
         }
         try {
-            call.prepare();
             call.attachLifecycle();
             call.start();
         } catch (Throwable error) {
@@ -144,20 +137,15 @@ public final class XdsFaultExecutor implements AutoCloseable {
         synchronized (this) {
             closed = true;
         }
-        calls.forEach(call -> call.fail(TriRpcStatus.CANCELLED.withDescription("Native xDS reference destroyed")));
-        timer.shutdownNow();
-        shutdownIfIdle();
-    }
-
-    private synchronized void shutdownIfIdle() {
-        // A call may still be inside beforeStart or delivering its terminal callback.
-        // Keep the bounded workers alive until every registered call has released its slot.
-        if (closed && calls.isEmpty()) workers.shutdown();
+        calls.forEach(Call::closeReference);
+        if (ownsLease) resources.close();
     }
 
     private final class Call extends CompletableFuture<AppResponse> {
         private final AtomicBoolean finished = new AtomicBoolean();
+        private final CancellationContext dispatchCancellation = new CancellationContext();
         private final AtomicBoolean released = new AtomicBoolean();
+        private final XdsExecutionPool.Permit permit;
         private final RpcInvocation invocation;
         private final RpcType type;
         private final TimeoutCountDown deadline;
@@ -166,20 +154,23 @@ public final class XdsFaultExecutor implements AutoCloseable {
         private final Function<RpcInvocation, Result> action;
         private final CancellationContext lifecycle;
         private final XdsDeferredStream stream;
+        private XdsBufferBudget.Reservation initialRequest;
         private Decision decision;
         private ScheduledFuture<?> expiry;
         private ScheduledFuture<?> delayed;
         private FutureTask<Void> queued;
         private CompletableFuture<AppResponse> active;
-        private boolean prepared;
-        private TriRpcStatus pendingFailure;
+        private int dispatching;
+        private volatile boolean succeeded;
 
         Call(
                 URL url,
                 Invocation original,
                 Collection<XdsFaultPolicy> policies,
                 Map<String, String> headers,
-                Function<RpcInvocation, Result> action) {
+                Function<RpcInvocation, Result> action,
+                XdsExecutionPool.Permit permit) {
+            this.permit = permit;
             this.policies = policies.iterator();
             this.headers = headers;
             this.action = action;
@@ -199,6 +190,7 @@ public final class XdsFaultExecutor implements AutoCloseable {
                     InvokeMode.ASYNC);
             if (original instanceof RpcInvocation) invocation.setReturnType(((RpcInvocation) original).getReturnType());
             invocation.put(RESUME_ATTRIBUTE, Boolean.TRUE);
+            invocation.put(CancellationContext.DISPATCH_ATTRIBUTE, dispatchCancellation);
             if (type == RpcType.UNARY) {
                 lifecycle = null;
                 stream = null;
@@ -206,24 +198,49 @@ public final class XdsFaultExecutor implements AutoCloseable {
                 lifecycle = (CancellationContext) original.get(TripleInvoker.STREAM_CANCELLATION_ATTRIBUTE);
                 if (lifecycle == null) throw new IllegalArgumentException("Fault streaming call has no lifecycle");
                 Object[] args = invocation.getArguments();
-                stream = new XdsDeferredStream((StreamObserver<?>) args[args.length - 1], lifecycle);
+                XdsBufferBudget.Call budget = (XdsBufferBudget.Call) original.get(XdsBufferBudget.ATTRIBUTE);
+                if (budget == null) budget = resources.buffers.newCall();
+                invocation.put(XdsBufferBudget.ATTRIBUTE, budget);
+                stream = new XdsDeferredStream(
+                        (StreamObserver<?>) args[args.length - 1],
+                        lifecycle,
+                        () -> TripleRequestPacker.create(url, TripleInvoker.resolveMethodDescriptor(url, invocation)),
+                        budget,
+                        permit);
                 args[args.length - 1] = stream;
             }
-            prepared = stream == null;
         }
 
-        void prepare() {
-            if (stream == null) return;
+        private void initialize() {
             try {
-                stream.prepare();
-            } finally {
-                TriRpcStatus pending;
-                synchronized (this) {
-                    prepared = true;
-                    pending = pendingFailure;
-                    pendingFailure = null;
+                if (finished.get()) return;
+                if (stream != null) {
+                    stream.prepare();
+                    if (finished.get()) return;
+                    Object[] args = invocation.getArguments();
+                    if (type == RpcType.SERVER_STREAM && args.length == 2) {
+                        // Registered, cancellable and timed before entering any codec. No call/gate lock here.
+                        XdsBufferBudget.Reservation encoded = stream.encodeInitial(args[0], finished::get);
+                        synchronized (this) {
+                            if (finished.get()) {
+                                encoded.close();
+                                args[0] = null;
+                                return;
+                            }
+                            initialRequest = encoded;
+                            args[0] = encoded.encoded();
+                        }
+                    }
                 }
-                if (pending != null) fail(pending);
+                step();
+            } catch (Throwable error) {
+                fail(error);
+            } finally {
+                synchronized (this) {
+                    if (finished.get() && type == RpcType.SERVER_STREAM && initialRequest == null)
+                        invocation.getArguments()[0] = null;
+                }
+                clearContexts();
             }
         }
 
@@ -235,29 +252,38 @@ public final class XdsFaultExecutor implements AutoCloseable {
                                 lifecycle.getCancellationCause() == null
                                         ? TriRpcStatus.CANCELLED
                                         : TriRpcStatus.getStatus(lifecycle.getCancellationCause()));
+                    synchronized (this) {
+                        // Success may race with cancellation; inspect both states under the call lock.
+                        if (succeeded && !released.get()) {
+                            permit.execute(() -> {
+                                try {
+                                    if (lifecycle.getCancellationCause() != null)
+                                        stream.onError(lifecycle.getCancellationCause());
+                                } finally {
+                                    release();
+                                }
+                            });
+                        }
+                    }
                 });
         }
 
         synchronized void start() {
             if (finished.get()) return;
-            expiry = timer.schedule(
+            expiry = permit.schedule(
                     () -> fail(TriRpcStatus.DEADLINE_EXCEEDED.withDescription(
                             "Call deadline exceeded during xDS readiness or fault wait")),
                     Math.max(0, deadline.timeRemaining(TimeUnit.NANOSECONDS)),
                     TimeUnit.NANOSECONDS);
-            enqueue(this::step);
+            enqueue(this::initialize);
         }
 
         private synchronized void enqueue(Runnable task) {
             if (finished.get()) return;
-            queued = new FutureTask<>(() -> {
-                task.run();
-                return null;
-            });
             try {
-                workers.execute(queued);
-            } catch (RejectedExecutionException error) {
-                fail(TriRpcStatus.UNAVAILABLE.withCause(error));
+                queued = permit.execute(task);
+            } catch (RuntimeException error) {
+                fail(error);
             }
         }
 
@@ -273,7 +299,7 @@ public final class XdsFaultExecutor implements AutoCloseable {
                         decision = policies.next().decide(headers);
                         if (decision.isInjected()) {
                             if (decision.getDelayNanos() > 0) {
-                                delayed = timer.schedule(
+                                delayed = permit.schedule(
                                         () -> enqueue(this::afterDelay),
                                         decision.getDelayNanos(),
                                         TimeUnit.NANOSECONDS);
@@ -312,18 +338,21 @@ public final class XdsFaultExecutor implements AutoCloseable {
         }
 
         private void dispatch() {
+            boolean entered = false;
             try {
                 synchronized (this) {
                     if (finished.get() || deadline.isExpired()) {
                         if (!finished.get()) fail(TriRpcStatus.DEADLINE_EXCEEDED);
                         return;
                     }
+                    dispatching++;
+                    entered = true;
                 }
                 Result result = action.apply(invocation);
                 if (result == null) {
                     synchronized (this) {
                         if (!finished.get())
-                            delayed = timer.schedule(() -> enqueue(this::dispatch), 25, TimeUnit.MILLISECONDS);
+                            delayed = permit.schedule(() -> enqueue(this::dispatch), 25, TimeUnit.MILLISECONDS);
                     }
                     return;
                 }
@@ -337,15 +366,19 @@ public final class XdsFaultExecutor implements AutoCloseable {
                     }
                     active = source;
                 }
-                source.whenComplete((response, error) -> {
+                source.whenComplete((response, error) -> enqueue(() -> {
                     if (error != null || (stream != null && response != null && response.hasException())) {
                         Throwable cause = error == null ? response.getException() : error;
                         fail(cause);
                     } else success(response);
-                });
+                }));
             } catch (Throwable error) {
                 fail(error);
             } finally {
+                synchronized (this) {
+                    if (entered) dispatching--;
+                    releaseInitialIfIdle();
+                }
                 RpcContext.removeCancellationContext();
                 RpcContext.removeContext();
                 FutureContext.getContext().setCompatibleFuture(null);
@@ -353,10 +386,22 @@ public final class XdsFaultExecutor implements AutoCloseable {
             }
         }
 
-        private synchronized void success(AppResponse response) {
-            if (!finished.compareAndSet(false, true)) return;
-            cleanup(false);
-            release();
+        private void releaseInitialIfIdle() {
+            if (dispatching == 0 && finished.get() && initialRequest != null) {
+                initialRequest.close();
+                initialRequest = null;
+                invocation.getArguments()[0] = null;
+            }
+        }
+
+        private void success(AppResponse response) {
+            synchronized (this) {
+                if (!finished.compareAndSet(false, true)) return;
+                succeeded = true;
+                cleanup();
+                active = null;
+                if (stream == null) release();
+            }
             complete(response);
         }
 
@@ -371,20 +416,23 @@ public final class XdsFaultExecutor implements AutoCloseable {
 
         private void fail(TriRpcStatus status, Throwable cause) {
             Decision faultPermit;
+            CompletableFuture<AppResponse> source;
             synchronized (this) {
-                if (!prepared) {
-                    if (pendingFailure == null) pendingFailure = status;
-                    lifecycle.cancel(status.code == TriRpcStatus.Code.OK ? null : status.asException());
-                    return;
-                }
                 if (!finished.compareAndSet(false, true)) return;
                 faultPermit = decision;
                 decision = null;
-                cleanup(true);
+                source = active;
+                active = null;
+                cleanup();
             }
-            if (lifecycle != null) lifecycle.cancel(status.code == TriRpcStatus.Code.OK ? null : status.asException());
+            // Claim the terminal state before waking a blocked filter. Both dispatch workers may
+            // be waiting for slots, so cancellation cannot depend on a queued completion.
+            if (status.code == TriRpcStatus.Code.CANCELLED) dispatchCancellation.cancel(status.asException());
+            if (stream != null) stream.discardPending();
             Runnable notification = () -> {
                 try {
+                    // Future cancellation can run user completion handlers; never do it on the timer.
+                    if (source != null) source.cancel(false);
                     if (stream == null) {
                         TriRpcStatus failure = status.code == TriRpcStatus.Code.OK
                                 ? TriRpcStatus.INTERNAL.withDescription(
@@ -408,19 +456,18 @@ public final class XdsFaultExecutor implements AutoCloseable {
                     clearContexts();
                 }
             };
-            // The slot bounds the number of dispatch tasks and terminal notifications together.
-            // Registered calls prevent worker shutdown, including the beforeStart/close race.
-            workers.execute(notification);
+            // Admission reserves terminal capacity; retain the permit until callbacks and work exit.
+            permit.execute(notification);
         }
 
-        private void cleanup(boolean cancelActive) {
+        private void cleanup() {
+            permit.cancelPending();
+            releaseInitialIfIdle();
             if (expiry != null) expiry.cancel(false);
             if (delayed != null) delayed.cancel(false);
             if (queued != null) {
                 queued.cancel(false);
-                workers.remove(queued);
             }
-            if (cancelActive && active != null) active.cancel(false);
             if (decision != null) {
                 decision.close();
                 decision = null;
@@ -430,8 +477,27 @@ public final class XdsFaultExecutor implements AutoCloseable {
         private void release() {
             if (released.compareAndSet(false, true)) {
                 calls.remove(this);
-                slots.release();
-                shutdownIfIdle();
+                permit.close();
+            }
+        }
+
+        private void closeReference() {
+            if (stream != null && succeeded) {
+                synchronized (this) {
+                    if (released.get()) return;
+                    permit.execute(() -> {
+                        try {
+                            stream.onError(TriRpcStatus.CANCELLED
+                                    .withDescription("Native xDS reference destroyed")
+                                    .asException());
+                        } finally {
+                            release();
+                            clearContexts();
+                        }
+                    });
+                }
+            } else {
+                fail(TriRpcStatus.CANCELLED.withDescription("Native xDS reference destroyed"));
             }
         }
 
@@ -442,11 +508,16 @@ public final class XdsFaultExecutor implements AutoCloseable {
                 fail(TriRpcStatus.CANCELLED.withDescription("Native xDS fault call cancelled"));
                 return super.cancel(interrupt);
             }
+            CompletableFuture<AppResponse> source;
             synchronized (this) {
                 if (!finished.compareAndSet(false, true)) return false;
-                cleanup(true);
+                source = active;
+                active = null;
+                cleanup();
                 release();
             }
+            dispatchCancellation.cancel(null);
+            if (source != null) source.cancel(false);
             return super.cancel(interrupt);
         }
     }

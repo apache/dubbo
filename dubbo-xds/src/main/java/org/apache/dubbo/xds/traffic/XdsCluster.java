@@ -61,6 +61,7 @@ public final class XdsCluster extends AbstractCluster {
         private final long referenceId = ThreadLocalRandom.current().nextLong();
         private XdsRetryExecutor retries;
         private XdsFaultExecutor faults;
+        private XdsExecutionPool.Lease executionResources;
         private final Set<CancellationContext> streams = ConcurrentHashMap.newKeySet();
         private final Set<CompletableFuture<AppResponse>> unaryCalls = ConcurrentHashMap.newKeySet();
         private boolean closing;
@@ -132,9 +133,19 @@ public final class XdsCluster extends AbstractCluster {
         private synchronized XdsRetryExecutor retryExecutor() {
             checkWhetherDestroyed();
             if (retries == null) {
-                retries = new XdsRetryExecutor();
+                retries = new XdsRetryExecutor(executionResources());
             }
             return retries;
+        }
+
+        private synchronized XdsExecutionPool.Lease executionResources() {
+            checkWhetherDestroyed();
+            if (closing)
+                throw TriRpcStatus.CANCELLED
+                        .withDescription("Native xDS reference destroyed")
+                        .asException();
+            if (executionResources == null) executionResources = XdsExecutionPool.acquire();
+            return executionResources;
         }
 
         @Override
@@ -148,6 +159,7 @@ public final class XdsCluster extends AbstractCluster {
             streams.forEach(stream -> stream.cancel(TriRpcStatus.CANCELLED
                     .withDescription("Native xDS reference destroyed")
                     .asException()));
+            if (executionResources != null) executionResources.close();
             loadBalance.close();
             super.destroy();
         }
@@ -194,7 +206,7 @@ public final class XdsCluster extends AbstractCluster {
 
         private synchronized XdsFaultExecutor faultExecutor() {
             checkWhetherDestroyed();
-            if (faults == null) faults = new XdsFaultExecutor();
+            if (faults == null) faults = new XdsFaultExecutor(executionResources());
             return faults;
         }
 

@@ -346,6 +346,8 @@ class XdsPriorityTest {
             publish(f, first, fallback);
             ports(f, primary.getPort(), f.replacementPort);
             assertEquals("blue:primary", call(f, "primary"));
+            XdsLoadBalance lb = XdsLeastRequestTest.loadBalance(f.consumer);
+            assertEquals(2, lb.priorityWatchCount());
             publish(
                     f,
                     first.toBuilder()
@@ -354,6 +356,7 @@ class XdsPriorityTest {
                             .build(),
                     fallback);
             ports(f, f.replacementPort);
+            assertEquals(1, lb.priorityWatchCount(), "Withdrawn transports must be released without another pick");
             assertEquals("replacement:unhealthy", call(f, "unhealthy"));
             publish(f, first.toBuilder().clearLbEndpoints().build(), fallback);
             ports(f, f.replacementPort);
@@ -367,30 +370,38 @@ class XdsPriorityTest {
             publish(f, first, fallback);
             ports(f, primary.getPort(), f.replacementPort);
             assertEquals("blue:recovered", call(f, "recovered"));
+            publish(f);
+            ports(f);
+            assertEquals(0, lb.priorityWatchCount());
             assertEquals(0, f.green.calls.get(), "Priority failover stays inside the chosen route cluster");
         }
     }
 
     @Test
-    void leastRequestZeroEndpointWeightRemainsPublishedAcrossPolicyUpdates() throws Exception {
+    void roundRobinAndLeastRequestKeepZeroWeightEndpointsAcrossPolicyUpdates() throws Exception {
         try (Fixture f = new Fixture()) {
             XdsEndpoint primary = primary(f);
             LocalityLbEndpoints first = locality(f, primary.getPort(), "primary", 0, 1, 0, HealthStatus.HEALTHY);
             LocalityLbEndpoints fallback = locality(f, f.replacementPort, "fallback", 1, 1, 1, HealthStatus.HEALTHY);
             publish(f, first, fallback);
-            ports(f, f.replacementPort);
-            assertEquals("replacement:rr", call(f, "rr"));
+            ports(f, primary.getPort(), f.replacementPort);
+            assertEquals("blue:rr", call(f, "rr"));
             Cluster least = primary.getCluster().toBuilder()
                     .setLbPolicy(Cluster.LbPolicy.LEAST_REQUEST)
                     .build();
             f.ads.clusterOverrides.put(least.getName(), least);
             f.ads.send(XdsResourceType.CDS.getTypeUrl());
+            await(() -> f.directory.getAllInvokers().stream()
+                    .anyMatch(i ->
+                            least.equals(NativeTlsAdapter.endpoint(i.getUrl()).getCluster())));
             ports(f, primary.getPort(), f.replacementPort);
             assertEquals("blue:least", call(f, "least"));
             f.ads.clusterOverrides.put(primary.getCluster().getName(), primary.getCluster());
             f.ads.send(XdsResourceType.CDS.getTypeUrl());
-            ports(f, f.replacementPort);
-            assertEquals("replacement:rr-again", call(f, "rr-again"));
+            await(() -> f.directory.getAllInvokers().stream().anyMatch(i -> primary.getCluster()
+                    .equals(NativeTlsAdapter.endpoint(i.getUrl()).getCluster())));
+            ports(f, primary.getPort(), f.replacementPort);
+            assertEquals("blue:rr-again", call(f, "rr-again"));
         }
     }
 
@@ -495,7 +506,11 @@ class XdsPriorityTest {
             for (LocalityLbEndpoints invalid : Arrays.asList(
                     first,
                     fallback.toBuilder().setPriority(2).build(),
-                    fallback.toBuilder().setPriority(-1).build())) {
+                    fallback.toBuilder().setPriority(-1).build(),
+                    fallback.toBuilder()
+                            .setPriority(0)
+                            .setLoadBalancingWeight(UInt32Value.of(-1))
+                            .build())) {
                 f.ads.lastRejection = null;
                 publish(f, first, invalid);
                 await(() -> f.ads.lastRejection != null);
