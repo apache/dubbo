@@ -74,17 +74,20 @@ public class ShortestResponseLoadBalance extends AbstractLoadBalance implements 
 
         private long succeededOffset;
         private long succeededElapsedOffset;
+        private long failedOffset;
         private final RpcStatus rpcStatus;
 
         public SlideWindowData(RpcStatus rpcStatus) {
             this.rpcStatus = rpcStatus;
             this.succeededOffset = 0;
             this.succeededElapsedOffset = 0;
+            this.failedOffset = 0;
         }
 
         public void reset() {
             this.succeededOffset = rpcStatus.getSucceeded();
             this.succeededElapsedOffset = rpcStatus.getSucceededElapsed();
+            this.failedOffset = rpcStatus.getFailed();
         }
 
         private long getSucceededAverageElapsed() {
@@ -96,6 +99,16 @@ public class ShortestResponseLoadBalance extends AbstractLoadBalance implements 
         }
 
         public long getEstimateResponse() {
+            // An invoker whose calls in the current window have all failed has no succeeded
+            // average elapsed, so the estimate below would be 0 and it would always look like
+            // the fastest invoker, attracting all traffic until the window resets. Treat it
+            // as the slowest instead; an invoker with no calls at all in the window keeps an
+            // estimate of 0 so that it still gets probed.
+            long succeed = this.rpcStatus.getSucceeded() - this.succeededOffset;
+            long failed = this.rpcStatus.getFailed() - this.failedOffset;
+            if (succeed == 0 && failed > 0) {
+                return Long.MAX_VALUE;
+            }
             int active = this.rpcStatus.getActive() + 1;
             return getSucceededAverageElapsed() * active;
         }
