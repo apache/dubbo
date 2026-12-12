@@ -1103,6 +1103,7 @@ public class ExtensionLoader<T> {
                         loadingStrategy.onlyExtensionClassLoaderPackages());
             }));
         } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
             throw e;
         } catch (Throwable t) {
             logger.error(
