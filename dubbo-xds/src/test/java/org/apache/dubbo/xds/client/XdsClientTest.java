@@ -79,6 +79,7 @@ import io.grpc.xds.shaded.io.envoyproxy.envoy.extensions.filters.network.http_co
 import io.grpc.xds.shaded.io.envoyproxy.envoy.service.discovery.v3.AggregatedDiscoveryServiceGrpc;
 import io.grpc.xds.shaded.io.envoyproxy.envoy.service.discovery.v3.DiscoveryRequest;
 import io.grpc.xds.shaded.io.envoyproxy.envoy.service.discovery.v3.DiscoveryResponse;
+import org.awaitility.Awaitility;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestReporter;
 
@@ -181,7 +182,7 @@ class XdsClientTest {
                     assertTrue(previous.cancel(false));
                     assertFalse(previous.complete(null));
                     server.await(r -> "new".equals(r.getResponseNonce()));
-                    assertNotNull(fetchTimer(client, XdsResourceType.EDS, "missing"));
+                    awaitFetchTimer(client, XdsResourceType.EDS, "missing");
                     CompletableFuture<Void> current = updates.poll(3, TimeUnit.SECONDS);
                     assertNotNull(current);
                     assertNull(server.requests.poll(200, TimeUnit.MILLISECONDS));
@@ -777,7 +778,7 @@ class XdsClientTest {
                     DiscoveryRequest request =
                             restored.await(r -> r.getResourceNamesList().contains("missing"));
                     assertFalse(request.getResourceNamesList().contains("cancelled"));
-                    assertNotNull(fetchTimer(client, XdsResourceType.LDS, "missing"));
+                    awaitFetchTimer(client, XdsResourceType.LDS, "missing");
                     assertNotNull(missing.absent.poll(3, TimeUnit.SECONDS));
                     assertTrue(cancelled.absent.isEmpty());
                     assertTrue(cancelled.updates.isEmpty());
@@ -794,8 +795,7 @@ class XdsClientTest {
             Watcher<Listener> addedOffline = new Watcher<>();
             try (AutoCloseable watch = client.watch(XdsResourceType.LDS, "missing", missing)) {
                 server.await(r -> r.getResourceNamesList().contains("missing"));
-                ScheduledFuture<?> original = fetchTimer(client, XdsResourceType.LDS, "missing");
-                assertNotNull(original);
+                ScheduledFuture<?> original = awaitFetchTimer(client, XdsResourceType.LDS, "missing");
                 assertNull(missing.absent.poll(600, TimeUnit.MILLISECONDS));
                 int port = server.server.getPort();
                 server.close();
@@ -811,8 +811,7 @@ class XdsClientTest {
                     assertNull(fetchTimer(client, XdsResourceType.LDS, "offline"));
                     try (FakeAds restored = new FakeAds(port)) {
                         restored.await(r -> r.getResourceNamesCount() == 2);
-                        ScheduledFuture<?> restarted = fetchTimer(client, XdsResourceType.LDS, "missing");
-                        assertNotNull(restarted);
+                        ScheduledFuture<?> restarted = awaitFetchTimer(client, XdsResourceType.LDS, "missing");
                         assertFalse(original == restarted);
                         assertNull(
                                 missing.absent.poll(500, TimeUnit.MILLISECONDS), "Reconnect grants a full new window");
@@ -834,8 +833,7 @@ class XdsClientTest {
             Watcher<Listener> late = new Watcher<>();
             try (AutoCloseable one = client.watch(XdsResourceType.LDS, "missing", first)) {
                 server.await(r -> r.getResourceNamesList().contains("missing"));
-                ScheduledFuture<?> timer = fetchTimer(client, XdsResourceType.LDS, "missing");
-                assertNotNull(timer);
+                ScheduledFuture<?> timer = awaitFetchTimer(client, XdsResourceType.LDS, "missing");
                 assertNull(first.absent.poll(300, TimeUnit.MILLISECONDS));
                 try (AutoCloseable two = client.watch(XdsResourceType.LDS, "missing", second)) {
                     client.snapshot(XdsResourceType.LDS).get(3, TimeUnit.SECONDS);
@@ -898,7 +896,7 @@ class XdsClientTest {
                 server.current().onCompleted();
                 server.await(r -> r.getResponseNonce().isEmpty() && r.getResourceNamesCount() == 3);
                 assertNull(fetchTimer(client, XdsResourceType.CDS, "cached"));
-                assertNotNull(fetchTimer(client, XdsResourceType.CDS, "rejected"));
+                awaitFetchTimer(client, XdsResourceType.CDS, "rejected");
                 assertNull(fetchTimer(client, XdsResourceType.CDS, "missing"));
                 assertNull(rejected.absent.poll(200, TimeUnit.MILLISECONDS), "Reconnect grants a full new window");
                 assertEquals(
@@ -1389,7 +1387,7 @@ class XdsClientTest {
                         && r.getResourceNamesList().contains("missing"));
                 primary.current().onCompleted();
                 backup.await(r -> r.getResourceNamesList().contains("missing"));
-                assertNotNull(fetchTimer(client, XdsResourceType.EDS, "missing"));
+                awaitFetchTimer(client, XdsResourceType.EDS, "missing");
                 backup.send(XdsResourceType.EDS, "backup-v1", "empty");
                 backup.await(r -> "empty".equals(r.getResponseNonce()) && !r.hasErrorDetail());
                 assertNull(rejected.absent.poll(300, TimeUnit.MILLISECONDS), "The new stream receives a full window");
@@ -1461,8 +1459,7 @@ class XdsClientTest {
             Watcher<Listener> removed = new Watcher<>();
             try (AutoCloseable watch = client.watch(XdsResourceType.LDS, "removed", removed)) {
                 server.await(r -> r.getResourceNamesList().contains("removed"));
-                ScheduledFuture<?> timer = fetchTimer(client, XdsResourceType.LDS, "removed");
-                assertNotNull(timer);
+                ScheduledFuture<?> timer = awaitFetchTimer(client, XdsResourceType.LDS, "removed");
                 watch.close();
                 client.snapshot(XdsResourceType.LDS).get(3, TimeUnit.SECONDS);
                 assertTrue(timer.isCancelled());
@@ -1472,8 +1469,7 @@ class XdsClientTest {
             Watcher<Listener> closing = new Watcher<>();
             try (AutoCloseable watch = client.watch(XdsResourceType.LDS, "closing", closing)) {
                 server.await(r -> r.getResourceNamesList().contains("closing"));
-                ScheduledFuture<?> timer = fetchTimer(client, XdsResourceType.LDS, "closing");
-                assertNotNull(timer);
+                ScheduledFuture<?> timer = awaitFetchTimer(client, XdsResourceType.LDS, "closing");
                 ScheduledExecutorService executor = stateExecutor(client);
                 client.close();
                 assertTrue(executor.awaitTermination(3, TimeUnit.SECONDS), "Shutdown must not retain delayed timers");
@@ -2384,6 +2380,16 @@ class XdsClientTest {
 
     private static ScheduledExecutorService stateExecutor(XdsClient client) throws Exception {
         return (ScheduledExecutorService) field(client, "stateExecutor");
+    }
+
+    private static ScheduledFuture<?> awaitFetchTimer(XdsClient client, XdsResourceType<?> type, String name) {
+        // Receiving a subscription at the server can precede the client's asynchronous onReady callback.
+        // Wait for both conditions before measuring the fetch window or checking timer identity.
+        return Awaitility.await()
+                .pollDelay(Duration.ZERO)
+                .pollInterval(Duration.ofMillis(5))
+                .atMost(Duration.ofSeconds(3))
+                .until(() -> fetchTimer(client, type, name), timer -> timer != null);
     }
 
     private static ScheduledFuture<?> fetchTimer(XdsClient client, XdsResourceType<?> type, String name)
