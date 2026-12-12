@@ -21,8 +21,10 @@ import org.apache.dubbo.common.config.ConfigurationUtils;
 import org.apache.dubbo.common.constants.CommonConstants;
 import org.apache.dubbo.common.constants.LoggerCodeConstants;
 import org.apache.dubbo.common.deploy.ApplicationDeployListener;
+import org.apache.dubbo.common.extension.Activate;
 import org.apache.dubbo.common.logger.ErrorTypeAwareLogger;
 import org.apache.dubbo.common.logger.LoggerFactory;
+import org.apache.dubbo.common.resource.Disposable;
 import org.apache.dubbo.common.threadpool.manager.FrameworkExecutorRepository;
 import org.apache.dubbo.common.utils.CollectionUtils;
 import org.apache.dubbo.common.utils.NetUtils;
@@ -41,6 +43,9 @@ import org.apache.dubbo.rpc.model.ProviderModel;
 import org.apache.dubbo.rpc.protocol.tri.rest.openapi.DefaultOpenAPIService;
 
 import java.util.Collection;
+import java.util.Collections;
+import java.util.IdentityHashMap;
+import java.util.Set;
 import java.util.concurrent.ExecutorService;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -50,6 +55,11 @@ import io.modelcontextprotocol.spec.McpSchema;
 
 import static org.apache.dubbo.metadata.util.MetadataServiceVersionUtils.V1;
 
+// The MCP transport types this listener references are provided by the optional MCP SDK
+// (io.modelcontextprotocol.sdk:mcp), which is not bundled into the shaded dubbo jar. Keep the
+// extension deactivated on classpaths without the SDK so its registration does not fail with
+// NoClassDefFoundError during instance injection (see ExtensionLoader.loadClassIfActive).
+@Activate(onClass = "io.modelcontextprotocol.spec.McpServerTransportProvider")
 public class McpApplicationDeployListener implements ApplicationDeployListener {
 
     private static final ErrorTypeAwareLogger logger =
@@ -62,11 +72,15 @@ public class McpApplicationDeployListener implements ApplicationDeployListener {
 
     private volatile ServiceConfig<McpStreamableService> streamableServiceConfig;
 
-    private static DubboMcpSseTransportProvider dubboMcpSseTransportProvider;
+    private static volatile DubboMcpSseTransportProvider dubboMcpSseTransportProvider;
 
-    private static DubboMcpStreamableTransportProvider dubboMcpStreamableTransportProvider;
+    private static volatile DubboMcpStreamableTransportProvider dubboMcpStreamableTransportProvider;
 
     private McpAsyncServer mcpAsyncServer;
+
+    private SharedMcpServerHolder sharedServerHolder;
+
+    private String mcpProtocol;
 
     @Override
     public void onInitialize(ApplicationModel scopeModel) {}
@@ -93,10 +107,16 @@ public class McpApplicationDeployListener implements ApplicationDeployListener {
         try {
             logger.info("Initializing MCP server and dynamic service registration");
 
+            String protocol = globalConf.getString(McpConstant.SETTINGS_MCP_PROTOCOL, "streamable");
+            if (!"streamable".equals(protocol) && !"sse".equals(protocol)) {
+                logger.error(
+                        LoggerCodeConstants.COMMON_UNEXPECTED_EXCEPTION, "", "", "not support protocol " + protocol);
+                return;
+            }
+
             // Initialize service filter
             McpServiceFilter mcpServiceFilter = new McpServiceFilter(applicationModel);
 
-            String protocol = globalConf.getString(McpConstant.SETTINGS_MCP_PROTOCOL, "streamable");
             McpSchema.ServerCapabilities.ToolCapabilities toolCapabilities =
                     new McpSchema.ServerCapabilities.ToolCapabilities(true);
             McpSchema.ServerCapabilities serverCapabilities =
@@ -104,21 +124,6 @@ public class McpApplicationDeployListener implements ApplicationDeployListener {
 
             Integer sessionTimeout =
                     globalConf.getInt(McpConstant.SETTINGS_MCP_SESSION_TIMEOUT, McpConstant.DEFAULT_SESSION_TIMEOUT);
-            if ("streamable".equals(protocol)) {
-                dubboMcpStreamableTransportProvider =
-                        new DubboMcpStreamableTransportProvider(new ObjectMapper(), sessionTimeout);
-                mcpAsyncServer = McpServer.async(getDubboMcpStreamableTransportProvider())
-                        .capabilities(serverCapabilities)
-                        .build();
-            } else if ("sse".equals(protocol)) {
-                dubboMcpSseTransportProvider = new DubboMcpSseTransportProvider(new ObjectMapper(), sessionTimeout);
-                mcpAsyncServer = McpServer.async(getDubboMcpSseTransportProvider())
-                        .capabilities(serverCapabilities)
-                        .build();
-            } else {
-                logger.error(
-                        LoggerCodeConstants.COMMON_UNEXPECTED_EXCEPTION, "", "", "not support protocol " + protocol);
-            }
 
             FrameworkModel frameworkModel = applicationModel.getFrameworkModel();
             DefaultOpenAPIService defaultOpenAPIService = new DefaultOpenAPIService(frameworkModel);
@@ -126,6 +131,25 @@ public class McpApplicationDeployListener implements ApplicationDeployListener {
             DubboOpenApiToolConverter toolConverter = new DubboOpenApiToolConverter(defaultOpenAPIService);
 
             DubboMcpGenericCaller genericCaller = new DubboMcpGenericCaller(applicationModel);
+
+            SharedMcpServerHolder holder = frameworkModel
+                    .getBeanFactory()
+                    .getOrRegisterBean(SharedMcpServerHolder.class, type -> new SharedMcpServerHolder());
+            DubboMcpStreamableTransportProvider streamableTransportProvider = null;
+            DubboMcpSseTransportProvider sseTransportProvider = null;
+            if ("streamable".equals(protocol)) {
+                SharedServerEntry<DubboMcpStreamableTransportProvider> entry =
+                        holder.acquireStreamable(applicationModel, sessionTimeout, serverCapabilities);
+                streamableTransportProvider = entry.transportProvider;
+                mcpAsyncServer = entry.server;
+            } else {
+                SharedServerEntry<DubboMcpSseTransportProvider> entry =
+                        holder.acquireSse(applicationModel, sessionTimeout, serverCapabilities);
+                sseTransportProvider = entry.transportProvider;
+                mcpAsyncServer = entry.server;
+            }
+            this.sharedServerHolder = holder;
+            this.mcpProtocol = protocol;
 
             toolRegistry = new DubboServiceToolRegistry(mcpAsyncServer, toolConverter, genericCaller, mcpServiceFilter);
 
@@ -141,14 +165,24 @@ public class McpApplicationDeployListener implements ApplicationDeployListener {
             }
 
             if ("streamable".equals(protocol)) {
-                exportMcpStreamableService(applicationModel);
+                exportMcpStreamableService(applicationModel, streamableTransportProvider);
             } else {
-                exportMcpSSEService(applicationModel);
+                exportMcpSSEService(applicationModel, sseTransportProvider);
             }
             logger.info(
                     "MCP server initialized successfully, {} existing tools registered, dynamic registration enabled",
                     registeredCount);
         } catch (Exception e) {
+            if (toolRegistry != null) {
+                toolRegistry.clearRegistry();
+                toolRegistry = null;
+            }
+            if (sharedServerHolder != null && mcpProtocol != null) {
+                sharedServerHolder.release(mcpProtocol, applicationModel);
+                sharedServerHolder = null;
+                mcpProtocol = null;
+                mcpAsyncServer = null;
+            }
             logger.error(
                     LoggerCodeConstants.COMMON_UNEXPECTED_EXCEPTION,
                     "",
@@ -168,17 +202,25 @@ public class McpApplicationDeployListener implements ApplicationDeployListener {
 
     @Override
     public void onStopped(ApplicationModel applicationModel) {
-        if (mcpEnable && mcpAsyncServer != null) {
+        if (mcpEnable && sharedServerHolder != null && mcpProtocol != null) {
+            sharedServerHolder.release(mcpProtocol, applicationModel);
+            sharedServerHolder = null;
+            mcpProtocol = null;
+            mcpAsyncServer = null;
+        } else if (mcpEnable && mcpAsyncServer != null) {
             mcpAsyncServer.close();
+            mcpAsyncServer = null;
         }
     }
 
     @Override
     public void onFailure(ApplicationModel applicationModel, Throwable cause) {}
 
-    private void exportMcpSSEService(ApplicationModel applicationModel) {
+    private void exportMcpSSEService(
+            ApplicationModel applicationModel, DubboMcpSseTransportProvider transportProvider) {
         McpSseServiceImpl mcpSseServiceImpl =
                 applicationModel.getBeanFactory().getOrRegisterBean(McpSseServiceImpl.class);
+        mcpSseServiceImpl.setTransportProvider(transportProvider);
 
         ExecutorService internalServiceExecutor = applicationModel
                 .getFrameworkModel()
@@ -199,9 +241,11 @@ public class McpApplicationDeployListener implements ApplicationDeployListener {
         logger.info("MCP service exported on: {}", sseServiceConfig.getExportedUrls());
     }
 
-    private void exportMcpStreamableService(ApplicationModel applicationModel) {
+    private void exportMcpStreamableService(
+            ApplicationModel applicationModel, DubboMcpStreamableTransportProvider transportProvider) {
         McpStreamableServiceImpl mcpStreamableServiceImpl =
                 applicationModel.getBeanFactory().getOrRegisterBean(McpStreamableServiceImpl.class);
+        mcpStreamableServiceImpl.setTransportProvider(transportProvider);
 
         ExecutorService internalServiceExecutor = applicationModel
                 .getFrameworkModel()
@@ -220,6 +264,117 @@ public class McpApplicationDeployListener implements ApplicationDeployListener {
                 .build();
         streamableServiceConfig.export();
         logger.info("MCP service exported on: {}", streamableServiceConfig.getExportedUrls());
+    }
+
+    static final class SharedMcpServerHolder implements Disposable {
+
+        private SharedServerEntry<DubboMcpStreamableTransportProvider> streamableEntry;
+        private SharedServerEntry<DubboMcpSseTransportProvider> sseEntry;
+
+        synchronized SharedServerEntry<DubboMcpStreamableTransportProvider> acquireStreamable(
+                ApplicationModel applicationModel,
+                Integer sessionTimeout,
+                McpSchema.ServerCapabilities serverCapabilities) {
+            if (streamableEntry == null) {
+                DubboMcpStreamableTransportProvider transportProvider =
+                        new DubboMcpStreamableTransportProvider(new ObjectMapper(), sessionTimeout);
+                McpAsyncServer server = McpServer.async(transportProvider)
+                        .capabilities(serverCapabilities)
+                        .build();
+                streamableEntry = new SharedServerEntry<>(transportProvider, server);
+                dubboMcpStreamableTransportProvider = transportProvider;
+            }
+            streamableEntry.activeApplications.add(applicationModel);
+            return streamableEntry;
+        }
+
+        synchronized SharedServerEntry<DubboMcpSseTransportProvider> acquireSse(
+                ApplicationModel applicationModel,
+                Integer sessionTimeout,
+                McpSchema.ServerCapabilities serverCapabilities) {
+            if (sseEntry == null) {
+                DubboMcpSseTransportProvider transportProvider =
+                        new DubboMcpSseTransportProvider(new ObjectMapper(), sessionTimeout);
+                McpAsyncServer server = McpServer.async(transportProvider)
+                        .capabilities(serverCapabilities)
+                        .build();
+                sseEntry = new SharedServerEntry<>(transportProvider, server);
+                dubboMcpSseTransportProvider = transportProvider;
+            }
+            sseEntry.activeApplications.add(applicationModel);
+            return sseEntry;
+        }
+
+        void release(String protocol, ApplicationModel applicationModel) {
+            McpAsyncServer serverToClose = null;
+            synchronized (this) {
+                if ("streamable".equals(protocol) && streamableEntry != null) {
+                    streamableEntry.activeApplications.remove(applicationModel);
+                    if (streamableEntry.activeApplications.isEmpty()) {
+                        SharedServerEntry<DubboMcpStreamableTransportProvider> entry = streamableEntry;
+                        streamableEntry = null;
+                        if (dubboMcpStreamableTransportProvider == entry.transportProvider) {
+                            dubboMcpStreamableTransportProvider = null;
+                        }
+                        serverToClose = entry.server;
+                    }
+                } else if ("sse".equals(protocol) && sseEntry != null) {
+                    sseEntry.activeApplications.remove(applicationModel);
+                    if (sseEntry.activeApplications.isEmpty()) {
+                        SharedServerEntry<DubboMcpSseTransportProvider> entry = sseEntry;
+                        sseEntry = null;
+                        if (dubboMcpSseTransportProvider == entry.transportProvider) {
+                            dubboMcpSseTransportProvider = null;
+                        }
+                        serverToClose = entry.server;
+                    }
+                }
+            }
+            if (serverToClose != null) {
+                serverToClose.close();
+            }
+        }
+
+        @Override
+        public void destroy() {
+            McpAsyncServer streamableToClose = null;
+            McpAsyncServer sseToClose = null;
+            synchronized (this) {
+                if (streamableEntry != null) {
+                    SharedServerEntry<DubboMcpStreamableTransportProvider> entry = streamableEntry;
+                    streamableEntry = null;
+                    if (dubboMcpStreamableTransportProvider == entry.transportProvider) {
+                        dubboMcpStreamableTransportProvider = null;
+                    }
+                    streamableToClose = entry.server;
+                }
+                if (sseEntry != null) {
+                    SharedServerEntry<DubboMcpSseTransportProvider> entry = sseEntry;
+                    sseEntry = null;
+                    if (dubboMcpSseTransportProvider == entry.transportProvider) {
+                        dubboMcpSseTransportProvider = null;
+                    }
+                    sseToClose = entry.server;
+                }
+            }
+            if (streamableToClose != null) {
+                streamableToClose.close();
+            }
+            if (sseToClose != null) {
+                sseToClose.close();
+            }
+        }
+    }
+
+    static final class SharedServerEntry<T> {
+        final T transportProvider;
+        final McpAsyncServer server;
+        final Set<ApplicationModel> activeApplications = Collections.newSetFromMap(new IdentityHashMap<>());
+
+        SharedServerEntry(T transportProvider, McpAsyncServer server) {
+            this.transportProvider = transportProvider;
+            this.server = server;
+        }
     }
 
     /**
