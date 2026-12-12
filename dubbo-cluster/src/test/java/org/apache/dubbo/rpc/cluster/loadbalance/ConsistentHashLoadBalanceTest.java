@@ -23,6 +23,7 @@ import org.apache.dubbo.rpc.cluster.LoadBalance;
 import org.apache.dubbo.rpc.cluster.RouterChain;
 import org.apache.dubbo.rpc.cluster.router.state.BitList;
 
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -134,5 +135,45 @@ class ConsistentHashLoadBalanceTest extends LoadBalanceBaseTest {
             Invoker<LoadBalanceBaseTest> finalInvoker = lb.select(routeInvokers, url, invocation);
             Assertions.assertEquals(result, finalInvoker);
         }
+    }
+
+    @Test
+    void testSelectWithSmallHashNodes() {
+        // hash.nodes below 4 used to build an empty hash ring and fail every selection
+        // with a NullPointerException.
+        for (int hashNodes : new int[] {1, 2, 3}) {
+            assertSelectWorks(hashNodes);
+        }
+    }
+
+    @Test
+    void testSelectWithNonPositiveHashNodes() {
+        for (int hashNodes : new int[] {0, -1}) {
+            assertSelectWorks(hashNodes);
+        }
+    }
+
+    private void assertSelectWorks(int hashNodes) {
+        List<Invoker<LoadBalanceBaseTest>> smallRingInvokers = Arrays.asList(
+                mockInvoker("test://127.0.0.1:18081/DemoService?hash.nodes=" + hashNodes),
+                mockInvoker("test://127.0.0.1:18082/DemoService?hash.nodes=" + hashNodes),
+                mockInvoker("test://127.0.0.1:18083/DemoService?hash.nodes=" + hashNodes));
+        LoadBalance lb = new ConsistentHashLoadBalance();
+        URL url = smallRingInvokers.get(0).getUrl();
+
+        Invoker<LoadBalanceBaseTest> selected = lb.select(smallRingInvokers, url, invocation);
+
+        Assertions.assertNotNull(selected, "selection should work with hash.nodes=" + hashNodes);
+        Assertions.assertTrue(smallRingInvokers.contains(selected));
+        // The same argument must keep selecting the same invoker.
+        Assertions.assertEquals(selected, lb.select(smallRingInvokers, url, invocation));
+    }
+
+    private Invoker<LoadBalanceBaseTest> mockInvoker(String url) {
+        Invoker<LoadBalanceBaseTest> invoker = mock(Invoker.class);
+        given(invoker.isAvailable()).willReturn(true);
+        given(invoker.getInterface()).willReturn(LoadBalanceBaseTest.class);
+        given(invoker.getUrl()).willReturn(URL.valueOf(url));
+        return invoker;
     }
 }
