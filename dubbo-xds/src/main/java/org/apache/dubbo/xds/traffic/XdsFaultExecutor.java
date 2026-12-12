@@ -161,7 +161,7 @@ public final class XdsFaultExecutor implements AutoCloseable {
         private FutureTask<Void> queued;
         private CompletableFuture<AppResponse> active;
         private int dispatching;
-        private volatile boolean succeeded;
+        private boolean streamActive;
 
         Call(
                 URL url,
@@ -243,27 +243,25 @@ public final class XdsFaultExecutor implements AutoCloseable {
         }
 
         void attachLifecycle() {
-            if (lifecycle != null)
-                lifecycle.addListener(ignored -> {
-                    if (!finished.get())
-                        fail(
-                                lifecycle.getCancellationCause() == null
-                                        ? TriRpcStatus.CANCELLED
-                                        : TriRpcStatus.getStatus(lifecycle.getCancellationCause()));
-                    synchronized (this) {
-                        // Success may race with cancellation; inspect both states under the call lock.
-                        if (succeeded && !released.get()) {
-                            permit.execute(() -> {
-                                try {
-                                    if (lifecycle.getCancellationCause() != null)
-                                        stream.onError(lifecycle.getCancellationCause());
-                                } finally {
-                                    release();
-                                }
-                            });
-                        }
+            if (lifecycle != null) lifecycle.addListener(ignored -> terminateStream(lifecycle.getCancellationCause()));
+        }
+
+        private void terminateStream(Throwable cause) {
+            if (!finished.get()) fail(cause == null ? TriRpcStatus.CANCELLED : TriRpcStatus.getStatus(cause));
+            synchronized (this) {
+                // Dispatch may have succeeded while fail() was claiming the call. Exactly one of
+                // transport termination and reference destruction owns the remaining stream cleanup.
+                if (!streamActive) return;
+                streamActive = false;
+                permit.execute(() -> {
+                    try {
+                        if (cause != null) stream.onError(cause);
+                    } finally {
+                        release();
+                        clearContexts();
                     }
                 });
+            }
         }
 
         void start() {
@@ -400,7 +398,7 @@ public final class XdsFaultExecutor implements AutoCloseable {
         private void success(AppResponse response) {
             synchronized (this) {
                 if (!finished.compareAndSet(false, true)) return;
-                succeeded = true;
+                streamActive = stream != null;
                 cleanup();
                 active = null;
                 if (stream == null) release();
@@ -485,23 +483,9 @@ public final class XdsFaultExecutor implements AutoCloseable {
         }
 
         private void closeReference() {
-            if (stream != null && succeeded) {
-                synchronized (this) {
-                    if (released.get()) return;
-                    permit.execute(() -> {
-                        try {
-                            stream.onError(TriRpcStatus.CANCELLED
-                                    .withDescription("Native xDS reference destroyed")
-                                    .asException());
-                        } finally {
-                            release();
-                            clearContexts();
-                        }
-                    });
-                }
-            } else {
-                fail(TriRpcStatus.CANCELLED.withDescription("Native xDS reference destroyed"));
-            }
+            TriRpcStatus status = TriRpcStatus.CANCELLED.withDescription("Native xDS reference destroyed");
+            if (stream == null) fail(status);
+            else terminateStream(status.asException());
         }
 
         @Override

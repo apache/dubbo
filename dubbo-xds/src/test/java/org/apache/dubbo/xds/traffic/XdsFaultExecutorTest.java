@@ -46,6 +46,8 @@ import java.util.concurrent.TimeUnit;
 import com.google.protobuf.ByteString;
 import com.google.protobuf.BytesValue;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.Mockito.*;
@@ -133,6 +135,56 @@ class XdsFaultExecutorTest {
             XdsExecutionPoolTest.await(() -> first.snapshot().active == 0);
             assertEquals(0, first.snapshot().pending);
             assertEquals(0, first.snapshot().timers);
+        } finally {
+            framework.destroy();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void streamTerminationAndReferenceCloseShareOneCleanupTask(boolean closeFirst) throws Exception {
+        FrameworkModel framework = new FrameworkModel();
+        CountDownLatch entered = new CountDownLatch(XdsExecutionPool.REFERENCE_WORKERS);
+        CountDownLatch resume = new CountDownLatch(1);
+        try (XdsExecutionPool.Lease lease = XdsExecutionPool.acquire();
+                XdsFaultExecutor executor = new XdsFaultExecutor(lease)) {
+            URL url = URL.valueOf("tri://localhost/test?async=true", framework.newApplication());
+            StreamObserver<Object> response = mock(StreamObserver.class);
+            RpcInvocation invocation = invocation(MethodDescriptor.RpcType.SERVER_STREAM, response);
+            CancellationContext lifecycle =
+                    (CancellationContext) invocation.get(TripleInvoker.STREAM_CANCELLATION_ATTRIBUTE);
+            executor.invoke(
+                    url, invocation, Collections.emptyList(), Collections.emptyMap(), copy -> new AppResponse());
+            XdsExecutionPoolTest.await(() -> {
+                XdsExecutionPool.Snapshot snapshot = lease.snapshot();
+                return snapshot.active == 1 && snapshot.timers == 0 && snapshot.workers == 0 && snapshot.pending == 0;
+            });
+
+            // Hold the workers so both termination sources see the same outstanding stream.
+            try (XdsExecutionPool.Permit blocker = lease.admit()) {
+                for (int i = 0; i < XdsExecutionPool.REFERENCE_WORKERS; i++) {
+                    blocker.execute(() -> {
+                        entered.countDown();
+                        try {
+                            resume.await(5, TimeUnit.SECONDS);
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                        }
+                    });
+                }
+                assertTrue(entered.await(3, TimeUnit.SECONDS));
+                if (closeFirst) executor.close();
+                lifecycle.cancel(TriRpcStatus.UNAVAILABLE.asException());
+                executor.close();
+                assertEquals(1, lease.snapshot().pending);
+                assertEquals(0, lease.snapshot().rejected);
+            } finally {
+                resume.countDown();
+            }
+            XdsExecutionPoolTest.await(() -> lease.snapshot().active == 0);
+            TriRpcStatus.Code expected = closeFirst ? TriRpcStatus.Code.CANCELLED : TriRpcStatus.Code.UNAVAILABLE;
+            verify(response).onError(argThat(error -> TriRpcStatus.getStatus(error).code == expected));
+            verifyNoMoreInteractions(response);
         } finally {
             framework.destroy();
         }
@@ -360,8 +412,8 @@ class XdsFaultExecutorTest {
         }
     }
 
-    @org.junit.jupiter.params.ParameterizedTest
-    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
     void initialCodecIsTimedRegisteredAndDoesNotBlockReferenceCloseOrReleaseItsWorkerEarly(boolean expire)
             throws Exception {
         FrameworkModel framework = new FrameworkModel();
