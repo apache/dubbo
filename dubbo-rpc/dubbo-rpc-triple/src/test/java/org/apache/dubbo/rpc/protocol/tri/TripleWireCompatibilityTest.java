@@ -77,7 +77,7 @@ class TripleWireCompatibilityTest {
             assertNotNull(in);
             byte[] bytes = IOUtils.toByteArray(in);
             assertArrayEquals(
-                    hex("a5047ccdd7eb50781e7aa5baae89d19e824bd88681bf089b98d684ad59cb2f82"),
+                    hex("8d7a404b65fe5e51eb1f803e4c51950a38cc9a650e80420405e8287c64a8695d"),
                     MessageDigest.getInstance("SHA-256").digest(bytes));
             wire = JsonUtils.toJavaObject(new String(bytes, StandardCharsets.UTF_8), Map.class);
             assertEquals("1", wire.get("format"));
@@ -87,6 +87,17 @@ class TripleWireCompatibilityTest {
     @AfterEach
     void destroy() {
         framework.destroy();
+    }
+
+    @Test
+    void extensionMediaNamesAreDistinctFromTheDefaultAndFromEachOther() {
+        assertEquals(TripleContentType.WRAPPER, TripleContentType.parseGrpc(wire.get("wrapperContentType")));
+        assertEquals(TripleContentType.HESSIAN2, TripleContentType.parseGrpc(wire.get("fixedHessianContentType")));
+        TripleContentType extension = TripleContentType.parse(wire.get("codecContentType"));
+        assertNotNull(extension);
+        assertTrue(extension.isCustom());
+        assertTrue(extension.isHttp());
+        assertEquals(wire.get("codecContentType"), extension.mediaType().getName());
     }
 
     @Test
