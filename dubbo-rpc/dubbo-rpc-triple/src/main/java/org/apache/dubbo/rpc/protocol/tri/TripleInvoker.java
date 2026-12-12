@@ -78,14 +78,11 @@ import java.util.concurrent.locks.ReentrantLock;
 import io.netty.handler.codec.http2.DefaultHttp2Headers;
 import io.netty.util.AsciiString;
 
-import static org.apache.dubbo.common.constants.CommonConstants.DEFAULT_KEY;
-import static org.apache.dubbo.common.constants.CommonConstants.DUBBO_PACKABLE_METHOD_FACTORY;
 import static org.apache.dubbo.common.constants.CommonConstants.GROUP_KEY;
 import static org.apache.dubbo.common.constants.CommonConstants.INTERFACE_KEY;
 import static org.apache.dubbo.common.constants.CommonConstants.TIMEOUT_KEY;
 import static org.apache.dubbo.common.constants.LoggerCodeConstants.PROTOCOL_FAILED_DESTROY_INVOKER;
 import static org.apache.dubbo.common.constants.LoggerCodeConstants.PROTOCOL_FAILED_REQUEST;
-import static org.apache.dubbo.remoting.http12.message.MediaType.APPLICATION_GRPC_PROTO;
 import static org.apache.dubbo.rpc.Constants.COMPRESSOR_KEY;
 import static org.apache.dubbo.rpc.Constants.TOKEN_KEY;
 import static org.apache.dubbo.rpc.model.MethodDescriptor.RpcType.UNARY;
@@ -126,10 +123,7 @@ public class TripleInvoker<T> extends AbstractInvoker<T> {
         this.connectionClient = connectionClient;
         this.acceptEncodings = acceptEncodings;
         this.streamExecutor = streamExecutor;
-        this.packableMethodFactory = url.getOrDefaultFrameworkModel()
-                .getExtensionLoader(PackableMethodFactory.class)
-                .getExtension(ConfigurationUtils.getGlobalConfiguration(url.getApplicationModel())
-                        .getString(DUBBO_PACKABLE_METHOD_FACTORY, DEFAULT_KEY));
+        this.packableMethodFactory = TripleRequestPacker.factory(url);
     }
 
     private static AsciiString getSchemeFromUrl(URL url) {
@@ -440,7 +434,7 @@ public class TripleInvoker<T> extends AbstractInvoker<T> {
             meta.packableMethod = ConcurrentHashMapUtils.computeIfAbsent(
                     packableMethodCache,
                     methodDescriptor,
-                    (md) -> packableMethodFactory.create(md, url, APPLICATION_GRPC_PROTO.getName()));
+                    (md) -> TripleRequestPacker.create(url, md, packableMethodFactory));
         }
         return meta;
     }

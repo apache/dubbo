@@ -19,6 +19,7 @@ package org.apache.dubbo.remoting.transport.netty4;
 import org.apache.dubbo.common.URL;
 import org.apache.dubbo.common.config.ConfigurationUtils;
 import org.apache.dubbo.common.utils.CollectionUtils;
+import org.apache.dubbo.common.utils.NamedThreadFactory;
 import org.apache.dubbo.common.utils.NetUtils;
 import org.apache.dubbo.remoting.Channel;
 import org.apache.dubbo.remoting.ChannelEvent;
@@ -33,8 +34,16 @@ import org.apache.dubbo.remoting.transport.netty4.ssl.SslContexts;
 import java.net.InetSocketAddress;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReferenceFieldUpdater;
 
 import io.netty.bootstrap.ServerBootstrap;
 import io.netty.buffer.PooledByteBufAllocator;
@@ -44,7 +53,10 @@ import io.netty.channel.ChannelOption;
 import io.netty.channel.ChannelPipeline;
 import io.netty.channel.EventLoopGroup;
 import io.netty.channel.socket.SocketChannel;
+import io.netty.util.concurrent.EventExecutor;
 import io.netty.util.concurrent.Future;
+import io.netty.util.concurrent.ImmediateEventExecutor;
+import io.netty.util.concurrent.Promise;
 
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
 import static org.apache.dubbo.common.constants.CommonConstants.ANYHOST_KEY;
@@ -60,6 +72,25 @@ import static org.apache.dubbo.remoting.Constants.EVENT_LOOP_WORKER_POOL_NAME;
  */
 public class NettyPortUnificationServer extends AbstractPortUnificationServer {
 
+    // Shared across frameworks: destruction of one framework must not reject another server's cleanup.
+    // Both threads and queued work are bounded; idle daemon threads retire, with no per-server executor to leak.
+    private static final ThreadPoolExecutor CLOSE_EXECUTOR = new ThreadPoolExecutor(
+            4,
+            4,
+            1000,
+            MILLISECONDS,
+            new ArrayBlockingQueue<>(64),
+            new NamedThreadFactory("DubboPortUnificationClose", true),
+            new ThreadPoolExecutor.AbortPolicy());
+
+    static {
+        CLOSE_EXECUTOR.allowCoreThreadTimeOut(true);
+    }
+
+    @SuppressWarnings("rawtypes")
+    private static final AtomicReferenceFieldUpdater<NettyPortUnificationServer, Promise> CLOSE_FUTURE =
+            AtomicReferenceFieldUpdater.newUpdater(NettyPortUnificationServer.class, Promise.class, "closeFuture");
+
     private int serverShutdownTimeoutMills;
     /**
      * netty server bootstrap.
@@ -68,7 +99,15 @@ public class NettyPortUnificationServer extends AbstractPortUnificationServer {
     /**
      * the boss channel that receive connections and dispatch these to worker channel.
      */
-    private io.netty.channel.Channel channel;
+    private volatile io.netty.channel.Channel channel;
+
+    private volatile InetSocketAddress boundAddress;
+    private volatile Promise<Void> closeFuture;
+    private Future<?> bossShutdown;
+    private Future<?> workerShutdown;
+    // Created lazily: doOpen0 is called by the superclass constructor, including on failed binds.
+    private Set<WireProtocol> closedProtocols;
+    private Set<Channel> closingClients;
 
     private EventLoopGroup bossGroup;
     private EventLoopGroup workerGroup;
@@ -85,12 +124,13 @@ public class NettyPortUnificationServer extends AbstractPortUnificationServer {
 
     @Override
     public void close() {
-        if (channel != null) {
-            doClose();
-        }
+        doClose();
     }
 
-    public void bind() throws Throwable {
+    public synchronized void bind() throws Throwable {
+        if (isClosing() || isClosed()) {
+            throw new IllegalStateException("Cannot bind a closing or closed server");
+        }
         if (channel == null) {
             doOpen();
         }
@@ -152,88 +192,259 @@ public class NettyPortUnificationServer extends AbstractPortUnificationServer {
         try {
             ChannelFuture channelFuture = bootstrap.bind(bindAddress);
             channelFuture.syncUninterruptibly();
+            boundAddress = (InetSocketAddress) channelFuture.channel().localAddress();
             channel = channelFuture.channel();
         } catch (Throwable t) {
-            closeBootstrap();
+            // Even an unpublished, partially initialized server owns protocols and event-loop groups.
+            doClose();
             throw t;
         }
     }
 
-    private void closeBootstrap() {
-        try {
-            if (bootstrap != null) {
-                long timeout = ConfigurationUtils.reCalShutdownTime(serverShutdownTimeoutMills);
-                long quietPeriod = Math.min(2000L, timeout);
-                Future<?> bossGroupShutdownFuture = bossGroup.shutdownGracefully(quietPeriod, timeout, MILLISECONDS);
-                Future<?> workerGroupShutdownFuture =
-                        workerGroup.shutdownGracefully(quietPeriod, timeout, MILLISECONDS);
-                bossGroupShutdownFuture.awaitUninterruptibly(timeout, MILLISECONDS);
-                workerGroupShutdownFuture.awaitUninterruptibly(timeout, MILLISECONDS);
-            }
-        } catch (Throwable e) {
-            logger.warn(TRANSPORT_FAILED_CLOSE, "", "", e.getMessage(), e);
-        }
+    private long shutdownTimeout() {
+        return Math.max(1, ConfigurationUtils.reCalShutdownTime(serverShutdownTimeoutMills));
+    }
+
+    @Override
+    public void close(int timeout) {
+        closeWithin(Math.max(1, timeout));
     }
 
     @Override
     public void doClose() {
+        closeWithin(shutdownTimeout());
+    }
 
-        try {
-            if (channel != null) {
-                // unbind.
-                channel.close();
-                channel = null;
+    private void closeWithin(long timeout) {
+        long deadline = System.nanoTime() + MILLISECONDS.toNanos(timeout);
+        startClose();
+        Future<?> completion = initiateClose(timeout);
+        // Initiation is lock-free and all potentially blocking cleanup is offloaded, including channel.close().
+        if (!inEventLoop(bossGroup) && !inEventLoop(workerGroup)) {
+            long remaining = deadline - System.nanoTime();
+            if (remaining > 0) {
+                completion.awaitUninterruptibly(remaining, java.util.concurrent.TimeUnit.NANOSECONDS);
             }
-
-        } catch (Throwable e) {
-            logger.warn(TRANSPORT_FAILED_CLOSE, "", "", "Interrupted while shutting down", e);
         }
+    }
 
+    private boolean inEventLoop(EventLoopGroup group) {
+        if (group != null) {
+            for (EventExecutor executor : group) {
+                if (executor.inEventLoop()) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private Future<?> initiateClose(long timeout) {
+        for (; ; ) {
+            Promise<Void> previous = closeFuture;
+            // A timeout only stops the caller's wait, not the shared attempt or its resource ownership.
+            if (previous != null && (!previous.isDone() || previous.isSuccess())) {
+                return previous;
+            }
+            Promise<Void> completion = ImmediateEventExecutor.INSTANCE.newPromise();
+            if (CLOSE_FUTURE.compareAndSet(this, previous, completion)) {
+                executeClose(completion, () -> closeListener(timeout, completion));
+                return completion;
+            }
+        }
+    }
+
+    private void executeClose(Promise<Void> completion, Runnable task) {
         try {
-            Collection<Channel> channels = getChannels();
-            if (CollectionUtils.isNotEmpty(channels)) {
-                for (Channel channel : channels) {
+            CLOSE_EXECUTOR.execute(() -> {
+                try {
+                    task.run();
+                } catch (Throwable failure) {
+                    failClose(completion, failure);
+                }
+            });
+        } catch (RejectedExecutionException failure) {
+            // Never run cleanup on the caller/event loop, even during saturation or executor shutdown.
+            // No task was accepted: keep the handles and let the next close retry.
+            completion.tryFailure(failure);
+        }
+    }
+
+    private boolean listenerClosed() {
+        io.netty.channel.Channel listener = channel;
+        return listener == null || (!listener.isOpen() && listener.closeFuture().isSuccess());
+    }
+
+    private void closeListener(long timeout, Promise<Void> completion) {
+        if (listenerClosed()) {
+            // In particular, never enqueue another close/listener onto an already terminated boss loop.
+            closeResources(timeout, completion);
+            return;
+        }
+        channel.close()
+                .addListener(closed -> executeClose(completion, () -> {
+                    if (!closed.isSuccess()) {
+                        failClose(completion, closed.cause());
+                    } else if (!listenerClosed()) {
+                        failClose(completion, new IllegalStateException("Listening channel close is not confirmed"));
+                    } else {
+                        closeResources(timeout, completion);
+                    }
+                }));
+    }
+
+    private void closeResources(long timeout, Promise<Void> completion) {
+        if (closingClients == null) {
+            closingClients = Collections.newSetFromMap(new IdentityHashMap<>());
+            closedProtocols = Collections.newSetFromMap(new IdentityHashMap<>());
+        }
+        // Retain accepted sockets even if NettyChannel.close removes their wrappers from dubboChannels.
+        closingClients.addAll(getChannels());
+        Throwable failure = null;
+        for (Channel client : closingClients) {
+            if (!clientClosed(client)) {
+                try {
+                    client.close();
+                } catch (Throwable t) {
+                    failure = t;
+                }
+            }
+        }
+        Map<String, WireProtocol> protocols = getProtocols();
+        if (protocols != null) {
+            for (WireProtocol protocol : protocols.values()) {
+                if (!closedProtocols.contains(protocol)) {
                     try {
-                        channel.close();
-                    } catch (Throwable e) {
-                        logger.warn(TRANSPORT_FAILED_CLOSE, "", "", e.getMessage(), e);
+                        protocol.close();
+                        closedProtocols.add(protocol);
+                    } catch (Throwable t) {
+                        failure = t;
                     }
                 }
             }
-        } catch (Throwable e) {
-            logger.warn(TRANSPORT_FAILED_CLOSE, "", "", e.getMessage(), e);
         }
-
-        for (WireProtocol protocol : getProtocols().values()) {
-            protocol.close();
+        if (failure != null) {
+            failClose(completion, failure);
+            return;
         }
+        closeBootstrap(timeout, completion);
+    }
 
-        closeBootstrap();
+    private boolean clientClosed(Channel client) {
+        if (client instanceof NettyChannel) {
+            io.netty.channel.Channel socket = ((NettyChannel) client).getNioChannel();
+            return !socket.isOpen() && socket.closeFuture().isSuccess();
+        }
+        return client.isClosed() && !client.isConnected();
+    }
+
+    private Future<?> shutdownGroup(EventLoopGroup group, Future<?> previous, long timeout) {
+        if (group == null) {
+            return ImmediateEventExecutor.INSTANCE.newSucceededFuture(null);
+        }
+        if (group.isTerminated()) {
+            return group.terminationFuture();
+        }
+        if (previous != null && (!previous.isDone() || previous.isSuccess())) {
+            return previous;
+        }
+        return group.shutdownGracefully(Math.min(2000L, timeout), timeout, MILLISECONDS);
+    }
+
+    private void closeBootstrap(long timeout, Promise<Void> completion) {
+        Throwable failure = null;
+        // Attempt both independently. Preserve each accepted shutdown so retries neither lose nor duplicate it.
+        try {
+            bossShutdown = shutdownGroup(bossGroup, bossShutdown, timeout);
+        } catch (Throwable t) {
+            failure = t;
+        }
+        try {
+            workerShutdown = shutdownGroup(workerGroup, workerShutdown, timeout);
+        } catch (Throwable t) {
+            failure = t;
+        }
+        if (failure != null) {
+            failClose(completion, failure);
+            return;
+        }
+        Future<?> boss = bossShutdown;
+        Future<?> worker = workerShutdown;
+        AtomicBoolean confirmed = new AtomicBoolean();
+        Runnable check = () -> {
+            if ((boss.isDone() && !boss.isSuccess())
+                    || (worker.isDone() && !worker.isSuccess())
+                    || (boss.isSuccess() && worker.isSuccess())) {
+                if (confirmed.compareAndSet(false, true)) {
+                    try {
+                        completeShutdown(boss, worker, completion);
+                    } catch (Throwable t) {
+                        failClose(completion, t);
+                    }
+                }
+            }
+        };
+        boss.addListener(ignored -> check.run());
+        worker.addListener(ignored -> check.run());
+    }
+
+    private boolean groupTerminated(EventLoopGroup group) {
+        return group == null
+                || (group.isTerminated() && group.terminationFuture().isSuccess());
+    }
+
+    private void completeShutdown(Future<?> boss, Future<?> worker, Promise<Void> completion) {
+        if (completion.isDone()) {
+            return;
+        }
+        if (boss.isDone() && !boss.isSuccess()) {
+            failClose(completion, boss.cause());
+        } else if (worker.isDone() && !worker.isSuccess()) {
+            failClose(completion, worker.cause());
+        } else if (boss.isSuccess() && worker.isSuccess()) {
+            if (!listenerClosed()
+                    || !groupTerminated(bossGroup)
+                    || !groupTerminated(workerGroup)
+                    || closingClients.stream().anyMatch(client -> !clientClosed(client))) {
+                failClose(completion, new IllegalStateException("Server resources are not confirmed closed"));
+                return;
+            }
+            // Publish closure only after sockets, protocols and both groups have actually completed.
+            markClosed();
+            completion.trySuccess(null);
+        }
+    }
+
+    private void failClose(Promise<Void> completion, Throwable failure) {
+        Throwable cause = failure == null ? new IllegalStateException("Server close was not confirmed") : failure;
+        logger.warn(TRANSPORT_FAILED_CLOSE, "", "", cause.getMessage(), cause);
+        completion.tryFailure(cause);
     }
 
     @Override
     protected int getChannelsSize() {
-        return dubboChannels.size();
+        return dubboChannels == null ? 0 : dubboChannels.size();
     }
 
     public boolean isBound() {
-        return channel.isActive();
+        io.netty.channel.Channel boundChannel = channel;
+        return boundChannel != null && boundChannel.isActive();
     }
 
     @Override
     public Collection<Channel> getChannels() {
-        Collection<Channel> chs = new ArrayList<>(this.dubboChannels.size());
-        chs.addAll(this.dubboChannels.values());
-        return chs;
+        Map<String, Channel> clients = dubboChannels;
+        return clients == null ? Collections.emptyList() : new ArrayList<>(clients.values());
     }
 
     @Override
     public Channel getChannel(InetSocketAddress remoteAddress) {
-        return dubboChannels.get(NetUtils.toAddressString(remoteAddress));
+        return dubboChannels == null ? null : dubboChannels.get(NetUtils.toAddressString(remoteAddress));
     }
 
     public InetSocketAddress getLocalAddress() {
-        return (InetSocketAddress) channel.localAddress();
+        InetSocketAddress address = boundAddress;
+        return address == null ? super.getLocalAddress() : address;
     }
 
     @Override

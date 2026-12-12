@@ -225,7 +225,8 @@ public class GenericHttp2ServerTransportListener extends AbstractServerTransport
         if (inputClosed) {
             closeInput(input, QUEUED);
         }
-        return new Http2InputMessageFrame(message.id(), input, message.isEndStream());
+        return new Http2InputMessageFrame(
+                message.id(), input, message.isEndStream(), message.getDataLength(), message.getFlowControlledBytes());
     }
 
     protected PendingInput newPendingInput(Http2InputMessage message) {

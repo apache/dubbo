@@ -196,6 +196,19 @@ class ClientCallTest {
     }
 
     @Test
+    void failedStreamStartRecyclesReservedDeadlineDeliverySlot() {
+        FrameworkModel framework = mock(FrameworkModel.class);
+        when(framework.getActivateExtensions(ClientStreamFactory.class)).thenReturn(Collections.emptyList());
+        TripleClientCall call = new TripleClientCall(
+                mock(AbstractConnectionClient.class), Runnable::run, framework, mock(TripleWriteQueue.class));
+        int baseline = DeadlineClientCallListener.admittedCalls();
+        DeadlineClientCallListener listener = new DeadlineClientCallListener(call, mock(ClientCall.Listener.class));
+        assertEquals(baseline + 1, DeadlineClientCallListener.admittedCalls());
+        assertThrows(IllegalStateException.class, () -> call.start(new RequestMetadata(), listener));
+        assertEquals(baseline, DeadlineClientCallListener.admittedCalls());
+    }
+
+    @Test
     void failedNativeStreamAllocationReleasesOnlyItsOwnConnectionReference() {
         AbstractConnectionClient connection =
                 mock(AbstractConnectionClient.class, withSettings().useConstructor());

@@ -54,7 +54,8 @@ public class TripleClientCall implements ClientCall, ClientStream.Listener {
     private final Executor executor;
     private final FrameworkModel frameworkModel;
     private final TripleWriteQueue writeQueue;
-    private RequestMetadata requestMetadata;
+    private volatile RequestMetadata requestMetadata;
+    private Compressor pendingCompressor;
     private volatile ClientStream stream;
     private final AtomicBoolean transportCancelled = new AtomicBoolean();
     private final AtomicBoolean connectionReleased = new AtomicBoolean();
@@ -331,11 +332,17 @@ public class TripleClientCall implements ClientCall, ClientStream.Listener {
         }
         final byte[] data;
         boolean encoded = false;
+        SerializedRequest.ByteCopy requestCopy = null;
+        boolean copyHandedOff = false;
         try {
             byte[] retained = requestMetadata.retryAttempt == null
                     ? null
                     : requestMetadata.retryAttempt.getState().getRequest();
-            data = retained == null ? requestMetadata.packableMethod.packRequest(message) : retained;
+            if (retained == null && message instanceof SerializedRequest)
+                requestCopy = ((SerializedRequest) message).copyForSend();
+            data = retained != null
+                    ? retained
+                    : requestCopy != null ? requestCopy.bytes : requestMetadata.packableMethod.packRequest(message);
             if (retained == null && requestMetadata.retryAttempt != null) {
                 requestMetadata.retryAttempt.getState().remember(data);
             }
@@ -347,7 +354,9 @@ public class TripleClientCall implements ClientCall, ClientStream.Listener {
             int compressed = Identity.MESSAGE_ENCODING.equals(requestMetadata.compressor.getMessageEncoding()) ? 0 : 1;
             final byte[] compress = requestMetadata.compressor.compress(data);
             encoded = true;
+            final SerializedRequest.ByteCopy writeCopy = requestCopy;
             stream.sendMessage(compress, compressed).addListener(f -> {
+                if (writeCopy != null) writeCopy.close();
                 diagnostic(
                         "transport.write",
                         f.isSuccess() ? "success" : "failure",
@@ -357,6 +366,7 @@ public class TripleClientCall implements ClientCall, ClientStream.Listener {
                     cancelByLocal(f.cause());
                 }
             });
+            copyHandedOff = true;
         } catch (Throwable t) {
             diagnostic(
                     encoded ? "transport.write" : "codec.client.encode",
@@ -373,12 +383,18 @@ public class TripleClientCall implements ClientCall, ClientStream.Listener {
                             requestMetadata.service, requestMetadata.method.getMethodName()),
                     t);
             cancelByLocal(t);
-            listener.onClose(
-                    TriRpcStatus.INTERNAL
-                            .withDescription("Serialize request failed")
-                            .withCause(t),
+            TriRpcStatus failure = TriRpcStatus.getStatus(t);
+            onComplete(
+                    failure.code == TriRpcStatus.Code.RESOURCE_EXHAUSTED
+                            ? failure
+                            : TriRpcStatus.INTERNAL
+                                    .withDescription("Serialize request failed")
+                                    .withCause(t),
+                    null,
                     null,
                     false);
+        } finally {
+            if (!copyHandedOff && requestCopy != null) requestCopy.close();
         }
     }
     // stream listener end
@@ -400,33 +416,40 @@ public class TripleClientCall implements ClientCall, ClientStream.Listener {
 
     @Override
     public void setCompression(String compression) {
-        requestMetadata.compressor = Compressor.getCompressor(frameworkModel, compression);
+        Compressor selected = Compressor.getCompressor(frameworkModel, compression);
+        synchronized (this) {
+            pendingCompressor = selected;
+            if (requestMetadata != null) requestMetadata.compressor = selected;
+        }
     }
 
     @Override
     public void start(RequestMetadata metadata, ClientCall.Listener responseListener) {
         // Set listener BEFORE creating stream, so onReady() can access it
-        this.requestMetadata = metadata;
-        this.listener = responseListener;
-        this.streamingResponse = responseListener.streamingResponse();
-
-        // Native xDS address withdrawal retires an Invoker, not its already dispatched calls.
-        // Each call keeps the physical connection alive until its own terminal/cancel event.
-        URL connectionUrl = connectionClient.getUrl();
         synchronized (this) {
-            if (!canceled
-                    && !done
-                    && connectionUrl != null
-                    && Boolean.TRUE.equals(connectionUrl.getAttribute(ConnectionStateProvider.BACKOFF_ATTRIBUTE))) {
-                if (!connectionClient.retain()) {
-                    throw TriRpcStatus.UNAVAILABLE
-                            .withDescription("Native connection has been retired")
-                            .asException();
-                }
-                connectionRetained = true;
-            }
+            if (pendingCompressor != null) metadata.compressor = pendingCompressor;
+            this.requestMetadata = metadata;
+            this.listener = responseListener;
+            this.streamingResponse = responseListener.streamingResponse();
         }
+
         try {
+            // Native xDS address withdrawal retires an Invoker, not its already dispatched calls.
+            // Each call keeps the physical connection alive until its own terminal/cancel event.
+            URL connectionUrl = connectionClient.getUrl();
+            synchronized (this) {
+                if (!canceled
+                        && !done
+                        && connectionUrl != null
+                        && Boolean.TRUE.equals(connectionUrl.getAttribute(ConnectionStateProvider.BACKOFF_ATTRIBUTE))) {
+                    if (!connectionClient.retain()) {
+                        throw TriRpcStatus.UNAVAILABLE
+                                .withDescription("Native connection has been retired")
+                                .asException();
+                    }
+                    connectionRetained = true;
+                }
+            }
             ClientStream stream;
             for (ClientStreamFactory factory : frameworkModel.getActivateExtensions(ClientStreamFactory.class)) {
                 stream = factory.createClientStream(connectionClient, frameworkModel, executor, this, writeQueue);
@@ -459,7 +482,12 @@ public class TripleClientCall implements ClientCall, ClientStream.Listener {
             }
             throw new IllegalStateException("No available ClientStreamFactory");
         } catch (RuntimeException | Error error) {
-            cancelByLocal(error);
+            try {
+                cancelByLocal(error);
+            } finally {
+                if (responseListener instanceof DeadlineClientCallListener)
+                    ((DeadlineClientCallListener) responseListener).startFailed();
+            }
             throw error;
         }
     }

@@ -19,15 +19,17 @@ package org.apache.dubbo.remoting.exchange;
 import org.apache.dubbo.common.URL;
 import org.apache.dubbo.common.logger.ErrorTypeAwareLogger;
 import org.apache.dubbo.common.logger.LoggerFactory;
-import org.apache.dubbo.common.utils.ConcurrentHashMapUtils;
 import org.apache.dubbo.remoting.ChannelHandler;
 import org.apache.dubbo.remoting.RemotingException;
 import org.apache.dubbo.remoting.RemotingServer;
 import org.apache.dubbo.remoting.api.connection.AbstractConnectionClient;
 import org.apache.dubbo.remoting.api.pu.AbstractPortUnificationServer;
 import org.apache.dubbo.remoting.api.pu.PortUnificationTransporter;
+import org.apache.dubbo.rpc.model.FrameworkModel;
 
 import java.util.ArrayList;
+import java.util.Map;
+import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 
@@ -40,22 +42,35 @@ public class PortUnificationExchanger {
     private static final ConcurrentMap<String, RemotingServer> servers = new ConcurrentHashMap<>();
 
     public static RemotingServer bind(URL url, ChannelHandler handler) {
-        ConcurrentHashMapUtils.computeIfAbsent(servers, url.getAddress(), addr -> {
-            final AbstractPortUnificationServer server;
-            try {
-                server = getTransporter(url).bind(url, handler);
-            } catch (RemotingException e) {
-                throw new RuntimeException(e);
+        // Publish ownership before registering protocols, including when registration fails.
+        // The same lock protects binding, protocol registration and closing.
+        synchronized (servers) {
+            String addr = url.getAddress();
+            RemotingServer server = servers.get(addr);
+            if (server != null && server.isClosed()) {
+                // A close that outlived its caller's budget is confirmed later; drop the stale ownership then.
+                servers.remove(addr, server);
+                server = null;
             }
-            // server.bind();
-            return server;
-        });
-
-        servers.computeIfPresent(url.getAddress(), (addr, server) -> {
+            if (server == null) {
+                try {
+                    server = getTransporter(url).bind(url, handler);
+                } catch (RemotingException e) {
+                    throw new RuntimeException(e);
+                }
+                servers.put(addr, server);
+            } else {
+                if (server.getUrl().getOrDefaultFrameworkModel() != url.getOrDefaultFrameworkModel()) {
+                    throw new IllegalStateException(
+                            "Port unification address " + addr + " belongs to another framework");
+                }
+                if (((AbstractPortUnificationServer) server).isClosing()) {
+                    throw new IllegalStateException("Port unification server at " + addr + " is closing");
+                }
+            }
             ((AbstractPortUnificationServer) server).addSupportedProtocol(url, handler);
             return server;
-        });
-        return servers.get(url.getAddress());
+        }
     }
 
     public static AbstractConnectionClient connect(URL url, ChannelHandler handler) {
@@ -69,13 +84,36 @@ public class PortUnificationExchanger {
     }
 
     public static void close() {
-        final ArrayList<RemotingServer> toClose = new ArrayList<>(servers.values());
-        servers.clear();
-        for (RemotingServer server : toClose) {
-            try {
-                server.close();
-            } catch (Throwable throwable) {
-                log.error(PROTOCOL_ERROR_CLOSE_SERVER, "", "", "Close all port unification server failed", throwable);
+        closeServers(null);
+    }
+
+    public static void close(FrameworkModel frameworkModel) {
+        closeServers(Objects.requireNonNull(frameworkModel, "frameworkModel"));
+    }
+
+    private static void closeServers(FrameworkModel frameworkModel) {
+        for (Map.Entry<String, RemotingServer> entry : new ArrayList<>(servers.entrySet())) {
+            synchronized (servers) {
+                RemotingServer server = servers.get(entry.getKey());
+                try {
+                    // Do not close a replacement bound after the snapshot, or a different owner's server.
+                    if (server != entry.getValue()
+                            || frameworkModel != null
+                                    && server.getUrl().getOrDefaultFrameworkModel() != frameworkModel) {
+                        continue;
+                    }
+                    server.startClose();
+                    server.close();
+                    if (server.isClosed()) {
+                        servers.remove(entry.getKey(), server);
+                    } else {
+                        throw new IllegalStateException(
+                                "Port unification server at " + entry.getKey() + " is not closed");
+                    }
+                } catch (Throwable throwable) {
+                    // Retain ownership until a retry completes and the server reports closed.
+                    log.error(PROTOCOL_ERROR_CLOSE_SERVER, "", "", "Close port unification server failed", throwable);
+                }
             }
         }
     }

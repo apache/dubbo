@@ -16,6 +16,7 @@
  */
 package org.apache.dubbo.rpc.protocol.tri.call;
 
+import org.apache.dubbo.common.utils.NamedThreadFactory;
 import org.apache.dubbo.rpc.AppResponse;
 import org.apache.dubbo.rpc.TimeoutCountDown;
 import org.apache.dubbo.rpc.TriRpcStatus;
@@ -23,40 +24,74 @@ import org.apache.dubbo.rpc.protocol.tri.DeadlineFuture;
 
 import java.util.Collections;
 import java.util.Map;
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.Semaphore;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /** Locally enforces a streaming call deadline and serializes terminal delivery with response messages. */
 public final class DeadlineClientCallListener implements ClientCall.Listener {
+    // A slot reserves cancellation delivery before a stream starts. Never fall back onto the timer.
+    static final int MAX_DEADLINE_CALLS = 1024;
+    private static final Semaphore SLOTS = new Semaphore(MAX_DEADLINE_CALLS);
+    private static final ThreadPoolExecutor CANCELLATIONS = new ThreadPoolExecutor(
+            4,
+            4,
+            30,
+            TimeUnit.SECONDS,
+            new ArrayBlockingQueue<>(MAX_DEADLINE_CALLS),
+            new NamedThreadFactory("dubbo-triple-cancellation", true));
+
+    static {
+        CANCELLATIONS.allowCoreThreadTimeOut(true);
+    }
+
     private final ClientCall call;
     private final ClientCall.Listener delegate;
     private final AtomicBoolean closed = new AtomicBoolean();
-    private ExecutorService deliveryExecutor;
+    private final AtomicInteger remainingDelivery = new AtomicInteger(2);
+    private final Object timerLock = new Object();
+    private volatile ExecutorService deliveryExecutor;
     private DeadlineFuture timer;
 
     public DeadlineClientCallListener(ClientCall call, ClientCall.Listener delegate) {
+        if (!SLOTS.tryAcquire()) {
+            throw TriRpcStatus.fromCode(TriRpcStatus.Code.RESOURCE_EXHAUSTED)
+                    .withDescription("Triple streaming deadline delivery budget exhausted")
+                    .asException();
+        }
         this.call = call;
         this.delegate = delegate;
     }
 
+    void startFailed() {
+        if (closed.compareAndSet(false, true)) SLOTS.release();
+    }
+
+    static int admittedCalls() {
+        return MAX_DEADLINE_CALLS - SLOTS.availablePermits();
+    }
+
     /** Arm after start() has installed the stream; completion before arming creates no timer. */
-    public synchronized void arm(TimeoutCountDown deadline, ExecutorService executor) {
-        if (closed.get()) {
-            return;
-        }
-        deliveryExecutor = executor;
-        long remaining = deadline.timeRemaining(TimeUnit.MILLISECONDS);
-        if (remaining <= 0) {
-            expire();
-            return;
-        }
-        timer = DeadlineFuture.newFuture("stream", "stream", "", (int) Math.min(remaining, Integer.MAX_VALUE), null);
-        timer.whenComplete((response, error) -> {
-            if (error != null || (response != null && response.hasException())) {
+    public void arm(TimeoutCountDown deadline, ExecutorService executor) {
+        synchronized (timerLock) {
+            if (closed.get()) return;
+            deliveryExecutor = executor;
+            long remaining = deadline.timeRemaining(TimeUnit.MILLISECONDS);
+            if (remaining <= 0) {
                 expire();
+                return;
             }
-        });
+            timer = DeadlineFuture.newFuture(
+                    "stream", "stream", "", (int) Math.min(remaining, Integer.MAX_VALUE), null);
+            timer.whenComplete((response, error) -> {
+                if (error != null || (response != null && response.hasException())) expire();
+            });
+        }
     }
 
     private void expire() {
@@ -64,21 +99,39 @@ public final class DeadlineClientCallListener implements ClientCall.Listener {
             return;
         }
         TriRpcStatus status = TriRpcStatus.DEADLINE_EXCEEDED.withDescription("Call deadline exceeded");
-        try {
-            call.cancelByLocal(status.asException());
-        } finally {
-            Runnable terminal = () -> {
-                synchronized (this) {
-                    delegate.onClose(status, Collections.emptyMap(), false);
+        // cancelByLocal includes synchronous CancellationContext listeners, not just transport state.
+        CANCELLATIONS.execute(() -> {
+            try {
+                call.cancelByLocal(status.asException());
+            } finally {
+                Runnable terminal = () -> {
+                    try {
+                        synchronized (this) {
+                            delegate.onClose(status, Collections.emptyMap(), false);
+                        }
+                    } finally {
+                        deliveryFinished();
+                    }
+                };
+                try {
+                    // Transport cancellation is independent of the user's in-flight onNext lock.
+                    if (deliveryExecutor == null) terminal.run();
+                    else {
+                        try {
+                            deliveryExecutor.execute(terminal);
+                        } catch (RejectedExecutionException rejected) {
+                            terminal.run(); // Already on the bounded cancellation worker, never the timer.
+                        }
+                    }
+                } finally {
+                    deliveryFinished();
                 }
-            };
-            // Transport cancellation must not wait for a user's in-flight onNext callback.
-            if (deliveryExecutor == null) {
-                terminal.run();
-            } else {
-                deliveryExecutor.execute(terminal);
             }
-        }
+        });
+    }
+
+    private void deliveryFinished() {
+        if (remainingDelivery.decrementAndGet() == 0) SLOTS.release();
     }
 
     @Override
@@ -105,11 +158,15 @@ public final class DeadlineClientCallListener implements ClientCall.Listener {
         if (!closed.compareAndSet(false, true)) {
             return;
         }
-        synchronized (this) {
-            if (timer != null) {
-                timer.received(TriRpcStatus.OK, new AppResponse());
+        try {
+            synchronized (timerLock) {
+                if (timer != null) timer.received(TriRpcStatus.OK, new AppResponse());
             }
-            delegate.onClose(status, trailers, triException);
+            synchronized (this) {
+                delegate.onClose(status, trailers, triException);
+            }
+        } finally {
+            SLOTS.release();
         }
     }
 
