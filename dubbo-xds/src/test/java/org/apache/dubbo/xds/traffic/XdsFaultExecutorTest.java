@@ -17,6 +17,7 @@
 package org.apache.dubbo.xds.traffic;
 
 import org.apache.dubbo.common.URL;
+import org.apache.dubbo.common.stream.ClientResponseObserver;
 import org.apache.dubbo.common.stream.StreamObserver;
 import org.apache.dubbo.rpc.AppResponse;
 import org.apache.dubbo.rpc.AsyncRpcResult;
@@ -255,7 +256,7 @@ class XdsFaultExecutorTest {
                 }
                 assertTrue(entered.await(3, TimeUnit.SECONDS));
                 URL url = URL.valueOf("tri://localhost/test?async=true", framework.newApplication());
-                StreamObserver<Object> response = mock(StreamObserver.class);
+                ClientResponseObserver<Object, Object> response = mock(ClientResponseObserver.class);
                 doAnswer(ignored -> {
                             assertTrue(Thread.currentThread().getName().startsWith("dubbo-xds-worker"));
                             terminal.countDown();
@@ -272,6 +273,7 @@ class XdsFaultExecutorTest {
                     dispatched.incrementAndGet();
                     return new AppResponse();
                 });
+                verify(response).beforeStart(any());
                 assertEquals(0, executor.snapshot().bytes, "Queued encoding has not allocated any message bytes");
                 XdsExecutionPoolTest.await(() -> executor.snapshot().timers == 0 && executor.snapshot().bytes == 0);
                 assertEquals(1, executor.snapshot().pending, "Only terminal delivery remains queued");

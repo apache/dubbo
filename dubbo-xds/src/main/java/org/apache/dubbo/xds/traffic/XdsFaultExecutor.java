@@ -215,8 +215,6 @@ public final class XdsFaultExecutor implements AutoCloseable {
             try {
                 if (finished.get()) return;
                 if (stream != null) {
-                    stream.prepare();
-                    if (finished.get()) return;
                     Object[] args = invocation.getArguments();
                     if (type == RpcType.SERVER_STREAM && args.length == 2) {
                         // Registered, cancellable and timed before entering any codec. No call/gate lock here.
@@ -268,13 +266,18 @@ public final class XdsFaultExecutor implements AutoCloseable {
                 });
         }
 
-        synchronized void start() {
-            if (finished.get()) return;
-            expiry = permit.schedule(
-                    () -> fail(TriRpcStatus.DEADLINE_EXCEEDED.withDescription(
-                            "Call deadline exceeded during xDS readiness or fault wait")),
-                    Math.max(0, deadline.timeRemaining(TimeUnit.NANOSECONDS)),
-                    TimeUnit.NANOSECONDS);
+        void start() {
+            synchronized (this) {
+                if (finished.get()) return;
+                expiry = permit.schedule(
+                        () -> fail(TriRpcStatus.DEADLINE_EXCEEDED.withDescription(
+                                "Call deadline exceeded during xDS readiness or fault wait")),
+                        Math.max(0, deadline.timeRemaining(TimeUnit.NANOSECONDS)),
+                        TimeUnit.NANOSECONDS);
+            }
+            // Configure flow control before returning the writer. The deadline and cancellation
+            // must remain able to retire the call while the application runs beforeStart.
+            if (stream != null) stream.prepare();
             enqueue(this::initialize);
         }
 
