@@ -147,7 +147,9 @@ public class NettyH2StreamChannel implements H2StreamChannel {
             LOGGER.debug("Stream {} not found in connection, skip consumeBytes", streamId);
             return;
         }
-        http2Connection.local().flowController().consumeBytes(stream, numBytes);
+        if (http2Connection.local().flowController().consumeBytes(stream, numBytes)) {
+            http2StreamChannel.parent().flush();
+        }
     }
 
     @Override

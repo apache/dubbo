@@ -63,6 +63,106 @@ class LengthFieldStreamingDecoderTest {
         assertTrue(inputStream.closed);
     }
 
+    @ParameterizedTest
+    @ValueSource(ints = {2, 5, 7})
+    void creditsBufferedBytesWhenListenerIsRegistered(int split) {
+        LengthFieldStreamingDecoder decoder = new LengthFieldStreamingDecoder(1, 4);
+        byte[] frame = {0, 0, 0, 0, 3, 10, 1, 'a'};
+        decoder.request(1);
+        decoder.decode(new ByteArrayInputStream(frame, 0, split));
+
+        ProtobufFragmentListener listener = new ProtobufFragmentListener();
+        decoder.setFragmentListener(listener);
+        assertEquals(Arrays.asList(split), listener.bytesRead);
+        assertTrue(listener.values.isEmpty());
+
+        decoder.decode(new ByteArrayInputStream(frame, split, frame.length - split));
+        assertEquals(Arrays.asList(split, frame.length - split), listener.bytesRead);
+        assertEquals(Arrays.asList("a"), listener.values);
+    }
+
+    @Test
+    void deliversBufferedEmptyMessageBeforeClosingWhenListenerArrives() {
+        LengthFieldStreamingDecoder decoder = new LengthFieldStreamingDecoder(1, 4);
+        decoder.request(1);
+        decoder.decode(new ByteArrayInputStream(new byte[5]));
+        decoder.close();
+
+        ProtobufFragmentListener listener = new ProtobufFragmentListener();
+        decoder.setFragmentListener(listener);
+
+        assertEquals(Arrays.asList(5), listener.bytesRead);
+        assertEquals(Arrays.asList(""), listener.values);
+        assertEquals(1, listener.messagesAtClose);
+    }
+
+    @Test
+    void closeDoesNotRetryAnEmptyMessageRejectedByTheListener() {
+        LengthFieldStreamingDecoder decoder = new LengthFieldStreamingDecoder(1, 4);
+        ProtobufFragmentListener listener = new ProtobufFragmentListener();
+        listener.afterMessage = () -> {
+            throw new IllegalStateException();
+        };
+        decoder.setFragmentListener(listener);
+        decoder.request(1);
+
+        assertThrows(IllegalStateException.class, () -> decoder.decode(new ByteArrayInputStream(new byte[5])));
+        decoder.close();
+
+        assertEquals(Arrays.asList(""), listener.values);
+        assertEquals(Arrays.asList(5), listener.bytesRead);
+        assertEquals(1, listener.messagesAtClose);
+    }
+
+    @Test
+    void deliversDataReceivedDuringCreditCallbackWithoutAnotherRequest() {
+        LengthFieldStreamingDecoder decoder = new LengthFieldStreamingDecoder(1, 4);
+        ProtobufFragmentListener listener = new ProtobufFragmentListener();
+        listener.onCredit = () -> {
+            if (listener.bytesRead.size() == 1) {
+                decoder.decode(new ByteArrayInputStream(new byte[] {0, 0, 3, 10, 1, 'a'}));
+            }
+        };
+        decoder.setFragmentListener(listener);
+        decoder.request(1);
+        decoder.decode(new ByteArrayInputStream(new byte[2]));
+
+        assertEquals(Arrays.asList(2, 6), listener.bytesRead);
+        assertEquals(Arrays.asList("a"), listener.values);
+    }
+
+    @Test
+    void stopsCreditingBufferedDataWhenListenerClosesStream() {
+        LengthFieldStreamingDecoder decoder = new LengthFieldStreamingDecoder(1, 4);
+        ProtobufFragmentListener listener = new ProtobufFragmentListener();
+        listener.afterMessage = decoder::onStreamClosed;
+        decoder.setFragmentListener(listener);
+        decoder.request(2);
+        decoder.decode(new ByteArrayInputStream(new byte[] {0, 0, 0, 0, 3, 10, 1, 'a', 0, 0}));
+
+        assertEquals(Arrays.asList("a"), listener.values);
+        assertEquals(Arrays.asList(8), listener.bytesRead);
+
+        ProtobufFragmentListener replacement = new ProtobufFragmentListener();
+        decoder.setFragmentListener(replacement);
+        assertTrue(replacement.bytesRead.isEmpty());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void onlyForcedCloseDuringCreditCallbackDiscardsAnEmptyMessage(boolean forced) {
+        LengthFieldStreamingDecoder decoder = new LengthFieldStreamingDecoder(1, 4);
+        ProtobufFragmentListener listener = new ProtobufFragmentListener();
+        listener.onCredit = forced ? decoder::onStreamClosed : decoder::close;
+        decoder.setFragmentListener(listener);
+        decoder.request(1);
+        decoder.decode(new ByteArrayInputStream(new byte[5]));
+
+        assertEquals(Arrays.asList(5), listener.bytesRead);
+        assertEquals(forced ? 0 : 1, listener.values.size());
+        assertEquals(forced ? -1 : 1, listener.messagesAtClose);
+    }
+
     @Test
     void deliversEmptyProtobufPayload() {
         LengthFieldStreamingDecoder decoder = new LengthFieldStreamingDecoder(1, 4);
@@ -113,11 +213,13 @@ class LengthFieldStreamingDecoderTest {
 
         decoder.decode(new ByteArrayInputStream(Arrays.copyOfRange(frames, 0, split)));
         assertEquals(split == 5 ? 1 : 0, listener.values.size());
+        assertEquals(Arrays.asList(split), listener.bytesRead);
         decoder.decode(new ByteArrayInputStream(Arrays.copyOfRange(frames, split, frames.length)));
 
         assertEquals(Arrays.asList("", "a"), listener.values);
         assertEquals(Arrays.asList(0, 3), listener.lengths);
-        assertEquals(Arrays.asList(5, 8), listener.bytesRead);
+        List<Integer> expectedCredits = split == 5 ? Arrays.asList(5, 8) : Arrays.asList(split, 5 - split, 8);
+        assertEquals(expectedCredits, listener.bytesRead);
     }
 
     @Test
@@ -157,10 +259,19 @@ class LengthFieldStreamingDecoderTest {
         private final List<String> values = new ArrayList<>();
         private final List<Integer> lengths = new ArrayList<>();
         private final List<Integer> bytesRead = new ArrayList<>();
+        private Runnable onCredit = () -> {};
+        private Runnable afterMessage = () -> {};
+        private int messagesAtClose = -1;
 
         @Override
         public void bytesRead(int numBytes) {
             bytesRead.add(numBytes);
+            onCredit.run();
+        }
+
+        @Override
+        public void onClose() {
+            messagesAtClose = values.size();
         }
 
         @Override
@@ -171,6 +282,7 @@ class LengthFieldStreamingDecoderTest {
                 assertEquals(0, rawMessage.available());
                 assertEquals(-1, rawMessage.read());
                 assertEquals(-1, rawMessage.read(new byte[1]));
+                afterMessage.run();
             } catch (IOException e) {
                 fail(e);
             }
