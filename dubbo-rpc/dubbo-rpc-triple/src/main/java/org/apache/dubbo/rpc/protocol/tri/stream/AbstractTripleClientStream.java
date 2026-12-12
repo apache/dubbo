@@ -663,9 +663,33 @@ public abstract class AbstractTripleClientStream extends AbstractStream implemen
                 handleH2TransportError(TriRpcStatus.INTERNAL.withDescription("headers not received before payload"));
                 return;
             }
-            // Use ByteBufInputStream to adapt ByteBuf to InputStream
-            // The second parameter 'true' means release ByteBuf after reading
-            deframer.decode(new ByteBufInputStream(data, true));
+            // Use ByteBufInputStream to adapt ByteBuf to InputStream.
+            // The second parameter 'true' means release ByteBuf when the stream is closed.
+            // NOTE: We must NOT close this stream here because deframer holds a reference
+            // to it via accumulate.addInputStream(). The stream will be closed later (releasing
+            // the underlying ByteBuf) when accumulate.close() is called via deframer.close().
+            // Closing it here would prematurely invalidate data that deframer still needs
+            // for subsequent deserialization, causing "Deserialize response failed".
+            try {
+                deframer.decode(new ByteBufInputStream(data, true));
+            } catch (Throwable t) {
+                // decode() threw — e.g. DecodeException from invalid gRPC length field.
+                // We must immediately close the accumulate to release the ByteBuf that was
+                // added via accumulate.addInputStream() before decode() failed.
+                // deframer.close() takes a deferred (stalled-aware) path which never executes
+                // in the decode-failure case because state stays HEADER; onStreamClosed()
+                // calls accumulate.close() directly and now, releasing the ByteBuf.
+                try {
+                    deframer.onStreamClosed();
+                } catch (Exception ignore) {
+                    // accumulate.close() may throw; safe to ignore — ByteBuf is released
+                }
+                // Route through handleH2TransportError so the caller is notified instead
+                // of silently waiting until request timeout.
+                handleH2TransportError(TriRpcStatus.INTERNAL
+                        .withDescription("Failed to decode triple response data: " + t.getMessage())
+                        .withCause(t));
+            }
         }
 
         @Override
