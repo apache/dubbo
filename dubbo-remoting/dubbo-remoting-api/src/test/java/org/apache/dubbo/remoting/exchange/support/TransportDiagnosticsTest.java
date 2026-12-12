@@ -39,6 +39,7 @@ import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 
+import static org.awaitility.Awaitility.await;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
@@ -97,6 +98,7 @@ class TransportDiagnosticsTest {
         ExecutionException failure = assertThrows(ExecutionException.class, () -> future.get(5, TimeUnit.SECONDS));
         assertTrue(assertInstanceOf(TimeoutException.class, failure.getCause()).isServerSide());
         assertNull(DefaultFuture.getFuture(request.getId()));
+        await().atMost(5, TimeUnit.SECONDS).until(() -> !DefaultFuture.hasFuture(channel));
         assertEquals(observer, DefaultFuture.findDiagnosticSpan(request.getId()));
         assertEquals(
                 "RESPONSE_WAIT_TIMEOUT", observer.event("transport.timeout").get("reason"));
@@ -109,7 +111,6 @@ class TransportDiagnosticsTest {
         assertEquals("LATE_RESPONSE", evidence.get("reason"));
         assertNotNull(evidence.get("afterTimeoutMillis"));
         assertNull(DefaultFuture.findDiagnosticSpan(request.getId()));
-        assertFalse(DefaultFuture.hasFuture(channel));
     }
 
     @Test

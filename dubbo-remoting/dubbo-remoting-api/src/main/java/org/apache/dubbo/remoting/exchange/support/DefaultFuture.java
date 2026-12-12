@@ -519,15 +519,17 @@ public class DefaultFuture extends CompletableFuture<Object> {
             if (executor != null && !executor.isShutdown()) {
                 try {
                     executor.execute(() -> notifyTimeout(future, timerFiredNanos));
-                    return;
                 } catch (RejectedExecutionException e) {
-                    if (!(executor instanceof ThreadlessExecutor) || !executor.isShutdown()) {
-                        notifyExecutionError(future, e);
-                        throw e;
+                    if (executor instanceof ThreadlessExecutor && executor.isShutdown()) {
+                        notifyTimeout(future, timerFiredNanos);
+                        return;
                     }
+                    notifyExecutionError(future, e);
+                    throw e;
                 }
+            } else {
+                notifyTimeout(future, timerFiredNanos);
             }
-            notifyTimeout(future, timerFiredNanos);
         }
 
         private void notifyTimeout(DefaultFuture future, long timerFiredNanos) {

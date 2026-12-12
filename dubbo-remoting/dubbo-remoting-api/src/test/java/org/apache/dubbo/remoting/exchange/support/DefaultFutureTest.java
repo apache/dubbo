@@ -31,6 +31,7 @@ import java.time.format.DateTimeFormatter;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.SynchronousQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
@@ -201,24 +202,48 @@ class DefaultFutureTest {
     }
 
     @Test
-    void testTimeoutWithRejectedExecution() {
+    void saturatedPoolRejectsTimeoutCallback() {
         ThreadPoolExecutor executor = new ThreadPoolExecutor(1, 1, 0, TimeUnit.SECONDS, new SynchronousQueue<>());
         CompletableFuture<Void> releaseWorker = new CompletableFuture<>();
         try {
             executor.execute(releaseWorker::join);
-            Channel channel = new MockedChannel();
-            Request request = new Request();
-            DefaultFuture future = DefaultFuture.newFuture(channel, request, 10, executor);
-
-            ExecutionException failure =
-                    Assertions.assertThrows(ExecutionException.class, () -> future.get(5, TimeUnit.SECONDS));
-            Assertions.assertEquals(RemotingException.class, failure.getCause().getClass());
-            Assertions.assertTrue(failure.getCause().getMessage().contains("Executor rejected the task"));
-            Assertions.assertNull(DefaultFuture.getFuture(request.getId()));
+            assertTimeoutSubmissionRejected(executor);
         } finally {
             releaseWorker.complete(null);
             executor.shutdown();
         }
+    }
+
+    @Test
+    void poolShuttingDownDuringSubmissionStillReportsRejection() {
+        assertTimeoutSubmissionRejected(new ThreadPoolExecutor(1, 1, 0, TimeUnit.SECONDS, new SynchronousQueue<>()) {
+            @Override
+            public void execute(Runnable task) {
+                shutdown();
+                super.execute(task);
+            }
+        });
+    }
+
+    @Test
+    void activeThreadlessExecutorStillReportsRejection() {
+        assertTimeoutSubmissionRejected(new ThreadlessExecutor() {
+            @Override
+            public void execute(Runnable task) {
+                throw new RejectedExecutionException();
+            }
+        });
+    }
+
+    private static void assertTimeoutSubmissionRejected(ExecutorService executor) {
+        Request request = new Request();
+        DefaultFuture future = DefaultFuture.newFuture(new MockedChannel(), request, 10, executor);
+
+        ExecutionException failure =
+                Assertions.assertThrows(ExecutionException.class, () -> future.get(5, TimeUnit.SECONDS));
+        Assertions.assertEquals(RemotingException.class, failure.getCause().getClass());
+        Assertions.assertTrue(failure.getCause().getMessage().contains("Executor rejected the task"));
+        Assertions.assertNull(DefaultFuture.getFuture(request.getId()));
     }
 
     @Test
