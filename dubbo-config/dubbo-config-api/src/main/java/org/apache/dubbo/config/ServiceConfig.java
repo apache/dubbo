@@ -705,10 +705,27 @@ public class ServiceConfig<T> extends ServiceConfigBase<T> {
         AbstractConfig.appendParameters(map, provider);
         AbstractConfig.appendParameters(map, protocolConfig);
         AbstractConfig.appendParameters(map, this);
+        if ("tri".equals(protocolConfig.getName())) {
+            if (protocolConfig.getTriple() != null) {
+                putContentTypes(
+                        map,
+                        "tri.protocol.content-types",
+                        protocolConfig.getTriple().getContentTypes());
+            }
+            if (provider != null) {
+                putContentTypes(map, "tri.provider.content-types", provider.getContentTypes());
+            }
+            putContentTypes(map, "tri.content-types", getContentTypes());
+        }
 
         // append params with method configs,
         if (CollectionUtils.isNotEmpty(getMethods())) {
-            getMethods().forEach(method -> appendParametersWithMethod(method, map));
+            getMethods().forEach(method -> {
+                appendParametersWithMethod(method, map);
+                if ("tri".equals(protocolConfig.getName())) {
+                    putContentTypes(map, method.getName() + ".tri.content-types", method.getContentTypes());
+                }
+            });
         }
 
         if (isGeneric(generic)) {
@@ -753,6 +770,12 @@ public class ServiceConfig<T> extends ServiceConfigBase<T> {
         }
 
         return map;
+    }
+
+    private static void putContentTypes(Map<String, String> params, String key, String[] types) {
+        if (types != null) {
+            params.put(key, String.join(",", types));
+        }
     }
 
     private void appendParametersWithMethod(MethodConfig method, Map<String, String> params) {

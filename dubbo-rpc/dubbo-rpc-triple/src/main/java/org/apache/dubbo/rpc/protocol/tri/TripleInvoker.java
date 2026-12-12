@@ -27,6 +27,8 @@ import org.apache.dubbo.common.stream.StreamObserver;
 import org.apache.dubbo.common.threadpool.ThreadlessExecutor;
 import org.apache.dubbo.common.utils.ConcurrentHashMapUtils;
 import org.apache.dubbo.common.utils.SystemPropertyConfigUtils;
+import org.apache.dubbo.config.context.ConfigManager;
+import org.apache.dubbo.config.nested.TripleConfig;
 import org.apache.dubbo.remoting.Constants;
 import org.apache.dubbo.remoting.api.connection.AbstractConnectionClient;
 import org.apache.dubbo.remoting.api.connection.ConnectionStateProvider;
@@ -62,7 +64,9 @@ import org.apache.dubbo.rpc.protocol.tri.compressor.Compressor;
 import org.apache.dubbo.rpc.protocol.tri.compressor.DeCompressor;
 import org.apache.dubbo.rpc.protocol.tri.compressor.Identity;
 import org.apache.dubbo.rpc.protocol.tri.h12.grpc.GrpcUtils;
+import org.apache.dubbo.rpc.protocol.tri.h12.grpc.JavaJsonPackableMethod;
 import org.apache.dubbo.rpc.protocol.tri.observer.ClientCallToObserverAdapter;
+import org.apache.dubbo.rpc.protocol.tri.stream.Http1TripleClient;
 import org.apache.dubbo.rpc.protocol.tri.transport.TripleWriteQueue;
 import org.apache.dubbo.rpc.service.ServiceDescriptorInternalCache;
 import org.apache.dubbo.rpc.support.RpcUtils;
@@ -97,6 +101,7 @@ public class TripleInvoker<T> extends AbstractInvoker<T> {
     private static final ErrorTypeAwareLogger LOGGER = LoggerFactory.getErrorTypeAwareLogger(TripleInvoker.class);
 
     private final AbstractConnectionClient connectionClient;
+    private final Http1TripleClient http1;
     private final ReentrantLock destroyLock = new ReentrantLock();
     private final Set<Invoker<?>> invokers;
     private final ExecutorService streamExecutor;
@@ -107,6 +112,7 @@ public class TripleInvoker<T> extends AbstractInvoker<T> {
             CommonConstants.ThirdPartyProperty.SET_FUTURE_IN_SYNC_MODE, "true"));
     private final PackableMethodFactory packableMethodFactory;
     private final ConcurrentHashMap<MethodDescriptor, PackableMethod> packableMethodCache = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<MethodDescriptor, PackableMethod> jsonMethodCache = new ConcurrentHashMap<>();
     private static Compressor compressor;
 
     public TripleInvoker(
@@ -116,11 +122,15 @@ public class TripleInvoker<T> extends AbstractInvoker<T> {
             AbstractConnectionClient connectionClient,
             Set<Invoker<?>> invokers,
             ExecutorService streamExecutor) {
-        super(serviceType, url.putAttribute(ConnectionStateProvider.ATTRIBUTE, connectionClient), new String[] {
-            INTERFACE_KEY, GROUP_KEY, TOKEN_KEY
-        });
+        super(
+                serviceType,
+                connectionClient == null ? url : url.putAttribute(ConnectionStateProvider.ATTRIBUTE, connectionClient),
+                new String[] {INTERFACE_KEY, GROUP_KEY, TOKEN_KEY});
         this.invokers = invokers;
         this.connectionClient = connectionClient;
+        this.http1 = connectionClient == null
+                ? new Http1TripleClient(url, TripleConstants.HTTPS_SCHEME.equals(getSchemeFromUrl(url)))
+                : null;
         this.acceptEncodings = acceptEncodings;
         this.streamExecutor = streamExecutor;
         this.packableMethodFactory = TripleRequestPacker.factory(url);
@@ -146,13 +156,14 @@ public class TripleInvoker<T> extends AbstractInvoker<T> {
 
     @Override
     protected Result doInvoke(final Invocation invocation) {
+        boolean connected = http1 != null || connectionClient.isConnected();
         RpcDiagnostics.stage(
                 invocation,
                 "transport.connection",
-                connectionClient.isConnected() ? "success" : "failure",
-                connectionClient.isConnected() ? "" : "NETWORK",
-                RpcDiagnostics.fields("connected", connectionClient.isConnected(), "protocol", "tri"));
-        if (!connectionClient.isConnected()) {
+                connected ? "success" : "failure",
+                connected ? "" : "NETWORK",
+                RpcDiagnostics.fields("connected", connected, "protocol", "tri"));
+        if (!connected) {
             CompletableFuture<AppResponse> future = new CompletableFuture<>();
             RpcException exception = TriRpcStatus.UNAVAILABLE
                     .withDescription(String.format("upstream %s is unavailable", getUrl().getAddress()))
@@ -166,7 +177,7 @@ public class TripleInvoker<T> extends AbstractInvoker<T> {
                 isSync(methodDescriptor, invocation) ? new ThreadlessExecutor() : streamExecutor;
         ClientCall call = new TripleClientCall(
                 connectionClient, callbackExecutor, getUrl().getOrDefaultFrameworkModel(), writeQueue);
-        RpcContext.getServiceContext().setLocalAddress(connectionClient.getLocalAddress());
+        if (http1 == null) RpcContext.getServiceContext().setLocalAddress(connectionClient.getLocalAddress());
         AsyncRpcResult result;
         try {
             TimeoutCountDown deadline = (TimeoutCountDown) invocation.get(TimeoutCountDown.CALL_ATTRIBUTE);
@@ -351,10 +362,10 @@ public class TripleInvoker<T> extends AbstractInvoker<T> {
         invocation.setAttachment(TIMEOUT_KEY, String.valueOf(timeout));
 
         final AsyncRpcResult result;
+        RequestMetadata request = createRequest(methodDescriptor, invocation, timeout);
         DeadlineFuture future = DeadlineFuture.newFuture(
                 getUrl().getPath(), methodDescriptor.getMethodName(), getUrl().getAddress(), timeout, callbackExecutor);
 
-        RequestMetadata request = createRequest(methodDescriptor, invocation, timeout);
         future.setDiagnosticSpan(request.diagnosticSpan);
 
         final Object pureArgument;
@@ -427,8 +438,49 @@ public class TripleInvoker<T> extends AbstractInvoker<T> {
                 "pending",
                 "",
                 RpcDiagnostics.fields(
-                        "rpcType", methodDescriptor.getRpcType(), "protocol", "tri", "timeoutMillis", timeout));
-        if (methodDescriptor instanceof PackableMethod) {
+                        "rpcType",
+                        methodDescriptor.getRpcType(),
+                        "protocol",
+                        "tri",
+                        "timeoutMillis",
+                        timeout,
+                        "contentType",
+                        meta.contentType.mediaType().getName(),
+                        "contentTypeSource",
+                        TripleContentType.source(
+                                url,
+                                methodDescriptor.getJavaMethodName(),
+                                invocation.get(TripleContentType.REQUEST_TYPE))));
+        if (http1 != null && !meta.contentType.isHttp()) {
+            throw new IllegalArgumentException("HTTP/1.1 requires application/json or application/proto");
+        }
+        meta.http1 = http1;
+        if (meta.contentType.isHttp()) {
+            if (!TripleContentType.unaryMessage(methodDescriptor)) {
+                throw new IllegalArgumentException("Bare HTTP requires a unary Protobuf method");
+            }
+            TripleConfig triple = ConfigManager.getProtocolOrDefault(url).getTripleOrDefault();
+            meta.maxResponseBodySize = triple.getMaxResponseBodySizeOrDefault();
+            meta.maxBodySize = triple.getMaxBodySizeOrDefault();
+        }
+        if (meta.contentType.isCustom()) {
+            meta.packableMethod = new TripleCodecMethod(meta.contentType.codec(url), methodDescriptor);
+        } else if (TripleContentType.isWrapper(meta.contentType)) {
+            meta.packableMethod = ReflectionPackableMethod.explicitWrapper(methodDescriptor, url);
+        } else if (meta.contentType.isJson()) {
+            meta.packableMethod = jsonMethodCache.computeIfAbsent(methodDescriptor, md -> {
+                if (md.getRpcType() == UNARY && !TripleContentType.unaryMessage(md)) {
+                    ServiceDescriptor service = (invocation.getServiceModel() == null
+                                    ? url.getServiceModel()
+                                    : invocation.getServiceModel())
+                            .getServiceModel();
+                    if (service.getMethods(md.getJavaMethodName()).size() != 1) {
+                        throw new IllegalArgumentException("Java JSON requires a unique method");
+                    }
+                }
+                return JavaJsonPackableMethod.create(md, url.getOrDefaultFrameworkModel());
+            });
+        } else if (methodDescriptor instanceof PackableMethod) {
             meta.packableMethod = (PackableMethod) methodDescriptor;
         } else {
             meta.packableMethod = ConcurrentHashMapUtils.computeIfAbsent(
@@ -451,12 +503,19 @@ public class TripleInvoker<T> extends AbstractInvoker<T> {
         meta.convertNoLowerHeader = TripleProtocol.CONVERT_NO_LOWER_HEADER;
         meta.ignoreDefaultVersion = TripleProtocol.IGNORE_1_0_0_VERSION;
         meta.method = methodDescriptor;
+        Object selected = invocation.get(TripleContentType.REQUEST_TYPE);
+        if (selected == null) selected = invocation.get("tri.selected-content-type");
+        meta.contentType = TripleContentType.outbound(url, methodDescriptor.getJavaMethodName(), selected);
         meta.scheme = getSchemeFromUrl(url);
-        meta.compressor = getConfiguredCompressor();
+        meta.compressor = meta.contentType.isHttp() ? Identity.IDENTITY : getConfiguredCompressor();
         meta.cancellationContext = RpcContext.getCancellationContext();
         meta.streamCancellation = (CancellationContext) invocation.get(STREAM_CANCELLATION_ATTRIBUTE);
         String authority = (String) url.getAttribute("rpc.authority");
         meta.address = authority == null ? url.getAddress() : authority;
+        if (authority == null && "1.1".equals(url.getParameter(TripleContentType.HTTP_VERSION))) {
+            int port = url.getParameter("tri.http1.port", url.getPort());
+            if (port != url.getPort()) meta.address = url.setPort(port).getAddress();
+        }
         meta.service = url.getPath();
         meta.group = url.getGroup();
         meta.version = url.getVersion();
@@ -468,7 +527,9 @@ public class TripleInvoker<T> extends AbstractInvoker<T> {
                     (int) Math.max(0, Math.min(meta.deadline.timeRemaining(TimeUnit.MILLISECONDS), Integer.MAX_VALUE));
         }
         if (timeout != null) {
-            meta.timeout = GrpcUtils.getTimeoutHeaderValue(Long.valueOf(timeout), TimeUnit.MILLISECONDS);
+            meta.timeout = meta.contentType.isHttp()
+                    ? timeout.toString()
+                    : GrpcUtils.getTimeoutHeaderValue(Long.valueOf(timeout), TimeUnit.MILLISECONDS);
         }
         String application = (String) invocation.getObjectAttachmentWithoutConvert(CommonConstants.APPLICATION_KEY);
         if (application == null) {
@@ -476,6 +537,7 @@ public class TripleInvoker<T> extends AbstractInvoker<T> {
         }
         meta.application = application;
         meta.attachments = invocation.getObjectAttachments();
+        meta.contentType.validateAttachments(meta.attachments);
         return meta;
     }
 
@@ -484,6 +546,7 @@ public class TripleInvoker<T> extends AbstractInvoker<T> {
         if (!super.isAvailable()) {
             return false;
         }
+        if (http1 != null) return true;
         if (!connectionClient.isConnected()) {
             return false;
         }
@@ -506,11 +569,14 @@ public class TripleInvoker<T> extends AbstractInvoker<T> {
                     return;
                 }
                 super.destroy();
+                packableMethodCache.clear();
+                jsonMethodCache.clear();
                 if (invokers != null) {
                     invokers.remove(this);
                 }
                 try {
-                    connectionClient.release();
+                    if (http1 != null) http1.close();
+                    else connectionClient.release();
                 } catch (Throwable t) {
                     logger.warn(PROTOCOL_FAILED_DESTROY_INVOKER, "", "", t.getMessage(), t);
                 }

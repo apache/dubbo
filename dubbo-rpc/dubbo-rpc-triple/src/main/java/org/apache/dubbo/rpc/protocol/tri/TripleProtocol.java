@@ -119,6 +119,9 @@ public class TripleProtocol extends AbstractProtocol {
                 return (Exporter<T>) existing;
             }
 
+            Map<String, String> capabilities = url.getServiceModel() == null
+                    ? null
+                    : TripleContentType.capabilities(url, url.getServiceModel().getServiceModel(), REST_ENABLED);
             TripleExporter<T> exporter = new TripleExporter<>(invoker, url, key);
             try {
                 exporter.snapshotPaths();
@@ -138,6 +141,12 @@ public class TripleProtocol extends AbstractProtocol {
                 }
                 exporter.healthPublished = true;
                 setServiceStatus(url, true);
+                // Publish only after the listener and all routes are ready.
+                if (capabilities != null && url.getServiceModel().getServiceMetadata() != null) {
+                    url.getServiceModel()
+                            .getServiceMetadata()
+                            .addAttribute("tri.capabilities." + url.getPort(), capabilities);
+                }
                 return exporter;
             } catch (Throwable failure) {
                 exporter.unexported = true;
@@ -319,9 +328,11 @@ public class TripleProtocol extends AbstractProtocol {
     public <T> Invoker<T> refer(Class<T> type, URL url) throws RpcException {
         optimizeSerialization(url);
         ExecutorService streamExecutor = getOrCreateStreamExecutor(url.getOrDefaultApplicationModel(), url);
-        AbstractConnectionClient connectionClient = Http3Exchanger.isEnabled(url)
-                ? Http3Exchanger.connect(url)
-                : PortUnificationExchanger.connect(url, new DefaultPuHandler());
+        AbstractConnectionClient connectionClient = "1.1".equals(url.getParameter(TripleContentType.HTTP_VERSION))
+                ? null
+                : Http3Exchanger.isEnabled(url)
+                        ? Http3Exchanger.connect(url)
+                        : PortUnificationExchanger.connect(url, new DefaultPuHandler());
         TripleInvoker<T> invoker =
                 new TripleInvoker<>(type, url, acceptEncodings, connectionClient, invokers, streamExecutor);
         invokers.add(invoker);

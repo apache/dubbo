@@ -48,6 +48,33 @@ public class MethodConfig extends AbstractMethodConfig {
 
     private static final long serialVersionUID = 884908855422675941L;
 
+    private String contentType;
+
+    /** Preferred Triple request media type. An unset value preserves legacy transport defaults. */
+    @Parameter(excluded = true)
+    public String getContentType() {
+        return contentType;
+    }
+
+    public void setContentType(String contentType) {
+        this.contentType = contentType;
+    }
+
+    private String[] contentTypes;
+
+    /** Accepted Triple media types. Restrictions at different provider scopes are intersected. */
+    @Parameter(excluded = true, attribute = false)
+    public String[] getContentTypes() {
+        return contentTypes == null ? null : contentTypes.clone();
+    }
+
+    public void setContentTypes(String... contentTypes) {
+        if (contentTypes != null && contentTypes.length == 0) {
+            throw new IllegalArgumentException("Triple contentTypes cannot be empty");
+        }
+        this.contentTypes = contentTypes == null ? null : contentTypes.clone();
+    }
+
     /**
      * The method name
      */

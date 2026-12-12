@@ -101,6 +101,7 @@ public class LengthFieldStreamingDecoder implements StreamingDecoder {
         if (isClosed()) {
             return;
         }
+        checkEndOfInput();
         if (isStalled()) {
             // No more data available, close immediately
             doClose();
@@ -187,8 +188,9 @@ public class LengthFieldStreamingDecoder implements StreamingDecoder {
             // This ensures that when disableAutoRequest() is used and more messages are
             // still buffered, the stream won't close prematurely. The application needs
             // to call request() to receive remaining messages.
-            if (closing && isStalled()) {
-                doClose();
+            if (closing) {
+                checkEndOfInput();
+                if (isStalled()) doClose();
             }
         } catch (IOException e) {
             throw new DecodeException(e);
@@ -203,6 +205,20 @@ public class LengthFieldStreamingDecoder implements StreamingDecoder {
     private boolean isStalled() {
         return accumulate.available() == 0;
     }
+
+    private void checkEndOfInput() {
+        int remaining = accumulate.available();
+        boolean truncated = remaining < requiredLength && (state == DecodeState.PAYLOAD || remaining > 0);
+        try {
+            validateEndOfInput(truncated, remaining);
+        } catch (RuntimeException e) {
+            onStreamClosed();
+            throw e;
+        }
+    }
+
+    /** Protocols may reject incomplete frames without discarding complete frames awaiting demand. */
+    protected void validateEndOfInput(boolean truncated, int bufferedBytes) {}
 
     private void processHeader() throws IOException {
         byte[] offsetData = new byte[lengthFieldOffset];
