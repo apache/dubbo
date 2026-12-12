@@ -93,7 +93,7 @@ class SdkProbe:
         raise TimeoutError("Real CA SDK command did not finish")
 
     def start(self):
-        jar = self.bundle / "dubbo-xds-native-test-app-3.3.7-SNAPSHOT.jar"
+        jar = self.policy.smoke.resolve_jar(self.bundle)
         libraries = self.bundle / "lib"
         if not jar.is_file() or not libraries.is_dir():
             raise ValueError("Build the current native application bundle first")
