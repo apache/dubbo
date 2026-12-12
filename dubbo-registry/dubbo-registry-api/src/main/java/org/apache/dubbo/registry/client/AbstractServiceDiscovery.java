@@ -305,6 +305,7 @@ public abstract class AbstractServiceDiscovery implements ServiceDiscovery {
                         Thread.sleep(1000);
                     } catch (InterruptedException e) {
                         Thread.currentThread().interrupt();
+                        Thread.currentThread().interrupt();
                     }
                 }
             }

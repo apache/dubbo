@@ -64,6 +64,7 @@ public interface AsyncContext {
      *             try {
      *                 Thread.sleep(500);
      *             } catch (InterruptedException e) {
+     Thread.currentThread().interrupt();
      *                 e.printStackTrace();
      *             }
      *             asyncContext.write("Hello " + name + ", response from provider.");
@@ -90,6 +91,7 @@ public interface AsyncContext {
      * try {
      * Thread.sleep(500);
      * } catch (InterruptedException e) {
+     Thread.currentThread().interrupt();
      * e.printStackTrace();
      * }
      * asyncContext.write("Hello " + name + ", response from provider.");

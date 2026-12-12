@@ -54,6 +54,7 @@ public class GreeterServiceImpl implements GreeterService {
             try {
                 TimeUnit.SECONDS.sleep(1);
             } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
                 responseObserver.onError(e);
             }
             responseObserver.onNext(HelloReply.newBuilder()

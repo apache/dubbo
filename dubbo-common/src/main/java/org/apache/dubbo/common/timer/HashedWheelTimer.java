@@ -332,6 +332,7 @@ public class HashedWheelTimer implements Timer {
             try {
                 startTimeInitialized.await();
             } catch (InterruptedException ignore) {
+                Thread.currentThread().interrupt();
                 // Ignore - it will be ready very soon.
             }
         }
@@ -362,6 +363,7 @@ public class HashedWheelTimer implements Timer {
                 try {
                     workerThread.join(100);
                 } catch (InterruptedException ignored) {
+                    Thread.currentThread().interrupt();
                     interrupted = true;
                 }
             }
@@ -542,6 +544,7 @@ public class HashedWheelTimer implements Timer {
                 }
 
                 try {
+                    Thread.currentThread().interrupt();
                     Thread.sleep(sleepTimeMs);
                 } catch (InterruptedException ignored) {
                     if (WORKER_STATE_UPDATER.get(HashedWheelTimer.this) == WORKER_STATE_SHUTDOWN) {

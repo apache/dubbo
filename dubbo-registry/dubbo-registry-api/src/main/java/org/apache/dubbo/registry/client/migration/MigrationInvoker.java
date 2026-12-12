@@ -270,6 +270,7 @@ public class MigrationInvoker<T> implements MigrationClusterInvoker<T> {
                 Thread.sleep(delay * 1000L);
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
+                Thread.currentThread().interrupt();
                 logger.error(REGISTRY_FAILED_NOTIFY_EVENT, "", "", "Interrupted when waiting for address notify!" + e);
             }
         } else {
@@ -277,6 +278,7 @@ public class MigrationInvoker<T> implements MigrationClusterInvoker<T> {
             delay = 0;
         }
         try {
+            Thread.currentThread().interrupt();
             latch.await(delay, TimeUnit.SECONDS);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();

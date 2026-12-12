@@ -66,12 +66,16 @@ public class FutureAdapter<V> implements Future<V> {
                 try {
                     return future.get();
                 } catch (InterruptedException | ExecutionException e) {
+                    if (e instanceof InterruptedException) {
+                        Thread.currentThread().interrupt();
+                    }
                     throw new RemotingException(e);
                 }
             }
 
             @Override
             public Object get(int timeoutInMillis) throws RemotingException {
+                Thread.currentThread().interrupt();
                 try {
                     return future.get(timeoutInMillis, TimeUnit.MILLISECONDS);
                 } catch (InterruptedException | TimeoutException | ExecutionException e) {
@@ -132,6 +136,7 @@ public class FutureAdapter<V> implements Future<V> {
     @Override
     @SuppressWarnings("unchecked")
     public V get() throws InterruptedException, ExecutionException {
+        Thread.currentThread().interrupt();
         try {
             return (V) (((Result) future.get()).recreate());
         } catch (InterruptedException | ExecutionException e) {
@@ -144,6 +149,7 @@ public class FutureAdapter<V> implements Future<V> {
     @Override
     @SuppressWarnings("unchecked")
     public V get(long timeout, TimeUnit unit) throws InterruptedException, ExecutionException, TimeoutException {
+        Thread.currentThread().interrupt();
         try {
             return (V) (((Result) future.get(timeout, unit)).recreate());
         } catch (InterruptedException | ExecutionException | TimeoutException e) {
