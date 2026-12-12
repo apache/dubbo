@@ -134,7 +134,7 @@ public class TripleClientCall implements ClientCall, ClientStream.Listener {
                     .withDescription("Deserialize response failed")
                     .withCause(t);
             cancelByLocal(status.asException());
-            listener.onClose(status, null, false);
+            onComplete(status, null, null, false);
             LOGGER.error(
                     PROTOCOL_FAILED_RESPONSE,
                     "",
