@@ -962,6 +962,7 @@ public class ExtensionLoader<T> {
                     try {
                         classes = loadExtensionClasses();
                     } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
                         logger.error(
                                 COMMON_ERROR_LOAD_EXTENSION,
                                 "",
