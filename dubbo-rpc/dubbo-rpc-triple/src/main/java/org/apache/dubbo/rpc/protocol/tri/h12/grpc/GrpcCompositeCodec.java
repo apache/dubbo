@@ -32,6 +32,8 @@ import org.apache.dubbo.rpc.model.FrameworkModel;
 import org.apache.dubbo.rpc.model.MethodDescriptor;
 import org.apache.dubbo.rpc.model.PackableMethod;
 import org.apache.dubbo.rpc.model.PackableMethodFactory;
+import org.apache.dubbo.rpc.protocol.tri.ReflectionPackableMethod;
+import org.apache.dubbo.rpc.protocol.tri.TripleContentType;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
@@ -55,6 +57,7 @@ public class GrpcCompositeCodec implements HttpMessageCodec {
     private final String mediaType;
 
     private PackableMethod packableMethod;
+    private TripleContentType selected;
     private DiagnosticSpan diagnosticSpan;
 
     public void setDiagnosticSpan(DiagnosticSpan span) {
@@ -68,6 +71,22 @@ public class GrpcCompositeCodec implements HttpMessageCodec {
     }
 
     public void loadPackableMethod(MethodDescriptor methodDescriptor) {
+        selected = url == null
+                ? TripleContentType.PROTO
+                : TripleContentType.inbound(url, methodDescriptor.getJavaMethodName(), mediaType);
+        if (TripleContentType.isWrapper(selected)) {
+            packableMethod = ReflectionPackableMethod.explicitWrapper(methodDescriptor, url);
+            return;
+        }
+        if (selected == TripleContentType.JSON) {
+            // A generated stub is itself a binary PackableMethod. JSON must be selected first.
+            Map<MethodDescriptor, PackableMethod> codecs = UrlUtils.computeServiceAttribute(
+                    url, PACKABLE_METHOD_CACHE + ".json", k -> new ConcurrentHashMap<>());
+            packableMethod = codecs == null
+                    ? JavaJsonPackableMethod.create(methodDescriptor, frameworkModel)
+                    : codecs.computeIfAbsent(methodDescriptor, md -> JavaJsonPackableMethod.create(md, frameworkModel));
+            return;
+        }
         if (methodDescriptor instanceof PackableMethod) {
             packableMethod = (PackableMethod) methodDescriptor;
             return;
@@ -82,6 +101,9 @@ public class GrpcCompositeCodec implements HttpMessageCodec {
                         .getExtension(ConfigurationUtils.getGlobalConfiguration(url.getApplicationModel())
                                 .getString(DUBBO_PACKABLE_METHOD_FACTORY, DEFAULT_KEY))
                         .create(methodDescriptor, url, mediaType));
+        if (packableMethod.getClass() == ReflectionPackableMethod.class) {
+            packableMethod = ((ReflectionPackableMethod) packableMethod).forProviderCall();
+        }
     }
 
     @Override
@@ -169,8 +191,14 @@ public class GrpcCompositeCodec implements HttpMessageCodec {
         DiagnosticSpan.observe(diagnosticSpan, phase, outcome, reason, details);
     }
 
+    boolean rejectedWrapper() {
+        return selected == null && TripleContentType.isWrapper(TripleContentType.parseGrpc(mediaType));
+    }
+
     @Override
     public MediaType mediaType() {
-        return MediaType.APPLICATION_GRPC;
+        return selected == TripleContentType.JSON || TripleContentType.isWrapper(selected)
+                ? selected.mediaType()
+                : MediaType.APPLICATION_GRPC;
     }
 }

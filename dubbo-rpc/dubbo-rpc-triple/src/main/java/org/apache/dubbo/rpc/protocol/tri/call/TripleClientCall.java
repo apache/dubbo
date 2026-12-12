@@ -27,6 +27,7 @@ import org.apache.dubbo.rpc.diagnostics.RpcDiagnostics;
 import org.apache.dubbo.rpc.model.FrameworkModel;
 import org.apache.dubbo.rpc.model.MethodDescriptor;
 import org.apache.dubbo.rpc.protocol.tri.RequestMetadata;
+import org.apache.dubbo.rpc.protocol.tri.TripleContentType;
 import org.apache.dubbo.rpc.protocol.tri.compressor.Compressor;
 import org.apache.dubbo.rpc.protocol.tri.compressor.Identity;
 import org.apache.dubbo.rpc.protocol.tri.stream.ClientStream;
@@ -259,6 +260,16 @@ public class TripleClientCall implements ClientCall, ClientStream.Listener {
     }
 
     @Override
+    public int maxResponseBodySize() {
+        return requestMetadata.maxResponseBodySize;
+    }
+
+    @Override
+    public TripleContentType expectedContentType() {
+        return requestMetadata == null ? TripleContentType.LEGACY : requestMetadata.contentType;
+    }
+
+    @Override
     public void onStart() {
         if (streamingResponse) {
             request(initialRequest);
@@ -339,10 +350,6 @@ public class TripleClientCall implements ClientCall, ClientStream.Listener {
         } else if (canceled) {
             throw new IllegalStateException("Call already canceled");
         }
-        if (!headerSent) {
-            headerSent = true;
-            stream.sendHeader(requestMetadata.toHeaders());
-        }
         final byte[] data;
         boolean encoded = false;
         SerializedRequest.ByteCopy requestCopy = null;
@@ -356,6 +363,15 @@ public class TripleClientCall implements ClientCall, ClientStream.Listener {
             data = retained != null
                     ? retained
                     : requestCopy != null ? requestCopy.bytes : requestMetadata.packableMethod.packRequest(message);
+            if (requestMetadata.contentType.isHttp() && data.length > requestMetadata.maxBodySize) {
+                throw TriRpcStatus.fromCode(TriRpcStatus.Code.RESOURCE_EXHAUSTED)
+                        .withDescription("Triple HTTP request too large")
+                        .asException();
+            }
+            if (!headerSent) {
+                headerSent = true;
+                stream.sendHeader(requestMetadata.toHeaders());
+            }
             if (retained == null && requestMetadata.retryAttempt != null) {
                 requestMetadata.retryAttempt.getState().remember(data);
             }
@@ -436,6 +452,16 @@ public class TripleClientCall implements ClientCall, ClientStream.Listener {
         }
     }
 
+    private ClientStream createStream(RequestMetadata metadata) {
+        if (metadata.http1 != null) return metadata.http1.open(this, executor);
+        for (ClientStreamFactory factory : frameworkModel.getActivateExtensions(ClientStreamFactory.class)) {
+            ClientStream candidate =
+                    factory.createClientStream(connectionClient, frameworkModel, executor, this, writeQueue);
+            if (candidate != null) return candidate;
+        }
+        throw new IllegalStateException("No available ClientStreamFactory");
+    }
+
     @Override
     public void start(RequestMetadata metadata, ClientCall.Listener responseListener) {
         // Set listener BEFORE creating stream, so onReady() can access it
@@ -449,7 +475,7 @@ public class TripleClientCall implements ClientCall, ClientStream.Listener {
         try {
             // Native xDS address withdrawal retires an Invoker, not its already dispatched calls.
             // Each call keeps the physical connection alive until its own terminal/cancel event.
-            URL connectionUrl = connectionClient.getUrl();
+            URL connectionUrl = connectionClient == null ? null : connectionClient.getUrl();
             synchronized (this) {
                 if (!canceled
                         && !done
@@ -463,37 +489,31 @@ public class TripleClientCall implements ClientCall, ClientStream.Listener {
                     connectionRetained = true;
                 }
             }
-            ClientStream stream;
-            for (ClientStreamFactory factory : frameworkModel.getActivateExtensions(ClientStreamFactory.class)) {
-                stream = factory.createClientStream(connectionClient, frameworkModel, executor, this, writeQueue);
-                if (stream != null) {
-                    // Set this.stream BEFORE initStream() to avoid race condition:
-                    // initStream() triggers onReady callback asynchronously, which may execute
-                    // in another thread before this.stream is set if we set it after initStream().
-                    // This would cause isReady() to return false because it checks stream == null.
-                    this.stream = stream;
-                    stream.initStream();
-                    diagnostic("stream.open", "success", "", RpcDiagnostics.fields("protocol", "tri"));
-                    if (metadata.streamCancellation != null) {
-                        metadata.streamCancellation.addListener(ignored -> {
-                            Throwable cause = metadata.streamCancellation.getCancellationCause();
-                            if (cause != null && !done) {
-                                cancelByLocal(cause);
-                                TriRpcStatus status = TriRpcStatus.getStatus(cause);
-                                TriRpcStatus terminal = status.code == TriRpcStatus.Code.UNKNOWN
-                                        ? TriRpcStatus.CANCELLED.withCause(cause)
-                                        : status;
-                                executor.execute(() -> onComplete(terminal, null, null, false));
-                            }
-                        });
+            ClientStream stream = createStream(metadata);
+            // Set this.stream BEFORE initStream() to avoid race condition:
+            // initStream() triggers onReady callback asynchronously, which may execute
+            // in another thread before this.stream is set if we set it after initStream().
+            // This would cause isReady() to return false because it checks stream == null.
+            this.stream = stream;
+            stream.initStream();
+            diagnostic("stream.open", "success", "", RpcDiagnostics.fields("protocol", "tri"));
+            if (metadata.streamCancellation != null) {
+                metadata.streamCancellation.addListener(ignored -> {
+                    Throwable cause = metadata.streamCancellation.getCancellationCause();
+                    if (cause != null && !done) {
+                        cancelByLocal(cause);
+                        TriRpcStatus status = TriRpcStatus.getStatus(cause);
+                        TriRpcStatus terminal = status.code == TriRpcStatus.Code.UNKNOWN
+                                ? TriRpcStatus.CANCELLED.withCause(cause)
+                                : status;
+                        executor.execute(() -> onComplete(terminal, null, null, false));
                     }
-                    if (canceled && !done) {
-                        cancelAllocatedStream(cancellationCause);
-                    }
-                    return;
-                }
+                });
             }
-            throw new IllegalStateException("No available ClientStreamFactory");
+            if (canceled && !done) {
+                cancelAllocatedStream(cancellationCause);
+            }
+
         } catch (RuntimeException | Error error) {
             try {
                 cancelByLocal(error);

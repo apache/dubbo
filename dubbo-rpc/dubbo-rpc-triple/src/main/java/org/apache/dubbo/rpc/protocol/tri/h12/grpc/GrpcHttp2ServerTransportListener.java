@@ -34,6 +34,7 @@ import org.apache.dubbo.rpc.model.MethodDescriptor;
 import org.apache.dubbo.rpc.protocol.tri.DescriptorUtils;
 import org.apache.dubbo.rpc.protocol.tri.ReflectionPackableMethod;
 import org.apache.dubbo.rpc.protocol.tri.RpcInvocationBuildContext;
+import org.apache.dubbo.rpc.protocol.tri.TripleContentType;
 import org.apache.dubbo.rpc.protocol.tri.compressor.DeCompressor;
 import org.apache.dubbo.rpc.protocol.tri.compressor.Identity;
 import org.apache.dubbo.rpc.protocol.tri.h12.HttpMessageListener;
@@ -115,7 +116,11 @@ public class GrpcHttp2ServerTransportListener extends GenericHttp2ServerTranspor
 
     @Override
     protected void prepareUnaryServerCall() {
-        if (needWrap()) {
+        ((GrpcStreamingDecoder) getStreamingDecoder()).requireUnaryMessage();
+        if (needWrap()
+                && !TripleContentType.JSON
+                        .mediaType()
+                        .equals(((GrpcCompositeCodec) getContext().getHttpMessageDecoder()).mediaType())) {
             getExceptionCustomizerWrapper().setNeedWrap(true);
         }
     }
@@ -156,7 +161,16 @@ public class GrpcHttp2ServerTransportListener extends GenericHttp2ServerTranspor
 
     @Override
     protected Function<Throwable, Object> getExceptionCustomizer() {
-        return getExceptionCustomizerWrapper()::customizeGrpc;
+        return failure -> {
+            // Invalid explicit Wrapper frames are transport failures, not serialized business exceptions.
+            if (failure instanceof DecodeException
+                    && getHttpMetadata() != null
+                    && TripleContentType.isWrapper(
+                            TripleContentType.parseGrpc(getHttpMetadata().header("content-type")))) {
+                return failure;
+            }
+            return getExceptionCustomizerWrapper().customizeGrpc(failure);
+        };
     }
 
     @Override

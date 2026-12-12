@@ -34,6 +34,7 @@ import org.apache.dubbo.rpc.model.ReflectionServiceDescriptor;
 import org.apache.dubbo.rpc.model.ServiceDescriptor;
 import org.apache.dubbo.rpc.model.StubServiceDescriptor;
 import org.apache.dubbo.rpc.protocol.tri.DescriptorUtils;
+import org.apache.dubbo.rpc.protocol.tri.TripleContentType;
 import org.apache.dubbo.rpc.protocol.tri.TripleProtocol;
 import org.apache.dubbo.rpc.protocol.tri.rest.Messages;
 import org.apache.dubbo.rpc.protocol.tri.rest.RestConstants;
@@ -139,6 +140,16 @@ public final class DefaultRequestMappingRegistry implements RequestMappingRegist
                         if (len > 0 && StreamObserver.class.isAssignableFrom(paramTypes[len - 1])) {
                             md = sd.getMethod(method.getName(), Arrays.copyOf(paramTypes, len - 1));
                         }
+                    }
+                    // A generated unary stub also exposes an observer overload with the same path.
+                    // Only the synchronous method accepts a bare HTTP request.
+                    if (sd instanceof StubServiceDescriptor
+                            && paramTypes.length == 2
+                            && StreamObserver.class.isAssignableFrom(paramTypes[1])
+                            && TripleContentType.unaryMessage(md)
+                            && TripleContentType.allowed(url, method.getName()) != null
+                            && methods.stream().allMatch(m -> m.getDeclaredAnnotations().length == 0)) {
+                        return;
                     }
                     MethodMeta methodMeta = new MethodMeta(methods, md, serviceMeta);
                     if (!resolver.accept(methodMeta)) {

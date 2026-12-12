@@ -18,13 +18,13 @@ package org.apache.dubbo.rpc.protocol.tri;
 
 import org.apache.dubbo.common.diagnostics.DiagnosticSpan;
 import org.apache.dubbo.remoting.http12.HttpHeaderNames;
-import org.apache.dubbo.remoting.http12.message.MediaType;
 import org.apache.dubbo.rpc.CancellationContext;
 import org.apache.dubbo.rpc.TimeoutCountDown;
 import org.apache.dubbo.rpc.model.MethodDescriptor;
 import org.apache.dubbo.rpc.model.PackableMethod;
 import org.apache.dubbo.rpc.protocol.tri.compressor.Compressor;
 import org.apache.dubbo.rpc.protocol.tri.compressor.Identity;
+import org.apache.dubbo.rpc.protocol.tri.stream.Http1TripleClient;
 import org.apache.dubbo.rpc.protocol.tri.stream.StreamUtils;
 
 import java.util.Map;
@@ -45,6 +45,8 @@ public class RequestMetadata {
     public String address;
     public String acceptEncoding;
     public String timeout;
+    public int maxResponseBodySize;
+    public int maxBodySize;
     public TimeoutCountDown deadline;
     public UnaryRetryState.Attempt retryAttempt;
     public Compressor compressor;
@@ -52,6 +54,8 @@ public class RequestMetadata {
     public CancellationContext streamCancellation;
     public MethodDescriptor method;
     public PackableMethod packableMethod;
+    public Http1TripleClient http1;
+    public TripleContentType contentType = TripleContentType.LEGACY;
     public Map<String, Object> attachments;
     public boolean convertNoLowerHeader;
     public boolean ignoreDefaultVersion;
@@ -62,9 +66,14 @@ public class RequestMetadata {
                 .authority(address)
                 .method(HttpMethod.POST.asciiName())
                 .path(RequestPath.toFullPath(service, method.getMethodName()))
-                .set(HttpHeaderNames.CONTENT_TYPE.getKey(), MediaType.APPLICATION_GRPC_PROTO.getName())
+                .set(
+                        HttpHeaderNames.CONTENT_TYPE.getKey(),
+                        contentType.mediaType().getName())
                 .set(HttpHeaderNames.TE.getKey(), HttpHeaderValues.TRAILERS);
-        setIfNotNull(header, TripleHeaderEnum.TIMEOUT.getKey(), timeout);
+        setIfNotNull(
+                header,
+                contentType.isHttp() ? TripleHeaderEnum.SERVICE_TIMEOUT.getKey() : TripleHeaderEnum.TIMEOUT.getKey(),
+                timeout);
         if (!ignoreDefaultVersion || !TripleConstants.DEFAULT_VERSION.equals(version)) {
             setIfNotNull(header, TripleHeaderEnum.SERVICE_VERSION.getKey(), version);
         }
@@ -75,6 +84,21 @@ public class RequestMetadata {
             setIfNotNull(header, TripleHeaderEnum.GRPC_ENCODING.getKey(), compressor.getMessageEncoding());
         }
         StreamUtils.putHeaders(header, attachments, convertNoLowerHeader);
+        if (contentType != TripleContentType.LEGACY) {
+            header.set(
+                    HttpHeaderNames.CONTENT_TYPE.getKey(),
+                    contentType.mediaType().getName());
+        }
+        if (contentType.isHttp()) {
+            header.remove(HttpHeaderNames.TE.getKey());
+            header.remove(TripleHeaderEnum.GRPC_ACCEPT_ENCODING.getKey());
+            header.remove(TripleHeaderEnum.GRPC_ENCODING.getKey());
+            header.remove("content-length");
+            header.remove("transfer-encoding");
+            header.set("tri-protocol-version", "1");
+            header.set("accept", contentType.mediaType().getName());
+            header.set("accept-encoding", "identity");
+        }
         return header;
     }
 
