@@ -103,14 +103,10 @@ public class LengthFieldStreamingDecoder implements StreamingDecoder {
         if (isClosed()) {
             return;
         }
-        if (isStalled()) {
-            // No more data available, close immediately
-            doClose();
-            return;
-        }
-        // Mark for closing, will close when stalled
         closing = true;
-        deliver();
+        if (!inDelivery && isStalled()) {
+            doClose();
+        }
     }
 
     /**
@@ -154,50 +150,38 @@ public class LengthFieldStreamingDecoder implements StreamingDecoder {
     @Override
     public final void setFragmentListener(FragmentListener listener) {
         this.listener = listener;
+        if (pendingDeliveries > 0) {
+            deliver();
+        }
     }
 
     private void deliver() {
-        // We can have reentrancy here when using a direct executor, triggered by calls to
-        // request more messages. This is safe as we simply loop until pendingDelivers = 0
-        if (inDelivery) {
-            return;
-        }
-        if (closed) {
+        if (inDelivery || closed) {
             return;
         }
         inDelivery = true;
         try {
-            int bytesRead = 0;
-            while (pendingDeliveries > 0) {
+            while (pendingDeliveries > 0 && !closed) {
+                if (state == DecodeState.HEADER && accumulate.available() >= requiredLength) {
+                    processHeader();
+                }
+                if (listener == null) {
+                    break;
+                }
                 int available = Math.min(requiredLength, accumulate.available());
-                bytesRead += available - creditedBytes;
-                creditedBytes = available;
+                int frameBytes =
+                        state == DecodeState.HEADER ? available : lengthFieldOffset + lengthFieldLength + available;
+                if (frameBytes > creditedBytes) {
+                    int bytesRead = frameBytes - creditedBytes;
+                    creditedBytes = frameBytes;
+                    listener.bytesRead(bytesRead);
+                    continue;
+                }
                 if (available < requiredLength) {
                     break;
                 }
-                creditedBytes = 0;
-                switch (state) {
-                    case HEADER:
-                        processHeader();
-                        break;
-                    case PAYLOAD:
-                        reportBytesRead(bytesRead);
-                        bytesRead = 0;
-                        processBody();
-
-                        // Since we've delivered a message, decrement the number of pending
-                        // deliveries remaining.
-                        pendingDeliveries--;
-                        break;
-                    default:
-                        throw new AssertionError("Invalid state: " + state);
-                }
+                processBody();
             }
-            reportBytesRead(bytesRead);
-            // only close when stalled (no more data available).
-            // This ensures that when disableAutoRequest() is used and more messages are
-            // still buffered, the stream won't close prematurely. The application needs
-            // to call request() to receive remaining messages.
             if (closing && isStalled()) {
                 doClose();
             }
@@ -212,7 +196,7 @@ public class LengthFieldStreamingDecoder implements StreamingDecoder {
      * Returns true if there's no more data available to process.
      */
     private boolean isStalled() {
-        return accumulate.available() == 0;
+        return requiredLength != 0 && accumulate.available() == 0;
     }
 
     private void processHeader() throws IOException {
@@ -249,12 +233,11 @@ public class LengthFieldStreamingDecoder implements StreamingDecoder {
 
     private void processBody() throws IOException {
         MessageStream messageStream = readMessageStream(accumulate, requiredLength);
-
-        invokeListener(messageStream.inputStream, messageStream.length);
-
-        // Done with this frame, begin processing the next header.
         state = DecodeState.HEADER;
         requiredLength = lengthFieldOffset + lengthFieldLength;
+        creditedBytes = 0;
+        pendingDeliveries--;
+        invokeListener(messageStream.inputStream, messageStream.length);
     }
 
     public void invokeListener(InputStream inputStream, int messageLength) {
@@ -348,12 +331,6 @@ public class LengthFieldStreamingDecoder implements StreamingDecoder {
             super.reset();
             // Restore the remaining count to the value at mark time
             remaining = markedRemaining;
-        }
-    }
-
-    private void reportBytesRead(int bytesRead) {
-        if (bytesRead > 0 && listener != null) {
-            listener.bytesRead(bytesRead);
         }
     }
 
