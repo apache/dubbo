@@ -138,11 +138,11 @@ public class TripleInvoker<T> extends AbstractInvoker<T> {
         return ssl ? TripleConstants.HTTPS_SCHEME : TripleConstants.HTTP_SCHEME;
     }
 
-    private static Compressor getCompressorFromEnv() {
+    private static Compressor getConfiguredCompressor() {
         Compressor compressor = TripleInvoker.compressor;
         if (compressor == null) {
             ApplicationModel model = ApplicationModel.defaultModel();
-            Configuration configuration = ConfigurationUtils.getEnvConfiguration(model);
+            Configuration configuration = ConfigurationUtils.getGlobalConfiguration(model);
             String compressorKey = configuration.getString(COMPRESSOR_KEY, Identity.MESSAGE_ENCODING);
             compressor = Compressor.getCompressor(ScopeModelUtil.getFrameworkModel(model), compressorKey);
             TripleInvoker.compressor = compressor;
@@ -458,7 +458,7 @@ public class TripleInvoker<T> extends AbstractInvoker<T> {
         meta.ignoreDefaultVersion = TripleProtocol.IGNORE_1_0_0_VERSION;
         meta.method = methodDescriptor;
         meta.scheme = getSchemeFromUrl(url);
-        meta.compressor = getCompressorFromEnv();
+        meta.compressor = getConfiguredCompressor();
         meta.cancellationContext = RpcContext.getCancellationContext();
         meta.streamCancellation = (CancellationContext) invocation.get(STREAM_CANCELLATION_ATTRIBUTE);
         String authority = (String) url.getAttribute("rpc.authority");
