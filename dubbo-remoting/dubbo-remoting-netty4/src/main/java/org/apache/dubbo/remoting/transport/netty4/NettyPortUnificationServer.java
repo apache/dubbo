@@ -128,11 +128,33 @@ public class NettyPortUnificationServer extends AbstractPortUnificationServer {
     }
 
     public synchronized void bind() throws Throwable {
-        if (isClosing() || isClosed()) {
-            throw new IllegalStateException("Cannot bind a closing or closed server");
+        if (isClosing()) {
+            throw new IllegalStateException("Cannot bind a closing server");
         }
-        if (channel == null) {
+        if (!isClosed()) {
+            if (channel == null) doOpen();
+            return;
+        }
+        // Exchanger registrations belong to the retired listener. Only its owner may replace it.
+        if (!getSupportedUrls().isEmpty() || closeFuture == null || !closeFuture.isSuccess()) {
+            throw new IllegalStateException("Cannot reopen a registered or incompletely closed server");
+        }
+
+        // A directly bound server can restart after all resources from the previous bind terminated.
+        // Keep the completed close promise visible until the new generation has been initialized.
+        channel = null;
+        bossGroup = null;
+        workerGroup = null;
+        bossShutdown = null;
+        workerShutdown = null;
+        closedProtocols = null;
+        closingClients = null;
+        try {
             doOpen();
+        } finally {
+            markReopened();
+            closeFuture = null;
+            if (channel == null) doClose();
         }
     }
 
@@ -195,8 +217,8 @@ public class NettyPortUnificationServer extends AbstractPortUnificationServer {
             boundAddress = (InetSocketAddress) channelFuture.channel().localAddress();
             channel = channelFuture.channel();
         } catch (Throwable t) {
-            // Even an unpublished, partially initialized server owns protocols and event-loop groups.
-            doClose();
+            // A failed rebind cleans up after publishing its new close state in bind().
+            if (!isClosed()) doClose();
             throw t;
         }
     }
@@ -217,7 +239,6 @@ public class NettyPortUnificationServer extends AbstractPortUnificationServer {
 
     private void closeWithin(long timeout) {
         long deadline = System.nanoTime() + MILLISECONDS.toNanos(timeout);
-        startClose();
         Future<?> completion = initiateClose(timeout);
         // Initiation is lock-free and all potentially blocking cleanup is offloaded, including channel.close().
         if (!inEventLoop(bossGroup) && !inEventLoop(workerGroup)) {
@@ -248,6 +269,7 @@ public class NettyPortUnificationServer extends AbstractPortUnificationServer {
             }
             Promise<Void> completion = ImmediateEventExecutor.INSTANCE.newPromise();
             if (CLOSE_FUTURE.compareAndSet(this, previous, completion)) {
+                startClose();
                 executeClose(completion, () -> closeListener(timeout, completion));
                 return completion;
             }

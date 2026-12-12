@@ -67,6 +67,12 @@ public abstract class AbstractPeer implements Endpoint, ChannelHandler {
         closed = true;
     }
 
+    /** Start a new lifecycle after the previous transport has fully terminated. */
+    protected final void markReopened() {
+        closing = false;
+        closed = false;
+    }
+
     @Override
     public void close(int timeout) {
         close();

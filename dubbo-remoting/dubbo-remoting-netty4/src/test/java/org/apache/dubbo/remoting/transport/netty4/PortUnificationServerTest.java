@@ -60,6 +60,7 @@ import static org.apache.dubbo.common.constants.CommonConstants.EXT_PROTOCOL;
 import static org.awaitility.Awaitility.await;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -93,7 +94,7 @@ class PortUnificationServerTest {
     }
 
     @Test
-    void confirmedCloseStopsRealSocketsAndKeepsAddress() throws Exception {
+    void confirmedCloseStopsRealSocketsAndAllowsStandaloneRebind() throws Throwable {
         FrameworkModel framework = framework("close-sockets");
         NettyPortUnificationServer server = new NettyPortUnificationServer(url(framework, 0), new DefaultPuHandler());
         try (Socket client = new Socket()) {
@@ -124,7 +125,15 @@ class PortUnificationServerTest {
             assertSocketClosed(address);
             server.close();
             assertTrue(server.isClosed());
-            assertThrows(IllegalStateException.class, server::bind);
+            server.bind();
+            assertFalse(server.isClosed());
+            assertFalse(server.isClosing());
+            assertTrue(server.isBound());
+            assertNotSame(listener, listener(server));
+            assertSocketOpen(server.getLocalAddress());
+            server.close();
+            assertTrue(server.isClosed());
+            assertSocketClosed(server.getLocalAddress());
         } finally {
             server.close();
             framework.destroy();
@@ -143,6 +152,7 @@ class PortUnificationServerTest {
             PortUnificationExchanger.close(first);
             assertTrue(original.isClosed());
             assertFalse(original.isBound());
+            assertThrows(IllegalStateException.class, original::bind);
             assertFalse(PortUnificationExchanger.getServers().containsKey(firstUrl.getAddress()));
             assertSocketClosed(original.getLocalAddress());
             URL secondUrl = firstUrl.setScopeModel(second.defaultApplication().getDefaultModule());
@@ -194,6 +204,7 @@ class PortUnificationServerTest {
             assertTrue(server.isClosing());
             assertTrue(server.isBound());
             assertTrue(listener.isOpen());
+            assertThrows(IllegalStateException.class, server::bind);
             assertSame(listener, listener(server));
             assertSame(server, PortUnificationExchanger.getServers().get(url.getAddress()));
             assertSocketOpen(server.getLocalAddress());
