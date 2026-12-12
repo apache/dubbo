@@ -18,13 +18,17 @@ package org.apache.dubbo.rpc.filter;
 
 import org.apache.dubbo.common.URL;
 import org.apache.dubbo.common.extension.Activate;
+import org.apache.dubbo.rpc.CancellationContext;
 import org.apache.dubbo.rpc.Filter;
 import org.apache.dubbo.rpc.Invocation;
 import org.apache.dubbo.rpc.Invoker;
 import org.apache.dubbo.rpc.Result;
 import org.apache.dubbo.rpc.RpcException;
 import org.apache.dubbo.rpc.RpcStatus;
+import org.apache.dubbo.rpc.TimeoutCountDown;
 import org.apache.dubbo.rpc.support.RpcUtils;
+
+import java.util.concurrent.TimeUnit;
 
 import static org.apache.dubbo.common.constants.CommonConstants.CONSUMER;
 import static org.apache.dubbo.common.constants.CommonConstants.TIMEOUT_KEY;
@@ -51,84 +55,110 @@ public class ActiveLimitFilter implements Filter, Filter.Listener {
     public Result invoke(Invoker<?> invoker, Invocation invocation) throws RpcException {
         URL url = invoker.getUrl();
         String methodName = RpcUtils.getMethodName(invocation);
-        int max = invoker.getUrl().getMethodParameter(methodName, ACTIVES_KEY, 0);
-        final RpcStatus rpcStatus = RpcStatus.getStatus(invoker.getUrl(), RpcUtils.getMethodName(invocation));
+        int max = url.getMethodParameter(methodName, ACTIVES_KEY, 0);
+        TimeoutCountDown deadline = (TimeoutCountDown) invocation.get(TimeoutCountDown.CALL_ATTRIBUTE);
+        CancellationContext cancellation = (CancellationContext) invocation.get(CancellationContext.DISPATCH_ATTRIBUTE);
+        checkDispatch(deadline, cancellation);
         if (!RpcStatus.beginCount(url, methodName, max)) {
-            long timeout = invoker.getUrl().getMethodParameter(RpcUtils.getMethodName(invocation), TIMEOUT_KEY, 0);
-            long start = System.currentTimeMillis();
-            long remain = timeout;
-            InterruptedException interrupted = null;
-            synchronized (rpcStatus) {
-                while (!RpcStatus.beginCount(url, methodName, max)) {
-                    try {
-                        rpcStatus.wait(remain);
-                    } catch (InterruptedException e) {
-                        // Keep the interrupt visible to the caller; the loop decides below whether
-                        // the wait is over. Re-waiting would return immediately and spin.
-                        interrupted = e;
-                        Thread.currentThread().interrupt();
-                    }
-                    long elapsed = System.currentTimeMillis() - start;
-                    remain = timeout - elapsed;
-                    if (remain <= 0) {
-                        throw new RpcException(
-                                RpcException.LIMIT_EXCEEDED_EXCEPTION,
-                                "Waiting concurrent invoke timeout in client-side for service:  "
-                                        + invoker.getInterface().getName()
-                                        + ", method: " + RpcUtils.getMethodName(invocation) + ", elapsed: "
-                                        + elapsed + ", timeout: " + timeout + ". concurrent invokes: "
-                                        + rpcStatus.getActive()
-                                        + ". max concurrent invoke limit: " + max);
-                    }
-                    if (interrupted != null) {
-                        // The caller is being cancelled (for example the client went away). Report
-                        // the call as failed without acquiring a slot; LIMIT_EXCEEDED keeps onError
-                        // from releasing a slot that was never acquired.
-                        throw new RpcException(
-                                RpcException.LIMIT_EXCEEDED_EXCEPTION,
-                                "Interrupted while waiting for a free concurrent invoke slot, service: "
-                                        + invoker.getInterface().getName()
-                                        + ", method: " + methodName,
-                                interrupted);
-                    }
-                }
-            }
+            awaitSlot(invoker, methodName, max, deadline, cancellation);
         }
-
         invocation.put(ACTIVE_LIMIT_FILTER_START_TIME, System.currentTimeMillis());
 
         return invoker.invoke(invocation);
     }
 
+    private void awaitSlot(
+            Invoker<?> invoker,
+            String methodName,
+            int max,
+            TimeoutCountDown deadline,
+            CancellationContext cancellation) {
+        URL url = invoker.getUrl();
+        RpcStatus status = RpcStatus.getStatus(url, methodName);
+        long timeout = url.getMethodParameter(methodName, TIMEOUT_KEY, 0);
+        long start = System.nanoTime();
+        if (cancellation != null) {
+            cancellation.addListener(ignored -> notifyFinish(status, max));
+        }
+        boolean legacy = deadline == null && cancellation == null;
+        boolean waited = false;
+        synchronized (status) {
+            for (; ; ) {
+                long remaining = checkDispatch(deadline, cancellation);
+                long elapsed = System.nanoTime() - start;
+                // With no call budget the legacy zero timeout waits for the first notification.
+                if (timeout > 0 || (legacy && waited)) {
+                    long methodRemaining = TimeUnit.MILLISECONDS.toNanos(timeout) - elapsed;
+                    if (methodRemaining <= 0) {
+                        throw new RpcException(
+                                RpcException.LIMIT_EXCEEDED_EXCEPTION,
+                                "Waiting concurrent invoke timeout in client-side for service:  "
+                                        + invoker.getInterface().getName()
+                                        + ", method: " + methodName + ", elapsed: "
+                                        + TimeUnit.NANOSECONDS.toMillis(elapsed) + ", timeout: " + timeout
+                                        + ". concurrent invokes: " + status.getActive()
+                                        + ". max concurrent invoke limit: " + max);
+                    }
+                    remaining = Math.min(remaining, methodRemaining);
+                }
+                if (RpcStatus.beginCount(url, methodName, max)) {
+                    return;
+                }
+                try {
+                    waited = true;
+                    if (remaining == Long.MAX_VALUE) status.wait();
+                    else TimeUnit.NANOSECONDS.timedWait(status, remaining);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    // The interrupted caller has not acquired a slot. Keep onError from releasing the owner's slot.
+                    throw new RpcException(
+                            RpcException.LIMIT_EXCEEDED_EXCEPTION,
+                            "Interrupted while waiting for a free concurrent invoke slot, service: "
+                                    + invoker.getInterface().getName()
+                                    + ", method: " + methodName,
+                            e);
+                }
+            }
+        }
+    }
+
+    private static long checkDispatch(TimeoutCountDown deadline, CancellationContext cancellation) {
+        long remaining = deadline == null ? Long.MAX_VALUE : deadline.timeRemaining(TimeUnit.NANOSECONDS);
+        if (remaining <= 0) {
+            throw new RpcException(RpcException.TIMEOUT_EXCEPTION, "Call deadline expired waiting for an active slot");
+        }
+        if (cancellation != null && cancellation.isCancelled()) {
+            throw new RpcException("Call cancelled waiting for an active slot", cancellation.getCancellationCause());
+        }
+        return remaining;
+    }
+
     @Override
     public void onResponse(Result appResponse, Invoker<?> invoker, Invocation invocation) {
-        String methodName = RpcUtils.getMethodName(invocation);
-        URL url = invoker.getUrl();
-        int max = invoker.getUrl().getMethodParameter(methodName, ACTIVES_KEY, 0);
-
-        RpcStatus.endCount(url, methodName, getElapsed(invocation), true);
-        notifyFinish(RpcStatus.getStatus(url, methodName), max);
+        finish(invoker, invocation, null);
     }
 
     @Override
     public void onError(Throwable t, Invoker<?> invoker, Invocation invocation) {
-        String methodName = RpcUtils.getMethodName(invocation);
-        URL url = invoker.getUrl();
-        int max = invoker.getUrl().getMethodParameter(methodName, ACTIVES_KEY, 0);
-
-        if (t instanceof RpcException) {
-            RpcException rpcException = (RpcException) t;
-            if (rpcException.isLimitExceed()) {
-                return;
-            }
-        }
-        RpcStatus.endCount(url, methodName, getElapsed(invocation), false);
-        notifyFinish(RpcStatus.getStatus(url, methodName), max);
+        finish(invoker, invocation, t);
     }
 
-    private long getElapsed(Invocation invocation) {
-        Object beginTime = invocation.get(ACTIVE_LIMIT_FILTER_START_TIME);
-        return beginTime != null ? System.currentTimeMillis() - (Long) beginTime : 0;
+    private void finish(Invoker<?> invoker, Invocation invocation, Throwable failure) {
+        Object start;
+        if (invocation.get(TimeoutCountDown.CALL_ATTRIBUTE) != null
+                || invocation.get(CancellationContext.DISPATCH_ATTRIBUTE) != null) {
+            // Admission failure and duplicate terminal callbacks own no active slot.
+            start = invocation.getAttributes().remove(ACTIVE_LIMIT_FILTER_START_TIME);
+            if (start == null) return;
+        } else {
+            if (failure instanceof RpcException && ((RpcException) failure).isLimitExceed()) return;
+            start = invocation.get(ACTIVE_LIMIT_FILTER_START_TIME);
+        }
+        String methodName = RpcUtils.getMethodName(invocation);
+        URL url = invoker.getUrl();
+        long elapsed = start == null ? 0 : System.currentTimeMillis() - (Long) start;
+        RpcStatus.endCount(url, methodName, elapsed, failure == null);
+        notifyFinish(RpcStatus.getStatus(url, methodName), url.getMethodParameter(methodName, ACTIVES_KEY, 0));
     }
 
     private void notifyFinish(final RpcStatus rpcStatus, int max) {
