@@ -224,6 +224,8 @@ final class XdsDeferredStream extends CancelableStreamObserver<Object>
 
         private void operation(int kind, Object value) {
             synchronized (this) {
+                // Cancellation or a remote terminal can win the race with the last local half-close.
+                if (closed && kind == Operation.HALF_CLOSE) return;
                 if (closed) throw new IllegalStateException("Deferred Triple stream has terminated");
             }
             ClientCallStreamObserver<Object> direct = null;

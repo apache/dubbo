@@ -79,6 +79,43 @@ class XdsDeferredStreamTest {
     }
 
     @Test
+    void halfCloseDuringCancellationDoesNotSendAnotherTerminal() {
+        Gate gate = new Gate(mock(PackableMethod.class));
+        ClientCallStreamObserver<Object> downstream = mock(ClientCallStreamObserver.class);
+        // The bridge is closed before cancellation reaches the downstream writer. Force the
+        // other terminal signal into that window, before the adapter marks itself terminated.
+        doAnswer(ignored -> {
+                    gate.stream.writer.onCompleted();
+                    return null;
+                })
+                .when(downstream)
+                .onError(any());
+        gate.stream.beforeStart(downstream);
+        gate.stream.startRequest();
+        Throwable failure = TriRpcStatus.CANCELLED.asException();
+        gate.stream.writer.onError(failure);
+
+        verify(downstream).onError(failure);
+        verify(downstream, never()).onCompleted();
+        assertSame(failure, gate.error.get());
+        assertEquals(1, gate.terminals.get());
+    }
+
+    @Test
+    void remoteCompletionAllowsLateHalfCloseButRejectsNewMessages() {
+        Gate gate = new Gate(mock(PackableMethod.class));
+        gate.bind(true, false);
+        gate.stream.startRequest();
+        gate.stream.onCompleted();
+        assertThrows(IllegalStateException.class, () -> gate.stream.writer.onNext("late"));
+        gate.stream.writer.onCompleted();
+
+        assertTrue(gate.sent.isEmpty());
+        assertEquals(1, gate.terminals.get());
+        assertNull(gate.error.get());
+    }
+
+    @Test
     void overflowAndCancellationClearBytesAndDeliverOnlyOneTerminal() throws Exception {
         for (int kind = 0; kind < 4; kind++) {
             PackableMethod packer = mock(PackableMethod.class);
