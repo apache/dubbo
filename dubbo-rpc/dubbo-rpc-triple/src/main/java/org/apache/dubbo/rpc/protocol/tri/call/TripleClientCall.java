@@ -63,6 +63,8 @@ public class TripleClientCall implements ClientCall, ClientStream.Listener {
     private ClientCall.Listener listener;
     private volatile boolean canceled;
     private Throwable cancellationCause;
+    private boolean readyScheduled;
+    private boolean readyPending;
     private boolean headerSent;
     private boolean autoRequest = true;
     private int initialRequest = 1;
@@ -199,36 +201,47 @@ public class TripleClientCall implements ClientCall, ClientStream.Listener {
     }
 
     /**
-     * Called when the stream becomes ready for writing.
-     * This method is invoked synchronously from the transport layer (AbstractTripleClientStream.onWritabilityChanged),
-     * and it asynchronously dispatches the callback to the business executor to avoid blocking the Netty EventLoop.
-     *
-     * <p>The call chain is:
-     * <pre>
-     * Netty channelWritabilityChanged
-     *   → AbstractTripleClientStream.onWritabilityChanged() [sync]
-     *   → TripleClientCall.onReady() [this method, schedules async execution]
-     *   → executor.execute(() → listener.onReady())
-     *   → ObserverToClientCallListenerAdapter.onReady() [triggers onReadyHandler]
-     * </pre>
+     * Writability and write completion can both signal readiness on the same stream.
+     * Run only one application writer at a time and retain a wakeup if readiness changes
+     * during a send. Never run the handler under the call lock.
      */
     @Override
     public void onReady() {
-        if (listener == null) {
-            return;
+        synchronized (this) {
+            if (listener == null || canceled || done) {
+                return;
+            }
+            readyPending = true;
+            if (readyScheduled) {
+                return;
+            }
+            readyScheduled = true;
         }
-        // ObserverToClientCallListenerAdapter.onReady() triggers the onReadyHandler.
-        // Note: We do NOT check isReady() here because of the async dispatch model.
-        // The handler is always called (following gRPC's "spurious notifications" semantics),
-        // and it should check isReady() internally via while(isReady()) { send(); }.
-        // Subsequent channelWritabilityChanged events will trigger onReady() again if needed.
-        executor.execute(() -> {
+        try {
+            executor.execute(this::notifyReady);
+        } catch (RuntimeException | Error failure) {
+            synchronized (this) {
+                readyScheduled = false;
+            }
+            throw failure;
+        }
+    }
+
+    private void notifyReady() {
+        for (; ; ) {
+            synchronized (this) {
+                if (!readyPending || canceled || done) {
+                    readyScheduled = false;
+                    return;
+                }
+                readyPending = false;
+            }
             try {
                 listener.onReady();
             } catch (Throwable t) {
                 LOGGER.warn(PROTOCOL_STREAM_LISTENER, "", "", "Error executing listener.onReady()", t);
             }
-        });
+        }
     }
 
     @Override
