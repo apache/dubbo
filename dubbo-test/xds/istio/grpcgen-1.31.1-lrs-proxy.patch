@@ -1,0 +1,1022 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements. See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership. The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License. You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied. See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+diff --git a/pkg/istio-agent/xds_proxy.go b/pkg/istio-agent/xds_proxy.go
+index 48d317c..74b40c6 100644
+--- a/pkg/istio-agent/xds_proxy.go
++++ b/pkg/istio-agent/xds_proxy.go
+@@ -600,6 +600,7 @@ func (p *XdsProxy) initDownstreamServer() error {
+ 	opts = append(opts, istiogrpc.ServerOptions(istiokeepalive.DefaultOption(), xdspkg.RecordRecvSize)...)
+ 	grpcs := grpc.NewServer(opts...)
+ 	discovery.RegisterAggregatedDiscoveryServiceServer(grpcs, p)
++	registerLRSProxy(grpcs, p)
+ 	reflection.Register(grpcs)
+ 	p.downstreamGrpcServer = grpcs
+ 	p.downstreamListener = l
+diff --git a/pkg/istio-agent/lrs_proxy.go b/pkg/istio-agent/lrs_proxy.go
+new file mode 100644
+index 0000000..b99d8fe
+--- /dev/null
++++ b/pkg/istio-agent/lrs_proxy.go
+@@ -0,0 +1,226 @@
++// Copyright Istio Authors
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//     http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++package istioagent
++
++import (
++	"context"
++	"io"
++	"sync"
++	"sync/atomic"
++	"time"
++
++	lrs "github.com/envoyproxy/go-control-plane/envoy/service/load_stats/v3"
++	"google.golang.org/grpc"
++	"google.golang.org/grpc/codes"
++	"google.golang.org/grpc/metadata"
++	"google.golang.org/grpc/status"
++	"google.golang.org/protobuf/proto"
++
++	"istio.io/istio/pilot/pkg/features"
++	"istio.io/istio/pkg/env"
++)
++
++var dubboGRPCLRS = env.Register("DUBBO_GRPC_LRS", false,
++	"Experimentally proxy Envoy v3 load reporting through the agent to its authenticated Istiod connection.")
++
++const (
++	lrsMaxActiveStreams = 32
++	lrsMaxMessageSize   = 4 * 1024 * 1024
++	lrsMaxClusters      = 128
++	lrsMaxLocalities    = 1024 // Total across all clusters in one report.
++)
++
++// lrsProxy is deliberately independent of ADS connections and their callbacks.
++// The zero-value counter is bounded even when tests construct this with a literal.
++type lrsProxy struct {
++	lrs.UnimplementedLoadReportingServiceServer
++	proxy  *XdsProxy
++	mu     sync.Mutex
++	active int
++}
++
++func registerLRSProxy(server *grpc.Server, proxy *XdsProxy) {
++	if dubboGRPCLRS.Get() {
++		lrs.RegisterLoadReportingServiceServer(server, &lrsProxy{proxy: proxy})
++	}
++}
++
++func (p *lrsProxy) acquire() bool {
++	p.mu.Lock()
++	defer p.mu.Unlock()
++	if p.active >= lrsMaxActiveStreams {
++		return false
++	}
++	p.active++
++	return true
++}
++
++func (p *lrsProxy) release() {
++	p.mu.Lock()
++	p.active--
++	p.mu.Unlock()
++}
++
++func lrsReceiveLimit() int {
++	// Respect the shared downstream receive cap without changing ADS options,
++	// and never inherit ADS's effectively unlimited upstream receive size.
++	if features.MaxRecvMsgSize > 0 && features.MaxRecvMsgSize < lrsMaxMessageSize {
++		return features.MaxRecvMsgSize
++	}
++	return lrsMaxMessageSize
++}
++
++func checkLRSRequest(req *lrs.LoadStatsRequest, limit int) error {
++	if proto.Size(req) > limit || len(req.GetClusterStats()) > lrsMaxClusters {
++		return status.Error(codes.ResourceExhausted, "LRS report exceeds message or cluster limit")
++	}
++	localities := 0
++	for _, cluster := range req.GetClusterStats() {
++		localities += len(cluster.GetUpstreamLocalityStats())
++		if localities > lrsMaxLocalities {
++			return status.Error(codes.ResourceExhausted, "LRS report exceeds locality limit")
++		}
++	}
++	return nil
++}
++
++func checkLRSResponse(resp *lrs.LoadStatsResponse, limit int) error {
++	if proto.Size(resp) > limit || len(resp.GetClusters()) > lrsMaxClusters {
++		return status.Error(codes.ResourceExhausted, "LRS response exceeds message or cluster limit")
++	}
++	return nil
++}
++
++func (p *lrsProxy) StreamLoadStats(downstream lrs.LoadReportingService_StreamLoadStatsServer) error {
++	if !p.acquire() {
++		return status.Error(codes.ResourceExhausted, "LRS active stream limit reached")
++	}
++	// Hold the slot until the handler AND its fixed workers have exited. In
++	// particular, downstream Recv/Send only unblock after the handler returns;
++	// waiting for them here would deadlock. No worker can outlive slot reuse.
++	var users atomic.Int32
++	users.Store(1)
++	done := func() {
++		if users.Add(-1) == 0 {
++			p.release()
++		}
++	}
++	defer done()
++
++	// Do not forward incoming metadata (especially authorization). Use only
++	// agent headers and buildUpstreamConn's existing TLS/per-RPC credentials.
++	ctx, cancel := context.WithCancel(context.Background())
++	defer cancel()
++	ctx = metadata.AppendToOutgoingContext(ctx, "ClusterID", p.proxy.clusterID)
++	for k, v := range p.proxy.xdsHeaders {
++		ctx = metadata.AppendToOutgoingContext(ctx, k, v)
++	}
++	users.Add(1)
++	go func() {
++		defer done()
++		select {
++		case <-p.proxy.stopChan:
++			cancel()
++		case <-downstream.Context().Done():
++			cancel()
++		case <-ctx.Done():
++		}
++	}()
++
++	dialCtx, dialCancel := context.WithTimeout(ctx, 5*time.Second)
++	conn, err := p.proxy.buildUpstreamConn(dialCtx)
++	dialCancel()
++	if err != nil {
++		return err
++	}
++	defer conn.Close()
++	limit := lrsReceiveLimit()
++	upstream, err := lrs.NewLoadReportingServiceClient(conn).StreamLoadStats(ctx,
++		grpc.MaxCallRecvMsgSize(limit), grpc.MaxCallSendMsgSize(limit))
++	if err != nil {
++		return err
++	}
++
++	// No message queues: each direction holds at most the message it is
++	// forwarding. gRPC transport flow control provides duplex backpressure.
++	// Each of the two pumps can publish at most one terminal result.
++	errors := make(chan error, 2)
++	users.Add(2)
++	go func() {
++		defer done()
++		for {
++			req, recvErr := downstream.Recv()
++			if recvErr == io.EOF {
++				// Half-close, not cancellation: allow the final upstream batch.
++				if closeErr := upstream.CloseSend(); closeErr != nil && closeErr != io.EOF {
++					errors <- closeErr
++				}
++				return
++			}
++			if recvErr != nil {
++				errors <- recvErr
++				return
++			}
++			if checkErr := checkLRSRequest(req, limit); checkErr != nil {
++				errors <- checkErr
++				return
++			}
++			if sendErr := upstream.Send(req); sendErr != nil {
++				// Send can return EOF before Recv exposes the actual server
++				// status (or final responses); leave termination to Recv.
++				if sendErr != io.EOF {
++					errors <- sendErr
++				}
++				return
++			}
++		}
++	}()
++	go func() {
++		defer done()
++		for {
++			resp, recvErr := upstream.Recv()
++			if recvErr != nil {
++				if recvErr == io.EOF {
++					recvErr = nil
++				}
++				errors <- recvErr
++				return
++			}
++			if checkErr := checkLRSResponse(resp, limit); checkErr != nil {
++				errors <- checkErr
++				return
++			}
++			if sendErr := downstream.Send(resp); sendErr != nil {
++				errors <- sendErr
++				return
++			}
++		}
++	}()
++
++	select {
++	case err := <-errors:
++		return err
++	case <-ctx.Done():
++		select {
++		case <-p.proxy.stopChan:
++			return status.Error(codes.Unavailable, "agent is shutting down")
++		default:
++		}
++		if err := downstream.Context().Err(); err != nil {
++			return status.FromContextError(err).Err()
++		}
++		return status.FromContextError(ctx.Err()).Err()
++	}
++}
+diff --git a/pkg/istio-agent/lrs_proxy_test.go b/pkg/istio-agent/lrs_proxy_test.go
+new file mode 100644
+index 0000000..8816bbf
+--- /dev/null
++++ b/pkg/istio-agent/lrs_proxy_test.go
+@@ -0,0 +1,755 @@
++// Copyright Istio Authors
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//     http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++package istioagent
++
++import (
++	"context"
++	"crypto/ecdsa"
++	"crypto/elliptic"
++	"crypto/rand"
++	"crypto/tls"
++	"crypto/x509"
++	"crypto/x509/pkix"
++	"fmt"
++	"io"
++	"math/big"
++	"net"
++	"os"
++	"path/filepath"
++	"reflect"
++	"strings"
++	"sync"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	core "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
++	endpoint "github.com/envoyproxy/go-control-plane/envoy/config/endpoint/v3"
++	discovery "github.com/envoyproxy/go-control-plane/envoy/service/discovery/v3"
++	lrs "github.com/envoyproxy/go-control-plane/envoy/service/load_stats/v3"
++	"google.golang.org/grpc"
++	"google.golang.org/grpc/codes"
++	"google.golang.org/grpc/credentials"
++	"google.golang.org/grpc/credentials/insecure"
++	"google.golang.org/grpc/metadata"
++	"google.golang.org/grpc/peer"
++	"google.golang.org/grpc/status"
++	"google.golang.org/grpc/test/bufconn"
++	"google.golang.org/protobuf/proto"
++	"google.golang.org/protobuf/types/known/durationpb"
++	"google.golang.org/protobuf/types/known/structpb"
++
++	"istio.io/istio/pilot/pkg/features"
++	"istio.io/istio/pkg/test"
++	"istio.io/istio/pkg/test/util/retry"
++)
++
++type lrsTestServer struct {
++	lrs.UnimplementedLoadReportingServiceServer
++	handle func(lrs.LoadReportingService_StreamLoadStatsServer) error
++}
++
++func (s *lrsTestServer) StreamLoadStats(stream lrs.LoadReportingService_StreamLoadStatsServer) error {
++	return s.handle(stream)
++}
++
++type lrsTestADSServer struct {
++	discovery.UnimplementedAggregatedDiscoveryServiceServer
++}
++
++func (lrsTestADSServer) StreamAggregatedResources(s discovery.AggregatedDiscoveryService_StreamAggregatedResourcesServer) error {
++	for {
++		req, err := s.Recv()
++		if err != nil {
++			return err
++		}
++		if err := s.Send(&discovery.DiscoveryResponse{TypeUrl: req.TypeUrl, VersionInfo: req.ResponseNonce}); err != nil {
++			return err
++		}
++	}
++}
++
++type lrsTestToken struct{}
++
++func (lrsTestToken) GetRequestMetadata(context.Context, ...string) (map[string]string, error) {
++	return map[string]string{"authorization": "Bearer agent-test-token"}, nil
++}
++
++func (lrsTestToken) RequireTransportSecurity() bool { return true }
++
++type lrsTrackedConn struct {
++	net.Conn
++	once sync.Once
++	open *atomic.Int32
++}
++
++func (c *lrsTrackedConn) Close() error {
++	err := c.Conn.Close()
++	c.once.Do(func() { c.open.Add(-1) })
++	return err
++}
++
++// All credentials are generated in memory, not read from a workload or cluster.
++func lrsTestTLS(t *testing.T) (*tls.Config, *tls.Config) {
++	t.Helper()
++	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
++	if err != nil {
++		t.Fatal(err)
++	}
++	template := &x509.Certificate{
++		SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "istiod.test"},
++		DNSNames: []string{"istiod.test"}, NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
++		KeyUsage:    x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
++		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
++		IsCA:        true, BasicConstraintsValid: true,
++	}
++	der, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
++	if err != nil {
++		t.Fatal(err)
++	}
++	cert, err := x509.ParseCertificate(der)
++	if err != nil {
++		t.Fatal(err)
++	}
++	pool := x509.NewCertPool()
++	pool.AddCert(cert)
++	identity := tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}
++	return &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{identity}, ClientCAs: pool,
++			ClientAuth: tls.RequireAndVerifyClientCert},
++		&tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{identity}, RootCAs: pool, ServerName: "istiod.test"}
++}
++
++type lrsHarness struct {
++	proxy   *XdsProxy
++	conn    *grpc.ClientConn
++	service atomic.Pointer[lrsProxy]
++	open    atomic.Int32
++	dials   atomic.Int32
++	stop    sync.Once
++}
++
++func newLRSHarness(t *testing.T, enabled string, handle func(lrs.LoadReportingService_StreamLoadStatsServer) error) *lrsHarness {
++	t.Helper()
++	t.Setenv("DUBBO_GRPC_LRS", enabled)
++	if enabled == "unset" {
++		if err := os.Unsetenv("DUBBO_GRPC_LRS"); err != nil {
++			t.Fatal(err)
++		}
++	}
++	h := &lrsHarness{}
++	serverTLS, clientTLS := lrsTestTLS(t)
++	upListener := bufconn.Listen(64 * 1024)
++	up := grpc.NewServer(grpc.Creds(credentials.NewTLS(serverTLS)))
++	lrs.RegisterLoadReportingServiceServer(up, &lrsTestServer{handle: handle})
++	discovery.RegisterAggregatedDiscoveryServiceServer(up, lrsTestADSServer{})
++	go func() { _ = up.Serve(upListener) }()
++	t.Cleanup(func() { up.Stop(); _ = upListener.Close() })
++
++	// Keep the UDS path below macOS's sockaddr_un limit.
++	dir, err := os.MkdirTemp("/tmp", "istio-lrs-")
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { _ = os.RemoveAll(dir) })
++	h.proxy = &XdsProxy{
++		stopChan: make(chan struct{}), istiodAddress: "istiod.test:15012", clusterID: "agent-cluster",
++		xdsHeaders: map[string]string{"x-agent-header": "agent-value"}, xdsUdsPath: filepath.Join(dir, "XDS"),
++		dialOptions: []grpc.DialOption{
++			grpc.WithBlock(), grpc.WithTransportCredentials(credentials.NewTLS(clientTLS)),
++			grpc.WithPerRPCCredentials(lrsTestToken{}),
++			grpc.WithContextDialer(func(ctx context.Context, address string) (net.Conn, error) {
++				if address != "istiod.test:15012" {
++					return nil, fmt.Errorf("unexpected dial target %q", address)
++				}
++				h.dials.Add(1)
++				conn, err := upListener.DialContext(ctx)
++				if err != nil {
++					return nil, err
++				}
++				h.open.Add(1)
++				return &lrsTrackedConn{Conn: conn, open: &h.open}, nil
++			}),
++		},
++		downstreamGrpcOptions: []grpc.ServerOption{grpc.StreamInterceptor(
++			func(srv any, stream grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
++				if p, ok := srv.(*lrsProxy); ok {
++					h.service.Store(p)
++				}
++				return handler(srv, stream)
++			})},
++	}
++	if err := h.proxy.initDownstreamServer(); err != nil {
++		t.Fatal(err)
++	}
++	go func() { _ = h.proxy.downstreamGrpcServer.Serve(h.proxy.downstreamListener) }()
++	t.Cleanup(func() {
++		h.shutdown()
++		if h.conn != nil {
++			_ = h.conn.Close()
++		}
++		h.proxy.downstreamGrpcServer.Stop()
++		_ = h.proxy.downstreamListener.Close()
++		h.waitIdle(t)
++	})
++	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
++	defer cancel()
++	h.conn, err = grpc.DialContext(ctx, "unix://"+h.proxy.xdsUdsPath, grpc.WithBlock(),
++		grpc.WithTransportCredentials(insecure.NewCredentials()))
++	if err != nil {
++		t.Fatal(err)
++	}
++	return h
++}
++
++func (h *lrsHarness) shutdown() { h.stop.Do(func() { close(h.proxy.stopChan) }) }
++
++func (h *lrsHarness) active() int {
++	p := h.service.Load()
++	if p == nil {
++		return 0
++	}
++	p.mu.Lock()
++	defer p.mu.Unlock()
++	return p.active
++}
++
++func (h *lrsHarness) waitIdle(t *testing.T) {
++	t.Helper()
++	retry.UntilSuccessOrFail(t, func() error {
++		if active, open := h.active(), h.open.Load(); active != 0 || open != 0 {
++			return fmt.Errorf("LRS workers/slots=%d, open upstream connections=%d", active, open)
++		}
++		return nil
++	}, retry.Timeout(5*time.Second), retry.Delay(time.Millisecond))
++}
++
++func (h *lrsHarness) stream(t *testing.T, ctx context.Context) lrs.LoadReportingService_StreamLoadStatsClient {
++	t.Helper()
++	stream, err := lrs.NewLoadReportingServiceClient(h.conn).StreamLoadStats(ctx,
++		grpc.MaxCallSendMsgSize(2*lrsMaxMessageSize), grpc.MaxCallRecvMsgSize(2*lrsMaxMessageSize))
++	if err != nil {
++		t.Fatal(err)
++	}
++	return stream
++}
++
++func lrsTestContext(t *testing.T) (context.Context, context.CancelFunc) {
++	t.Helper()
++	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
++	t.Cleanup(cancel)
++	return ctx, cancel
++}
++
++func TestLRSProxyRegistration(t *testing.T) {
++	for _, value := range []string{"unset", "false", "", "invalid", "true", "1"} {
++		t.Run(value, func(t *testing.T) {
++			h := newLRSHarness(t, value, func(s lrs.LoadReportingService_StreamLoadStatsServer) error {
++				return s.Send(&lrs.LoadStatsResponse{SendAllClusters: true})
++			})
++			services := h.proxy.downstreamGrpcServer.GetServiceInfo()
++			_, registered := services["envoy.service.load_stats.v3.LoadReportingService"]
++			want := value == "true" || value == "1"
++			if registered != want {
++				t.Fatalf("registered=%v, want %v", registered, want)
++			}
++			if _, ok := services["envoy.service.discovery.v3.AggregatedDiscoveryService"]; !ok {
++				t.Fatal("ADS registration changed")
++			}
++			ctx, _ := lrsTestContext(t)
++			stream := h.stream(t, ctx)
++			_, err := stream.Recv()
++			if want && err != nil || !want && status.Code(err) != codes.Unimplemented {
++				t.Fatalf("unexpected registration result: %v", err)
++			}
++			if !want && h.dials.Load() != 0 {
++				t.Fatal("disabled LRS dialed upstream")
++			}
++		})
++	}
++}
++
++func TestLRSProxyRoundTripAndAgentAuthentication(t *testing.T) {
++	nodeMetadata, err := structpb.NewStruct(map[string]any{"app": "dubbo", "namespace": "test"})
++	if err != nil {
++		t.Fatal(err)
++	}
++	requests := []*lrs.LoadStatsRequest{
++		{Node: &core.Node{Id: "sidecar~127.0.0.1~dubbo.test~test.svc.cluster.local", Cluster: "dubbo",
++			Metadata: nodeMetadata, Locality: &core.Locality{Region: "r1", Zone: "z1", SubZone: "s1"},
++			ClientFeatures: []string{"envoy.lrs.supports_send_all_clusters"}}},
++		{ClusterStats: []*endpoint.ClusterStats{{ClusterName: "outbound|50051||echo.test.svc.cluster.local", ClusterServiceName: "echo",
++			LoadReportInterval: durationpb.New(1500 * time.Millisecond), TotalDroppedRequests: 3,
++			DroppedRequests: []*endpoint.ClusterStats_DroppedRequests{{Category: "overload", DroppedCount: 3}},
++			UpstreamLocalityStats: []*endpoint.UpstreamLocalityStats{{Locality: &core.Locality{Region: "r1", Zone: "z2"},
++				TotalSuccessfulRequests: 17, TotalRequestsInProgress: 2, TotalErrorRequests: 4, TotalIssuedRequests: 23, Priority: 1}}}}},
++	}
++	responses := []*lrs.LoadStatsResponse{
++		{SendAllClusters: true, LoadReportingInterval: durationpb.New(2300 * time.Millisecond), ReportEndpointGranularity: true},
++		{Clusters: []string{"outbound|50051||echo.test.svc.cluster.local", "second-cluster"}, LoadReportingInterval: durationpb.New(7 * time.Second)},
++	}
++	// Preserve unknown fields as well as all known proto fields.
++	requests[0].ProtoReflect().SetUnknown([]byte{0xa0, 0x06, 0x01})
++	responses[1].ProtoReflect().SetUnknown([]byte{0xa0, 0x06, 0x02})
++	type observation struct {
++		requests []*lrs.LoadStatsRequest
++		md       metadata.MD
++		tls      bool
++	}
++	observed := make(chan observation, 1)
++	h := newLRSHarness(t, "true", func(s lrs.LoadReportingService_StreamLoadStatsServer) error {
++		md, _ := metadata.FromIncomingContext(s.Context())
++		remote, _ := peer.FromContext(s.Context())
++		tlsInfo, ok := remote.AuthInfo.(credentials.TLSInfo)
++		o := observation{md: md, tls: ok && len(tlsInfo.State.VerifiedChains) > 0}
++		for _, resp := range responses {
++			req, err := s.Recv()
++			if err != nil {
++				return err
++			}
++			o.requests = append(o.requests, req)
++			if err := s.Send(resp); err != nil {
++				return err
++			}
++		}
++		observed <- o
++		_, err := s.Recv()
++		if err == io.EOF {
++			return nil
++		}
++		return err
++	})
++	ctx, _ := lrsTestContext(t)
++	ctx = metadata.AppendToOutgoingContext(ctx, "authorization", "Bearer untrusted-downstream", "ClusterID", "forged-cluster",
++		"x-agent-header", "forged-header", "x-downstream-only", "must-not-forward")
++	stream := h.stream(t, ctx)
++	for i, req := range requests {
++		if err := stream.Send(req); err != nil {
++			t.Fatal(err)
++		}
++		resp, err := stream.Recv()
++		if err != nil || !proto.Equal(resp, responses[i]) {
++			t.Fatalf("response %d was changed: %v, %v", i, resp, err)
++		}
++	}
++	o := <-observed
++	for i, req := range o.requests {
++		if !proto.Equal(req, requests[i]) {
++			t.Fatalf("request %d was changed", i)
++		}
++	}
++	for key, want := range map[string][]string{"clusterid": {"agent-cluster"}, "x-agent-header": {"agent-value"},
++		"authorization": {"Bearer agent-test-token"}, "x-downstream-only": nil} {
++		if !reflect.DeepEqual(o.md.Get(key), want) {
++			t.Fatalf("metadata %q=%v, want %v", key, o.md.Get(key), want)
++		}
++	}
++	if !o.tls || h.dials.Load() != 1 {
++		t.Fatal("agent authenticated TLS dial options/target were not used")
++	}
++	if err := stream.CloseSend(); err != nil {
++		t.Fatal(err)
++	}
++	if _, err := stream.Recv(); err != io.EOF {
++		t.Fatalf("want EOF, got %v", err)
++	}
++	h.waitIdle(t)
++}
++
++func TestLRSProxyHalfCloseFinalBatch(t *testing.T) {
++	final := &lrs.LoadStatsResponse{Clusters: []string{"final-batch"}, LoadReportingInterval: durationpb.New(time.Second)}
++	received := make(chan *lrs.LoadStatsRequest, 1)
++	h := newLRSHarness(t, "true", func(s lrs.LoadReportingService_StreamLoadStatsServer) error {
++		req, err := s.Recv()
++		if err != nil {
++			return err
++		}
++		received <- req
++		if _, err := s.Recv(); err != io.EOF {
++			return status.Errorf(codes.Internal, "wanted half-close, got %v", err)
++		}
++		return s.Send(final)
++	})
++	ctx, _ := lrsTestContext(t)
++	stream := h.stream(t, ctx)
++	batch := &lrs.LoadStatsRequest{ClusterStats: []*endpoint.ClusterStats{{ClusterName: "final", TotalDroppedRequests: 9}}}
++	if err := stream.Send(batch); err != nil {
++		t.Fatal(err)
++	}
++	if err := stream.CloseSend(); err != nil {
++		t.Fatal(err)
++	}
++	resp, err := stream.Recv()
++	if err != nil || !proto.Equal(resp, final) || !proto.Equal(<-received, batch) {
++		t.Fatalf("lost final batch/response: %v", err)
++	}
++	if _, err := stream.Recv(); err != io.EOF {
++		t.Fatal(err)
++	}
++	h.waitIdle(t)
++}
++
++func TestLRSProxyUpstreamTerminationDoesNotWaitForDownstreamRecv(t *testing.T) {
++	for _, code := range []codes.Code{codes.OK, codes.PermissionDenied, codes.Unavailable} {
++		t.Run(code.String(), func(t *testing.T) {
++			h := newLRSHarness(t, "true", func(s lrs.LoadReportingService_StreamLoadStatsServer) error {
++				if err := s.Send(&lrs.LoadStatsResponse{SendAllClusters: true}); err != nil {
++					return err
++				}
++				return status.Error(code, "upstream terminal status")
++			})
++			ctx, _ := lrsTestContext(t)
++			stream := h.stream(t, ctx)
++			if _, err := stream.Recv(); err != nil {
++				t.Fatal(err)
++			}
++			// Never Send or CloseSend: the downstream request worker stays in
++			// Recv until the handler returns and gRPC cancels its context.
++			_, err := stream.Recv()
++			if code == codes.OK && err != io.EOF || code != codes.OK && status.Code(err) != code {
++				t.Fatalf("lost upstream status %v: %v", code, err)
++			}
++			h.waitIdle(t)
++		})
++	}
++}
++
++func TestLRSProxyActiveLimitAndRecovery(t *testing.T) {
++	h := newLRSHarness(t, "true", func(s lrs.LoadReportingService_StreamLoadStatsServer) error {
++		if err := s.Send(&lrs.LoadStatsResponse{SendAllClusters: true}); err != nil {
++			return err
++		}
++		<-s.Context().Done()
++		return s.Context().Err()
++	})
++	var cancels []context.CancelFunc
++	for i := 0; i < lrsMaxActiveStreams; i++ {
++		ctx, cancel := lrsTestContext(t)
++		cancels = append(cancels, cancel)
++		if _, err := h.stream(t, ctx).Recv(); err != nil {
++			t.Fatalf("stream %d: %v", i, err)
++		}
++	}
++	if h.active() != 32 || h.open.Load() != 32 {
++		t.Fatalf("slots=%d, connections=%d", h.active(), h.open.Load())
++	}
++	ctx, _ := lrsTestContext(t)
++	if _, err := h.stream(t, ctx).Recv(); status.Code(err) != codes.ResourceExhausted {
++		t.Fatalf("33rd stream: %v", err)
++	}
++	if h.dials.Load() != 32 {
++		t.Fatal("rejected stream dialed upstream")
++	}
++	cancels[0]()
++	retry.UntilSuccessOrFail(t, func() error {
++		if h.active() != 31 || h.open.Load() != 31 {
++			return fmt.Errorf("slot not released: %d/%d", h.active(), h.open.Load())
++		}
++		return nil
++	}, retry.Timeout(5*time.Second), retry.Delay(time.Millisecond))
++	ctx, replacementCancel := lrsTestContext(t)
++	if _, err := h.stream(t, ctx).Recv(); err != nil {
++		t.Fatalf("replacement stream: %v", err)
++	}
++	for _, cancel := range cancels {
++		cancel()
++	}
++	replacementCancel()
++	h.waitIdle(t)
++	// A fresh generation cannot be affected by old worker completion.
++	ctx, cancel := lrsTestContext(t)
++	if _, err := h.stream(t, ctx).Recv(); err != nil {
++		t.Fatal(err)
++	}
++	cancel()
++	h.waitIdle(t)
++}
++
++func TestLRSProxyCancelAndShutdown(t *testing.T) {
++	for _, mode := range []string{"cancel", "shutdown", "downstream-connection-close"} {
++		t.Run(mode, func(t *testing.T) {
++			h := newLRSHarness(t, "true", func(s lrs.LoadReportingService_StreamLoadStatsServer) error {
++				if err := s.Send(&lrs.LoadStatsResponse{}); err != nil {
++					return err
++				}
++				<-s.Context().Done()
++				return s.Context().Err()
++			})
++			ctx, cancel := lrsTestContext(t)
++			stream := h.stream(t, ctx)
++			if _, err := stream.Recv(); err != nil {
++				t.Fatal(err)
++			}
++			switch mode {
++			case "cancel":
++				cancel()
++			case "shutdown":
++				h.shutdown()
++			case "downstream-connection-close":
++				_ = h.conn.Close()
++			}
++			if _, err := stream.Recv(); err == nil {
++				t.Fatal("stream survived termination")
++			}
++			h.waitIdle(t)
++		})
++	}
++}
++
++func TestLRSProxyShutdownDuringAuthenticatedDial(t *testing.T) {
++	h := newLRSHarness(t, "true", func(s lrs.LoadReportingService_StreamLoadStatsServer) error { return nil })
++	entered := make(chan struct{})
++	h.proxy.optsMutex.Lock()
++	h.proxy.dialOptions = []grpc.DialOption{grpc.WithBlock(), grpc.WithTransportCredentials(insecure.NewCredentials()),
++		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) {
++			close(entered)
++			<-ctx.Done()
++			return nil, ctx.Err()
++		})}
++	h.proxy.optsMutex.Unlock()
++	ctx, _ := lrsTestContext(t)
++	stream := h.stream(t, ctx)
++	select {
++	case <-entered:
++	case <-ctx.Done():
++		t.Fatal("dial did not start")
++	}
++	h.shutdown()
++	if _, err := stream.Recv(); err == nil {
++		t.Fatal("shutdown did not cancel blocking dial")
++	}
++	h.waitIdle(t)
++}
++
++func TestLRSProxyBounds(t *testing.T) {
++	clusters := make([]*endpoint.ClusterStats, lrsMaxClusters+1)
++	for i := range clusters {
++		clusters[i] = &endpoint.ClusterStats{ClusterName: "cluster"}
++	}
++	localities := make([]*endpoint.UpstreamLocalityStats, lrsMaxLocalities+1)
++	for i := range localities {
++		localities[i] = &endpoint.UpstreamLocalityStats{Locality: &core.Locality{Zone: "zone"}}
++	}
++	for name, req := range map[string]*lrs.LoadStatsRequest{
++		"clusters":   {ClusterStats: clusters},
++		"localities": {ClusterStats: []*endpoint.ClusterStats{{UpstreamLocalityStats: localities}}},
++		"aggregate-localities": {ClusterStats: []*endpoint.ClusterStats{
++			{UpstreamLocalityStats: localities[:600]}, {UpstreamLocalityStats: localities[600:]}}},
++		"bytes": {Node: &core.Node{Id: strings.Repeat("x", lrsMaxMessageSize)}},
++	} {
++		t.Run("request-"+name, func(t *testing.T) {
++			if status.Code(checkLRSRequest(req, lrsReceiveLimit())) != codes.ResourceExhausted {
++				t.Fatal("request check accepted oversized report")
++			}
++			var received atomic.Int32
++			h := newLRSHarness(t, "true", func(s lrs.LoadReportingService_StreamLoadStatsServer) error {
++				for {
++					_, err := s.Recv()
++					if err != nil {
++						return err
++					}
++					received.Add(1)
++				}
++			})
++			ctx, _ := lrsTestContext(t)
++			stream := h.stream(t, ctx)
++			_ = stream.Send(req)
++			if _, err := stream.Recv(); status.Code(err) != codes.ResourceExhausted {
++				t.Fatalf("oversized request: %v", err)
++			}
++			h.waitIdle(t)
++			if received.Load() != 0 {
++				t.Fatal("oversized request forwarded upstream")
++			}
++		})
++	}
++	for name, resp := range map[string]*lrs.LoadStatsResponse{
++		"clusters": {Clusters: make([]string, lrsMaxClusters+1)},
++		"bytes":    {Clusters: []string{strings.Repeat("x", lrsMaxMessageSize)}},
++	} {
++		t.Run("response-"+name, func(t *testing.T) {
++			if status.Code(checkLRSResponse(resp, lrsReceiveLimit())) != codes.ResourceExhausted {
++				t.Fatal("response check accepted oversized selection")
++			}
++			h := newLRSHarness(t, "true", func(s lrs.LoadReportingService_StreamLoadStatsServer) error { return s.Send(resp) })
++			ctx, _ := lrsTestContext(t)
++			if _, err := h.stream(t, ctx).Recv(); status.Code(err) != codes.ResourceExhausted {
++				t.Fatalf("oversized response: %v", err)
++			}
++			h.waitIdle(t)
++		})
++	}
++	if err := checkLRSRequest(&lrs.LoadStatsRequest{ClusterStats: clusters[:lrsMaxClusters]}, lrsReceiveLimit()); err != nil {
++		t.Fatal("exact cluster bound rejected", err)
++	}
++	if err := checkLRSRequest(&lrs.LoadStatsRequest{ClusterStats: []*endpoint.ClusterStats{{
++		UpstreamLocalityStats: localities[:lrsMaxLocalities]}}}, lrsReceiveLimit()); err != nil {
++		t.Fatal("exact locality bound rejected", err)
++	}
++	if err := checkLRSResponse(&lrs.LoadStatsResponse{Clusters: make([]string, lrsMaxClusters)}, lrsReceiveLimit()); err != nil {
++		t.Fatal("exact response cluster bound rejected", err)
++	}
++}
++
++func TestLRSProxyRespectsReceiveCap(t *testing.T) {
++	test.SetForTest(t, &features.MaxRecvMsgSize, 1024)
++	if lrsReceiveLimit() != 1024 {
++		t.Fatal("shared receive cap was ignored")
++	}
++	resp := &lrs.LoadStatsResponse{Clusters: []string{strings.Repeat("x", 2048)}}
++	h := newLRSHarness(t, "true", func(s lrs.LoadReportingService_StreamLoadStatsServer) error { return s.Send(resp) })
++	ctx, _ := lrsTestContext(t)
++	if _, err := h.stream(t, ctx).Recv(); status.Code(err) != codes.ResourceExhausted {
++		t.Fatalf("upstream receive cap: %v", err)
++	}
++	h.waitIdle(t)
++}
++
++func TestLRSProxyBackpressure(t *testing.T) {
++	for _, direction := range []string{"requests", "responses"} {
++		t.Run(direction, func(t *testing.T) {
++			var sent atomic.Int32
++			started := make(chan struct{})
++			finished := make(chan struct{})
++			h := newLRSHarness(t, "true", func(s lrs.LoadReportingService_StreamLoadStatsServer) error {
++				if direction == "requests" {
++					if err := s.Send(&lrs.LoadStatsResponse{}); err != nil {
++						return err
++					}
++					close(started)
++					// Deliberately do not Recv, so transport backpressure
++					// must reach the downstream sender without a queue.
++					<-s.Context().Done()
++					return s.Context().Err()
++				}
++				close(started)
++				defer close(finished)
++				resp := &lrs.LoadStatsResponse{Clusters: []string{strings.Repeat("x", 512*1024)}}
++				for i := 0; i < 200; i++ {
++					if err := s.Send(resp); err != nil {
++						return err
++					}
++					sent.Add(1)
++				}
++				return nil
++			})
++			ctx, cancel := lrsTestContext(t)
++			stream := h.stream(t, ctx)
++			if direction == "requests" {
++				if _, err := stream.Recv(); err != nil {
++					t.Fatal(err)
++				}
++				go func() {
++					defer close(finished)
++					req := &lrs.LoadStatsRequest{Node: &core.Node{Id: strings.Repeat("x", 512*1024)}}
++					for i := 0; i < 200; i++ {
++						if err := stream.Send(req); err != nil {
++							return
++						}
++						sent.Add(1)
++					}
++				}()
++			}
++			select {
++			case <-started:
++			case <-ctx.Done():
++				t.Fatal("upstream stream did not start")
++			}
++			// A bounded amount fits in gRPC's transport windows. With an
++			// unbounded proxy queue all 100 MiB would be consumed instead.
++			select {
++			case <-finished:
++				t.Fatalf("backpressure absent; forwarded %d messages", sent.Load())
++			case <-time.After(200 * time.Millisecond):
++			}
++			if count := sent.Load(); count == 0 || count >= 40 {
++				t.Fatalf("unexpected bounded transport progress: %d", count)
++			}
++			cancel()
++			select {
++			case <-finished:
++			case <-time.After(5 * time.Second):
++				t.Fatal("blocked sender did not exit on cancellation")
++			}
++			h.waitIdle(t)
++		})
++	}
++}
++
++// Exercise genuine ADS streams on the same UDS while LRS fails, including a
++// late failure after a new ADS generation has replaced the original stream.
++func TestLRSProxyDoesNotRestartADS(t *testing.T) {
++	var calls atomic.Int32
++	failLate := make(chan struct{})
++	h := newLRSHarness(t, "true", func(s lrs.LoadReportingService_StreamLoadStatsServer) error {
++		if calls.Add(1) == 2 {
++			if err := s.Send(&lrs.LoadStatsResponse{}); err != nil {
++				return err
++			}
++			select {
++			case <-failLate:
++			case <-s.Context().Done():
++				return s.Context().Err()
++			}
++		}
++		return status.Error(codes.Unimplemented, "LRS unavailable on this Istiod")
++	})
++	adsClient := discovery.NewAggregatedDiscoveryServiceClient(h.conn)
++	ctx, cancelOld := lrsTestContext(t)
++	oldADS, err := adsClient.StreamAggregatedResources(ctx)
++	if err != nil {
++		t.Fatal(err)
++	}
++	checkADS := func(s discovery.AggregatedDiscoveryService_StreamAggregatedResourcesClient, version string) {
++		t.Helper()
++		if err := s.Send(&discovery.DiscoveryRequest{TypeUrl: "type.googleapis.com/envoy.config.cluster.v3.Cluster",
++			ResponseNonce: version}); err != nil {
++			t.Fatal(err)
++		}
++		if resp, err := s.Recv(); err != nil || resp.GetVersionInfo() != version {
++			t.Fatalf("ADS was disrupted: %v, %v", resp, err)
++		}
++	}
++	checkADS(oldADS, "old-before-LRS")
++	ctx, _ = lrsTestContext(t)
++	if _, err := h.stream(t, ctx).Recv(); status.Code(err) != codes.Unimplemented {
++		t.Fatal(err)
++	}
++	checkADS(oldADS, "old-after-LRS")
++	ctx, _ = lrsTestContext(t)
++	lateLRS := h.stream(t, ctx)
++	if _, err := lateLRS.Recv(); err != nil {
++		t.Fatal(err)
++	}
++	ctx, cancelNew := lrsTestContext(t)
++	newADS, err := adsClient.StreamAggregatedResources(ctx)
++	if err != nil {
++		t.Fatal(err)
++	}
++	checkADS(newADS, "new-before-late-LRS")
++	close(failLate)
++	if _, err := lateLRS.Recv(); status.Code(err) != codes.Unimplemented {
++		t.Fatal(err)
++	}
++	retry.UntilSuccessOrFail(t, func() error {
++		if h.active() != 0 {
++			return fmt.Errorf("LRS workers still active: %d", h.active())
++		}
++		return nil
++	}, retry.Timeout(5*time.Second), retry.Delay(time.Millisecond))
++	checkADS(newADS, "new-after-late-LRS")
++	cancelOld()
++	cancelNew()
++	h.waitIdle(t)
++}

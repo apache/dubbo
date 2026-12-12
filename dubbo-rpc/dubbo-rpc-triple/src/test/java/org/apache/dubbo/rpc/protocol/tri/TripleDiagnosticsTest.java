@@ -58,6 +58,8 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.mockito.Mockito.withSettings;
 
@@ -112,10 +114,37 @@ class TripleDiagnosticsTest {
     }
 
     @Test
-    void clientEncodeAndDecodeFailuresHaveSeparatePhases() throws Exception {
+    void clientEncodeFailureTerminatesTheCallBeforeAnyResponseIsDecoded() throws Exception {
         PackableMethod packable = mock(PackableMethod.class);
         when(packable.packRequest(any())).thenThrow(new IOException("request codec"));
+        ClientCall.Listener listener = mock(ClientCall.Listener.class);
+        TripleClientCall call = startCall(packable, listener);
+
+        call.sendMessage("private-request");
+        call.onMessage(new ByteArrayInputStream(new byte[0]), 0, false);
+        call.onComplete(TriRpcStatus.OK, null, null, false);
+
+        assertEquals("SERIALIZATION", event("codec.client.encode").get("reason"));
+        assertEquals("LATE_RESPONSE", event("transport.lateResponse").get("reason"));
+        verify(packable, never()).parseResponse(any(InputStream.class), anyBoolean());
+        verify(listener).onClose(any(), any(), anyBoolean());
+    }
+
+    @Test
+    void clientDecodeFailureTerminatesTheCallExactlyOnce() throws Exception {
+        PackableMethod packable = mock(PackableMethod.class);
         when(packable.parseResponse(any(InputStream.class), anyBoolean())).thenThrow(new IOException("response codec"));
+        ClientCall.Listener listener = mock(ClientCall.Listener.class);
+        TripleClientCall call = startCall(packable, listener);
+
+        call.onMessage(new ByteArrayInputStream(new byte[0]), 0, false);
+        call.onComplete(TriRpcStatus.OK, null, null, false);
+
+        assertEquals("SERIALIZATION", event("codec.client.decode").get("reason"));
+        verify(listener).onClose(any(), any(), anyBoolean());
+    }
+
+    private TripleClientCall startCall(PackableMethod packable, ClientCall.Listener listener) {
         RpcDiagnostics.start(url, invocation, "consumer");
         DiagnosticSpan attempt = RpcDiagnostics.beginAttempt(url, invocation);
         FrameworkModel streamFramework = mock(FrameworkModel.class);
@@ -136,11 +165,8 @@ class TripleDiagnosticsTest {
         when(metadata.method.getRpcType()).thenReturn(MethodDescriptor.RpcType.UNARY);
         TripleClientCall call = new TripleClientCall(
                 mock(AbstractConnectionClient.class), Runnable::run, streamFramework, new TripleWriteQueue(256));
-        call.start(metadata, mock(ClientCall.Listener.class));
-        call.sendMessage("private-request");
-        call.onMessage(new ByteArrayInputStream(new byte[0]), 0, false);
-        assertEquals("SERIALIZATION", event("codec.client.encode").get("reason"));
-        assertEquals("SERIALIZATION", event("codec.client.decode").get("reason"));
+        call.start(metadata, listener);
+        return call;
     }
 
     @Test

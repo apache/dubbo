@@ -21,8 +21,7 @@ under the License.
 
 This guide applies to the optional `dubbo-xds` module on Dubbo 3.3 with the
 validated Istio 1.31.1 `grpc-agent` contract. The [configuration guide](README.md)
-contains the supported fields and capability matrix. Comprehensive load and
-recovery acceptance remains separate from the recorded light checks.
+contains the supported fields and capability matrix.
 
 ## Deployment checks
 
@@ -52,6 +51,45 @@ workload ports. The [native deployment example](../dubbo-test/xds/istio/native-a
 demonstrates port-specific Triple mTLS and discovery-only binary traffic.
 
 ## Read diagnostics in order
+
+With Dubbo QoS enabled, `getXdsConfig` exposes a bounded, read-only projection.
+The command requires PRIVATE permission and does not log its result. For example,
+select an application's internal ID and registry index, then page its resources:
+
+```text
+getXdsConfig
+getXdsConfig --app 1.1 0 resources 0 16
+getXdsConfig --app 1.1 0 targets
+getXdsConfig --app 1.1 0 load
+getXdsConfig --app 1.1 0 certificates
+getXdsConfig --app 1.1 0 serving
+```
+
+Pages contain live observations, not a transaction spanning multiple commands.
+The page limit is 1–64 and responses are capped at 512 KiB. Application and
+subscription filtering prevents an application's view from enumerating unrelated
+resources merely because it shares an ADS runtime.
+
+In `summary`, check `adsFlowControl.pendingResponses`, `pendingResponseBytes`
+and `pendingMillis` together. A sustained pending response can indicate a slow
+watcher or discovery handoff. `pendingStreamErrors` counts queued transport
+errors and `coalescedStreamErrors` counts repeated errors folded into them.
+
+In `load`, `loadReporting` shows each LRS stream's state. `RATE_LIMITED` means
+the peer requested a positive interval below the 10 ms minimum. `PAUSED`
+means it requested zero. Inspect the runtime-wide `loadReportBacklog` once
+per shared runtime. `oldestWindowNanos` measures the age of the oldest open
+window with pending counts or active requests. Check `idleRetiredWindows`
+against `retiredWindowLimit`. Increases in `evictedWindows` indicate lost
+reports. The `evictedIssued`, `evictedSuccessful`, `evictedErrors` and
+`evictedDrops` totals count the unreported deltas separately. Check the
+server's filters and connectivity before interpreting missing cluster data.
+
+When registry metrics are enabled, the optional module adds `dubbo.xds.*` gauges
+for metadata scheduling, attempts, drops and resource states. Series use bounded
+application identity and resource-status labels; endpoint names and payloads are
+not metric labels. The QoS readiness probe also accounts for managed xDS inbound
+ports, their accepted security state and actual server availability.
 
 First inspect ADS connectivity and resource acceptance, then the target's graph,
 metadata availability and finally invocation outcomes. An ACK means the resource
@@ -123,5 +161,5 @@ other References sharing the runtime remain usable.
 For test rollout and rollback, use an isolated namespace with owner labels and
 record resource UIDs before mutations. Cleanup must match both owner and UID and
 verify the retained environment afterwards. The [native verifier guide](../dubbo-test/xds/istio/README.md)
-records commands and evidence; production configuration rollback should restore
-the previously reviewed policy and confirm acceptance and real calls.
+provides reproducible commands and result interpretation. Production rollback
+should restore the previously reviewed policy and confirm acceptance and real calls.

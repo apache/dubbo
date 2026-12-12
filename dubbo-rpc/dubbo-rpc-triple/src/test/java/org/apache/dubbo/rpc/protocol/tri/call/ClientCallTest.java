@@ -27,7 +27,11 @@ import org.apache.dubbo.rpc.protocol.tri.stream.ClientStream;
 import org.apache.dubbo.rpc.protocol.tri.stream.ClientStreamFactory;
 import org.apache.dubbo.rpc.protocol.tri.transport.TripleWriteQueue;
 
+import java.util.ArrayDeque;
 import java.util.Collections;
+import java.util.Queue;
+import java.util.concurrent.Executor;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import org.junit.jupiter.api.Test;
@@ -38,6 +42,57 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.*;
 
 class ClientCallTest {
+    @Test
+    void readyEventsCannotRaceAnotherWriterAndDoNotAccumulateWhileItIsBusy() {
+        Queue<Runnable> submitted = new ArrayDeque<>();
+        ClientCall.Listener listener = mock(ClientCall.Listener.class);
+        TripleClientCall call =
+                lifecycleCall(new CancellationContext(), listener, mock(ClientStream.class), submitted::add);
+        AtomicInteger calls = new AtomicInteger();
+        AtomicInteger competingTasks = new AtomicInteger();
+        doAnswer(ignored -> {
+                    if (calls.incrementAndGet() == 1) {
+                        // Simulate writable notifications while the application is still sending a batch.
+                        for (int i = 0; i < 100; i++) {
+                            call.onReady();
+                        }
+                        competingTasks.set(submitted.size());
+                    }
+                    return null;
+                })
+                .when(listener)
+                .onReady();
+
+        call.onReady();
+        submitted.remove().run();
+        assertEquals(0, competingTasks.get());
+        assertEquals(2, calls.get());
+        assertTrue(submitted.isEmpty());
+
+        call.onReady();
+        call.onComplete(TriRpcStatus.OK, null, null, false);
+        submitted.remove().run();
+        assertEquals(2, calls.get());
+    }
+
+    @Test
+    void rejectedReadyTaskDoesNotPreventTheNextNotification() {
+        AtomicInteger attempts = new AtomicInteger();
+        ClientCall.Listener listener = mock(ClientCall.Listener.class);
+        TripleClientCall call = lifecycleCall(new CancellationContext(), listener, mock(ClientStream.class), task -> {
+            if (attempts.getAndIncrement() == 0) {
+                throw new RejectedExecutionException();
+            }
+            task.run();
+        });
+
+        assertThrows(RejectedExecutionException.class, call::onReady);
+        call.onReady();
+        call.cancelByLocal(null);
+        call.onReady();
+        verify(listener).onReady();
+    }
+
     @Test
     void streamCompletionReleasesLifecycleResourcesOnceBeforeTheObserver() {
         CancellationContext lifecycle = new CancellationContext();
@@ -93,12 +148,17 @@ class ClientCallTest {
 
     private static TripleClientCall lifecycleCall(
             CancellationContext context, ClientCall.Listener listener, ClientStream stream) {
+        return lifecycleCall(context, listener, stream, Runnable::run);
+    }
+
+    private static TripleClientCall lifecycleCall(
+            CancellationContext context, ClientCall.Listener listener, ClientStream stream, Executor executor) {
         FrameworkModel framework = mock(FrameworkModel.class);
         ClientStreamFactory factory = mock(ClientStreamFactory.class);
         when(framework.getActivateExtensions(ClientStreamFactory.class)).thenReturn(Collections.singletonList(factory));
         when(factory.createClientStream(any(), any(), any(), any(), any())).thenReturn(stream);
         TripleClientCall call = new TripleClientCall(
-                mock(AbstractConnectionClient.class), Runnable::run, framework, mock(TripleWriteQueue.class));
+                mock(AbstractConnectionClient.class), executor, framework, mock(TripleWriteQueue.class));
         RequestMetadata metadata = new RequestMetadata();
         metadata.streamCancellation = context;
         call.start(metadata, listener);
@@ -193,6 +253,19 @@ class ClientCallTest {
         verify(connection, never()).release();
         connection.release();
         verify(connection).destroy();
+    }
+
+    @Test
+    void failedStreamStartRecyclesReservedDeadlineDeliverySlot() {
+        FrameworkModel framework = mock(FrameworkModel.class);
+        when(framework.getActivateExtensions(ClientStreamFactory.class)).thenReturn(Collections.emptyList());
+        TripleClientCall call = new TripleClientCall(
+                mock(AbstractConnectionClient.class), Runnable::run, framework, mock(TripleWriteQueue.class));
+        int baseline = DeadlineClientCallListener.admittedCalls();
+        DeadlineClientCallListener listener = new DeadlineClientCallListener(call, mock(ClientCall.Listener.class));
+        assertEquals(baseline + 1, DeadlineClientCallListener.admittedCalls());
+        assertThrows(IllegalStateException.class, () -> call.start(new RequestMetadata(), listener));
+        assertEquals(baseline, DeadlineClientCallListener.admittedCalls());
     }
 
     @Test

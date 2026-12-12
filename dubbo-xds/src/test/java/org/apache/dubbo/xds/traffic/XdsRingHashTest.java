@@ -32,6 +32,7 @@ import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.function.Consumer;
 
+import com.google.protobuf.Message;
 import com.google.protobuf.UInt32Value;
 import com.google.protobuf.UInt64Value;
 import io.grpc.xds.shaded.io.envoyproxy.envoy.config.cluster.v3.Cluster;
@@ -43,12 +44,34 @@ import io.grpc.xds.shaded.io.envoyproxy.envoy.config.endpoint.v3.ClusterLoadAssi
 import io.grpc.xds.shaded.io.envoyproxy.envoy.config.endpoint.v3.Endpoint;
 import io.grpc.xds.shaded.io.envoyproxy.envoy.config.endpoint.v3.LbEndpoint;
 import io.grpc.xds.shaded.io.envoyproxy.envoy.config.endpoint.v3.LocalityLbEndpoints;
+import io.grpc.xds.shaded.io.envoyproxy.envoy.extensions.load_balancing_policies.ring_hash.v3.RingHash;
 import org.junit.jupiter.api.Test;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.Mockito.*;
 
 class XdsRingHashTest {
+    @Test
+    void equivalentIpv6AddressesUseOneRingKeyAndPreserveInterfaceScopes() {
+        assertEquals(
+                XdsRingHash.address("2001:db8::1", 8080),
+                XdsRingHash.address("[2001:0db8:0000:0000:0000:0000:0000:0001]", 8080));
+        assertNotEquals(XdsRingHash.address("fe80::1%eth0", 8080), XdsRingHash.address("fe80::1%eth1", 8080));
+        assertEquals("/echo.example:8080", XdsRingHash.address("echo.example", 8080));
+        LocalityLbEndpoints.Builder locality = LocalityLbEndpoints.newBuilder();
+        for (String host : Arrays.asList("2001:db8::1", "2001:0db8:0:0:0:0:0:1")) {
+            locality.addLbEndpointsBuilder()
+                    .getEndpointBuilder()
+                    .getAddressBuilder()
+                    .getSocketAddressBuilder()
+                    .setAddress(host)
+                    .setPortValue(8080);
+        }
+        ClusterLoadAssignment assignment =
+                ClusterLoadAssignment.newBuilder().addEndpoints(locality).build();
+        assertThrows(IllegalArgumentException.class, () -> XdsRingHash.validateEndpoints(assignment));
+    }
+
     private static final Cluster CLUSTER = Cluster.newBuilder()
             .setName("ring")
             .setLbPolicy(Cluster.LbPolicy.RING_HASH)
@@ -119,8 +142,8 @@ class XdsRingHashTest {
             assertEquals(
                     Cluster.LbPolicy.RING_HASH,
                     snapshot.getClusters().get("ring").getLbPolicy());
-            assertEquals(1, first.listeners.size());
-            assertEquals(1, second.listeners.size());
+            assertEquals(2, first.listeners.size(), "Priority and ring each track connectivity");
+            assertEquals(2, second.listeners.size(), "Priority and ring each track connectivity");
             Source selected = target == all.get(0) ? first : second;
             selected.change(State.CONNECTING);
             assertEquals(State.CONNECTING, XdsPriorityState.state(target));
@@ -128,7 +151,14 @@ class XdsRingHashTest {
                     lb.selectReady(all, all.get(0).getUrl(), call),
                     "Do not rebuild a ring containing only READY endpoints");
             selected.change(State.TRANSIENT_FAILURE);
-            assertNotSame(target, lb.selectReady(all, all.get(0).getUrl(), call));
+            Invoker<Object> successor = lb.selectReady(all, all.get(0).getUrl(), call);
+            assertNotSame(target, successor);
+            selected.change(State.CONNECTING);
+            assertSame(successor, lb.selectReady(all, all.get(0).getUrl(), call), "A61 keeps TF sticky until READY");
+            selected.change(State.IDLE);
+            assertSame(successor, lb.selectReady(all, all.get(0).getUrl(), call));
+            selected.change(State.CONNECTING);
+            assertSame(successor, lb.selectReady(all, all.get(0).getUrl(), call));
             selected.change(State.READY);
             assertSame(target, lb.selectReady(all, all.get(0).getUrl(), call));
         }
@@ -214,15 +244,231 @@ class XdsRingHashTest {
         }
     }
 
+    @Test
+    void typedDirectRingMatchesLegacyIncludingWeightsAndRingSizeAndZeroEndpointFiltering() {
+        Cluster legacy = CLUSTER.toBuilder()
+                .setRingHashLbConfig(RingHashLbConfig.newBuilder().setMinimumRingSize(UInt64Value.of(256)))
+                .build();
+        Cluster typed = XdsLbPolicyTest.typed(
+                legacy,
+                RingHash.newBuilder().setMinimumRingSize(UInt64Value.of(256)).build());
+        Snapshot snapshot = snapshot(typed);
+        List<Invoker<Object>> all =
+                Arrays.asList(invoker(snapshot, "a", 3, 0, 17070, 1), invoker(snapshot, "b", 1, 0, 17071, 3));
+        XdsRingHash ring = XdsRingHash.update(null, all, legacy, all.get(0).getUrl());
+        assertSame(ring, XdsRingHash.update(ring, all, typed, all.get(0).getUrl()));
+        assertEquals(256, ring.size());
+        List<Invoker<Object>> withZero = new ArrayList<>(all);
+        withZero.add(invoker(snapshot, "c", 1, 0, 17072, 0));
+        withZero.add(invoker(snapshot, "disabled", 0, 0, 17073, 1));
+        try (XdsLoadBalance lb = new XdsLoadBalance()) {
+            for (int i = 0; i < 1000; i++) {
+                long hash = XdsHash64.string("typed-key-" + i);
+                assertSame(
+                        ring.select(all, hash), lb.select(withZero, all.get(0).getUrl(), invocation(snapshot, hash)));
+            }
+        }
+    }
+
+    @Test
+    void localityWrappedRingHasIndependentRingsAndWeightsLocalitiesInsteadOfBuildingOneGlobalRing() {
+        Cluster direct = XdsLbPolicyTest.typed(CLUSTER, RingHash.getDefaultInstance());
+        Cluster wrapped = XdsLbPolicyTest.typed(CLUSTER, XdsLbPolicyTest.wrap(RingHash.getDefaultInstance()));
+        for (Cluster cluster : new Cluster[] {direct, wrapped}) {
+            Snapshot snapshot = snapshot(cluster);
+            Invoker<Object> small = invoker(snapshot, "small", 9, 0, 17070, 1);
+            List<Invoker<Object>> all = Arrays.asList(
+                    small,
+                    invoker(snapshot, "large", 1, 0, 17071, 1),
+                    invoker(snapshot, "large", 1, 0, 17072, 1),
+                    invoker(snapshot, "large", 1, 0, 17073, 1));
+            int first = 0;
+            try (XdsLoadBalance lb = new XdsLoadBalance()) {
+                for (int i = 0; i < 4000; i++) {
+                    long hash = XdsHash64.string("locality-key-" + i);
+                    if (lb.select(all, small.getUrl(), invocation(snapshot, hash)) == small) first++;
+                }
+            }
+            if (cluster == direct) assertTrue(first > 2500 && first < 3400, "Global ring 9:3: " + first);
+            else assertTrue(first > 3400 && first < 3800, "Locality selection 9:1: " + first);
+        }
+    }
+
+    @Test
+    void wrappedRingEndpointValidationIsPerLocalityAndDoesNotMultiplyLocalityWeightTwice() {
+        Cluster wrapped = XdsLbPolicyTest.typed(CLUSTER, XdsLbPolicyTest.wrap(RingHash.getDefaultInstance()));
+        Snapshot snapshot = snapshot(wrapped);
+        Invoker<Object> first = invoker(snapshot, "a", -1, 0, 17070, 2);
+        Invoker<Object> second = invoker(snapshot, "b", 1, 0, 17070, 2);
+        ClusterLoadAssignment assignment = ClusterLoadAssignment.newBuilder()
+                .addEndpoints(endpoint(first).getLocality())
+                .addEndpoints(endpoint(second).getLocality())
+                .build();
+        assertDoesNotThrow(() -> XdsRingHash.validateEndpoints(assignment, XdsLbPolicy.from(wrapped)));
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> XdsRingHash.validateEndpoints(assignment, XdsLbPolicy.from(CLUSTER)));
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> XdsRingHash.validateEndpoints(
+                        assignment.toBuilder()
+                                .addEndpoints(endpoint(first).getLocality())
+                                .build(),
+                        XdsLbPolicy.from(wrapped)));
+        try (XdsLoadBalance lb = new XdsLoadBalance()) {
+            Invoker<Object> pick = lb.select(Arrays.asList(first, second), first.getUrl(), invocation(snapshot, 42));
+            assertTrue(pick == first || pick == second);
+        }
+    }
+
+    @Test
+    void wrappedRingFailuresAreCountedWithinEachLocalityNotAcrossTheWholePriority() {
+        Cluster wrapped = XdsLbPolicyTest.typed(CLUSTER, XdsLbPolicyTest.wrap(RingHash.getDefaultInstance()));
+        Snapshot snapshot = snapshot(wrapped);
+        List<Invoker<Object>> all = Arrays.asList(
+                invoker(snapshot, "a", 1, 0, 17070, 1),
+                invoker(snapshot, "a", 1, 0, 17071, 1),
+                invoker(snapshot, "b", 1, 0, 17072, 1),
+                invoker(snapshot, "b", 1, 0, 17073, 1),
+                invoker(snapshot, "fallback", 1, 1, 17074, 1));
+        for (int index : new int[] {0, 2}) when(all.get(index).isAvailable()).thenReturn(false);
+        for (int index : new int[] {1, 3}) {
+            Source connecting = new Source();
+            connecting.change(State.CONNECTING);
+            URL url = all.get(index).getUrl().putAttribute(ConnectionStateProvider.ATTRIBUTE, connecting);
+            when(all.get(index).getUrl()).thenReturn(url);
+        }
+        try (XdsLoadBalance lb = new XdsLoadBalance()) {
+            assertNull(
+                    lb.selectReady(all, all.get(0).getUrl(), invocation(snapshot, 42)),
+                    "Two failures in different rings must not bypass the primary priority's connecting grace");
+        }
+        List<Invoker<Object>> oneRing = Arrays.asList(all.get(0), all.get(2), all.get(1), all.get(4));
+        // Move both explicit failures into the same locality ring.
+        XdsEndpoint original = endpoint(all.get(2));
+        URL moved = all.get(2)
+                .getUrl()
+                .putAttribute(
+                        XdsEndpoint.ATTRIBUTE,
+                        new XdsEndpoint(
+                                snapshot,
+                                wrapped,
+                                original.getLocality().toBuilder()
+                                        .setLocality(Locality.newBuilder().setZone("a"))
+                                        .build(),
+                                original.getEndpoint()));
+        when(all.get(2).getUrl()).thenReturn(moved);
+        try (XdsLoadBalance lb = new XdsLoadBalance()) {
+            assertSame(all.get(4), lb.selectReady(oneRing, all.get(0).getUrl(), invocation(snapshot, 42)));
+        }
+    }
+
+    @Test
+    void wrappedRingRetainsConnectingMembersInItsSelectedLocality() {
+        Cluster wrapped = XdsLbPolicyTest.typed(CLUSTER, XdsLbPolicyTest.wrap(RingHash.getDefaultInstance()));
+        Snapshot snapshot = snapshot(wrapped);
+        List<Invoker<Object>> all =
+                Arrays.asList(invoker(snapshot, "a", 1, 0, 17070, 1), invoker(snapshot, "a", 1, 0, 17071, 1));
+        Source first = new Source();
+        Source second = new Source();
+        URL firstUrl = all.get(0).getUrl().putAttribute(ConnectionStateProvider.ATTRIBUTE, first);
+        URL secondUrl = all.get(1).getUrl().putAttribute(ConnectionStateProvider.ATTRIBUTE, second);
+        when(all.get(0).getUrl()).thenReturn(firstUrl);
+        when(all.get(1).getUrl()).thenReturn(secondUrl);
+        try (XdsLoadBalance lb = new XdsLoadBalance()) {
+            Invocation call = invocation(snapshot, XdsHash64.string("wrapped-sticky"));
+            Invoker<Object> target = lb.selectReady(all, firstUrl, call);
+            Source selected = target == all.get(0) ? first : second;
+            selected.change(State.CONNECTING);
+            assertNull(lb.selectReady(all, firstUrl, call));
+            selected.change(State.TRANSIENT_FAILURE);
+            Invoker<Object> successor = lb.selectReady(all, firstUrl, call);
+            assertNotSame(target, successor);
+            selected.change(State.CONNECTING);
+            assertSame(successor, lb.selectReady(all, firstUrl, call));
+            selected.change(State.READY);
+            assertSame(target, lb.selectReady(all, firstUrl, call));
+        }
+        assertTrue(first.listeners.isEmpty());
+        assertTrue(second.listeners.isEmpty());
+    }
+
+    @Test
+    void stickyFailuresObservedBetweenPicksSurviveRingRebuildUntilReady() {
+        for (int depth = 0; depth < 3; depth++) {
+            Message policy = RingHash.getDefaultInstance();
+            for (int level = 0; level < depth; level++) policy = XdsLbPolicyTest.wrap(policy);
+            Snapshot snapshot = snapshot(XdsLbPolicyTest.typed(CLUSTER, policy));
+            List<Invoker<Object>> all =
+                    Arrays.asList(invoker(snapshot, "a", 1, 0, 17070, 1), invoker(snapshot, "a", 1, 0, 17071, 1));
+            Source first = new Source();
+            Source second = new Source();
+            URL firstUrl = all.get(0).getUrl().putAttribute(ConnectionStateProvider.ATTRIBUTE, first);
+            URL secondUrl = all.get(1).getUrl().putAttribute(ConnectionStateProvider.ATTRIBUTE, second);
+            when(all.get(0).getUrl()).thenReturn(firstUrl);
+            when(all.get(1).getUrl()).thenReturn(secondUrl);
+            try (XdsLoadBalance lb = new XdsLoadBalance()) {
+                Invocation call = invocation(snapshot, XdsHash64.string("between-picks"));
+                Invoker<Object> target = lb.selectReady(all, firstUrl, call);
+                Source selected = target == all.get(0) ? first : second;
+                selected.change(State.TRANSIENT_FAILURE);
+                selected.change(State.CONNECTING);
+                // The cap changes cached geometry identity without changing these ring points.
+                URL capped = firstUrl.addParameter("xds.ring-size-cap", 2048);
+                Invoker<Object> successor = lb.selectReady(all, capped, call);
+                assertNotNull(successor, "Notifications must preserve TF even without a pick during failure");
+                assertNotSame(target, successor);
+                selected.change(State.READY);
+                assertSame(target, lb.selectReady(all, capped, call));
+                selected.change(State.CONNECTING);
+                assertNull(lb.selectReady(all, capped, call), "READY clears the sticky failure");
+            }
+            assertTrue(first.listeners.isEmpty());
+            assertTrue(second.listeners.isEmpty());
+        }
+    }
+
+    @Test
+    void ringTopologyChurnReleasesRemovedEndpointAndScopeSubscriptions() {
+        Snapshot snapshot = snapshot();
+        List<Source> historical = new ArrayList<>();
+        try (XdsLoadBalance lb = new XdsLoadBalance()) {
+            for (int round = 0; round < 36; round++) {
+                // Alternate endpoint-only changes and changes to the containing locality/priority.
+                Invoker<Object> invoker = invoker(snapshot, "generation-" + round / 3, 1, round / 3, 17070 + round, 1);
+                Source source = new Source();
+                historical.add(source);
+                URL url = invoker.getUrl().putAttribute(ConnectionStateProvider.ATTRIBUTE, source);
+                when(invoker.getUrl()).thenReturn(url);
+                ClusterLoadAssignment assignment = ClusterLoadAssignment.newBuilder()
+                        .addEndpoints(endpoint(invoker).getLocality())
+                        .build();
+                when(snapshot.getEndpoints()).thenReturn(Collections.singletonMap("ring", assignment));
+                assertSame(invoker, lb.selectReady(Collections.singletonList(invoker), url, invocation(snapshot, 42)));
+                assertEquals(2, source.listeners.size());
+                for (int old = 0; old < round; old++)
+                    assertTrue(historical.get(old).listeners.isEmpty(), "Removed ring subscription at round " + round);
+                source.change(State.CONNECTING);
+                assertNull(lb.selectReady(Collections.singletonList(invoker), url, invocation(snapshot, 42)));
+                assertEquals(2, source.listeners.size(), "A live connecting ring must not be evicted");
+            }
+        }
+        for (Source source : historical) assertTrue(source.listeners.isEmpty());
+    }
+
     static Snapshot snapshot() {
-        Snapshot snapshot = mock(Snapshot.class);
+        return snapshot(CLUSTER);
+    }
+
+    static Snapshot snapshot(Cluster cluster) {
+        Snapshot snapshot = mock(Snapshot.class, withSettings().stubOnly());
         when(snapshot.getTarget()).thenReturn(new DiscoveryTarget("echo.test.svc.cluster.local", 7070, "tri"));
-        when(snapshot.getClusters()).thenReturn(Collections.singletonMap(CLUSTER.getName(), CLUSTER));
+        when(snapshot.getClusters()).thenReturn(Collections.singletonMap(CLUSTER.getName(), cluster));
         return snapshot;
     }
 
     static Invocation invocation(Snapshot snapshot, long hash) {
-        Invocation invocation = mock(Invocation.class);
+        Invocation invocation = mock(Invocation.class, withSettings().stubOnly());
         when(invocation.get(XdsRouteSelection.ATTRIBUTE))
                 .thenReturn(new XdsRouteSelection(
                         snapshot, null, CLUSTER.getName(), Collections.emptyMap(), null, Collections.emptyMap(), hash));
@@ -246,7 +492,7 @@ class XdsRingHashTest {
                 .setLoadBalancingWeight(UInt32Value.of(localityWeight))
                 .addLbEndpoints(endpoint)
                 .build();
-        Invoker<Object> invoker = mock(Invoker.class);
+        Invoker<Object> invoker = mock(Invoker.class, withSettings().stubOnly());
         when(invoker.getUrl())
                 .thenReturn(URL.valueOf("tri://127.0.0.1:" + port + "/Business")
                         .putAttribute(XdsEndpoint.ATTRIBUTE, new XdsEndpoint(snapshot, CLUSTER, locality, endpoint)));

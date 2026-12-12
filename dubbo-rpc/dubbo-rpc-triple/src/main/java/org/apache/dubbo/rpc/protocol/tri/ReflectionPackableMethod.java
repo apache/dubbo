@@ -28,6 +28,7 @@ import org.apache.dubbo.rpc.model.Pack;
 import org.apache.dubbo.rpc.model.PackableMethod;
 import org.apache.dubbo.rpc.model.UnPack;
 import org.apache.dubbo.rpc.model.WrapperUnPack;
+import org.apache.dubbo.rpc.protocol.tri.call.SerializedRequest;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
@@ -40,6 +41,7 @@ import java.util.Collection;
 import java.util.Iterator;
 import java.util.stream.Stream;
 
+import com.google.protobuf.CodedOutputStream;
 import com.google.protobuf.Message;
 
 import static org.apache.dubbo.common.constants.CommonConstants.$ECHO;
@@ -422,7 +424,36 @@ public class ReflectionPackableMethod implements PackableMethod {
 
         @Override
         public void pack(Object obj, OutputStream out) throws IOException {
-            buildWrapper(obj).writeTo(out);
+            if (out instanceof SerializedRequest.Buffer) {
+                // The ordinary wrapper builder materializes every argument plus several full copies.
+                // Deferred encoding instead budgets argument staging and the final wire chunks together.
+                // JSONB and other byte-array serializers may allocate the whole object before writing.
+                // Only the streaming Hessian codec has a bounded staging path here.
+                if (!TripleConstants.HESSIAN4.equals(serialize)) {
+                    throw org.apache.dubbo.rpc.TriRpcStatus.fromCode(
+                                    org.apache.dubbo.rpc.TriRpcStatus.Code.RESOURCE_EXHAUSTED)
+                            .withDescription("Deferred Triple wrapper requires streaming hessian2 serialization")
+                            .asException();
+                }
+                SerializedRequest.Buffer output = (SerializedRequest.Buffer) out;
+                Object[] arguments = singleArgument ? new Object[] {obj} : (Object[]) obj;
+                CodedOutputStream wire = CodedOutputStream.newInstance(out, 256);
+                wire.writeString(1, serialize);
+                wire.flush();
+                for (int i = 0; i < arguments.length; i++) {
+                    try (SerializedRequest.Buffer argument = output.child()) {
+                        multipleSerialization.serialize(url, serialize, actualRequestTypes[i], arguments[i], argument);
+                        wire.writeTag(2, 2);
+                        wire.writeUInt32NoTag(argument.size());
+                        wire.flush();
+                        argument.writeTo(out);
+                    }
+                }
+                for (String type : argumentsType) wire.writeString(3, type);
+                wire.flush();
+            } else {
+                buildWrapper(obj).writeTo(out);
+            }
         }
 
         private TripleCustomerProtocolWrapper.TripleRequestWrapper buildWrapper(Object obj) throws IOException {

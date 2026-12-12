@@ -100,6 +100,29 @@ public final class XdsResourceType<T extends Message> {
         return resource;
     }
 
+    /**
+     * Best-effort name of a resource that failed {@link #parse}, so that a rejection can be attributed to one
+     * resource (gRFC A46). Returns {@code null} when the payload cannot identify a resource.
+     */
+    public String nameOf(Any raw) {
+        try {
+            if (raw.is(Resource.class)) {
+                Resource wrapper = raw.unpack(Resource.class);
+                if (!wrapper.getName().isEmpty()) {
+                    return wrapper.getName();
+                }
+                raw = wrapper.getResource();
+            }
+            if (raw.is(messageClass)) {
+                String resourceName = name(raw.unpack(messageClass));
+                return resourceName.isEmpty() ? null : resourceName;
+            }
+        } catch (IOException | RuntimeException ignored) {
+            // The payload is unattributable; the caller reports a response-level rejection.
+        }
+        return null;
+    }
+
     private static void validateLayout(Message resource) throws IOException {
         if (resource instanceof Listener) {
             Listener listener = (Listener) resource;
@@ -132,10 +155,19 @@ public final class XdsResourceType<T extends Message> {
         } else if (resource instanceof ClusterLoadAssignment) {
             ClusterLoadAssignment assignment = (ClusterLoadAssignment) resource;
             Map<Long, Set<Locality>> priorities = new HashMap<>();
+            Map<Long, Long> localityWeights = new HashMap<>();
             long maxPriority = -1;
             for (LocalityLbEndpoints locality : assignment.getEndpointsList()) {
                 long priority = Integer.toUnsignedLong(locality.getPriority());
                 maxPriority = Math.max(maxPriority, priority);
+                // Selection gives a missing locality weight one share. Validate the effective sum.
+                long weight = locality.hasLoadBalancingWeight()
+                        ? Integer.toUnsignedLong(
+                                locality.getLoadBalancingWeight().getValue())
+                        : 1;
+                if (localityWeights.merge(priority, weight, Long::sum) > 0xffff_ffffL) {
+                    throw new IOException("EDS locality weights overflow uint32 within a priority");
+                }
                 if (!priorities
                         .computeIfAbsent(priority, unused -> new HashSet<>())
                         .add(locality.getLocality())) {
@@ -146,6 +178,9 @@ public final class XdsResourceType<T extends Message> {
                         throw new IOException("An EDS endpoint must have a socket address");
                     }
                     SocketAddress address = endpoint.getEndpoint().getAddress().getSocketAddress();
+                    if (address.getProtocol() != SocketAddress.Protocol.TCP) {
+                        throw new IOException("Dubbo EDS requires a TCP socket address");
+                    }
                     if (address.getAddress().isEmpty()
                             || address.getPortValue() < 1
                             || address.getPortValue() > 65535) {

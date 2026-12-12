@@ -31,6 +31,7 @@ import java.security.MessageDigest;
 import java.security.PrivateKey;
 import java.security.Signature;
 import java.security.cert.Certificate;
+import java.security.cert.CertificateException;
 import java.security.cert.CertificateFactory;
 import java.security.cert.X509Certificate;
 import java.security.spec.PKCS8EncodedKeySpec;
@@ -44,8 +45,13 @@ public final class CertificateFiles {
     private final Path certificate;
     private final Path privateKey;
     private final Path roots;
+    // Publication/retirement never shares the refresh monitor, which can be held during slow file IO.
+    private final Object publication = new Object();
+    private volatile boolean closed;
     private volatile Material material;
     private volatile String lastError;
+    // Contains diagnostic metadata only, never certificate bytes, paths or key-derived fingerprints.
+    private volatile Status diagnosticSnapshot = Status.notLoaded();
     private byte[] fingerprint;
     private Long identityNotBeforeMillis;
     private Long identityNotAfterMillis;
@@ -64,6 +70,11 @@ public final class CertificateFiles {
     }
 
     synchronized boolean refresh() {
+        if (closed) return false;
+        Material accepted = material;
+        byte[] next = fingerprint;
+        boolean changed = false;
+        String refreshError = null;
         try {
             byte[] chain = read(certificate);
             byte[] key = read(privateKey);
@@ -74,42 +85,79 @@ public final class CertificateFiles {
                     digest.update(bytes);
                 }
             }
-            byte[] next = digest.digest();
+            next = digest.digest();
             if (Arrays.equals(next, fingerprint)) {
-                checkValidity(material);
-                lastError = null;
-                return false;
-            }
-            X509Certificate leaf = null;
-            if (chain != null) {
-                leaf = (X509Certificate)
-                        CertificateFactory.getInstance("X.509").generateCertificate(new ByteArrayInputStream(chain));
-                leaf.checkValidity();
-                key = validatePair(leaf, key);
-            }
-            if (trust != null) {
-                Collection<? extends Certificate> authorities =
-                        CertificateFactory.getInstance("X.509").generateCertificates(new ByteArrayInputStream(trust));
-                if (authorities.isEmpty()) {
-                    throw new IOException("CA bundle is empty");
+                checkValidity(accepted);
+            } else {
+                CertificateFactory factory = CertificateFactory.getInstance("X.509");
+                X509Certificate leaf = null;
+                X509Certificate[] identityChain = new X509Certificate[0];
+                if (chain != null) {
+                    // Parse the leaf first to preserve specific parse/key diagnostics, then validate
+                    // every issuer and remove the agent's appended roots before accepting anything.
+                    leaf = (X509Certificate) factory.generateCertificate(new ByteArrayInputStream(chain));
+                    leaf.checkValidity();
+                    key = validatePair(leaf, key);
+                    chain = IdentityCertificateChain.normalize(chain, trust);
+                    identityChain = factory.generateCertificates(new ByteArrayInputStream(chain))
+                            .toArray(new X509Certificate[0]);
+                } else if (key != null || trust == null) {
+                    throw new IOException("Missing identity certificate or trust roots");
                 }
+                if (trust != null) {
+                    Collection<? extends Certificate> authorities =
+                            factory.generateCertificates(new ByteArrayInputStream(trust));
+                    if (authorities.isEmpty()) {
+                        throw new IOException("CA bundle is empty");
+                    }
+                }
+                accepted = new Material(chain, key, trust, leaf, identityChain, hex(next));
+                changed = true;
             }
-            material = new Material(chain, key, trust, leaf, hex(next));
-            identityNotBeforeMillis = leaf == null ? null : leaf.getNotBefore().getTime();
-            identityNotAfterMillis = leaf == null ? null : leaf.getNotAfter().getTime();
-            lastSuccessfulRefreshMillis = System.currentTimeMillis();
-            fingerprint = next;
-            lastError = null;
-            return true;
         } catch (Exception error) {
-            lastError = error.getClass().getSimpleName();
-            // Retain only a still-valid, previously coherent snapshot.
+            refreshError = error.getClass().getSimpleName();
+            accepted = material;
+            // Retain only a still-valid, previously coherent snapshot; rejected bytes never
+            // advance the accepted fingerprint or the runtime epoch.
             try {
-                checkValidity(material);
+                checkValidity(accepted);
             } catch (Exception invalid) {
-                material = null;
+                accepted = null;
             }
-            return false;
+        }
+        synchronized (publication) {
+            if (closed) return false;
+            material = accepted;
+            lastError = refreshError;
+            if (changed && refreshError == null) {
+                identityNotBeforeMillis = accepted.leaf == null
+                        ? null
+                        : accepted.leaf.getNotBefore().getTime();
+                identityNotAfterMillis = accepted.leaf == null
+                        ? null
+                        : accepted.leaf.getNotAfter().getTime();
+                lastSuccessfulRefreshMillis = System.currentTimeMillis();
+                fingerprint = next;
+            }
+            diagnosticSnapshot = new Status(
+                    accepted == null
+                            ? (lastError == null ? Status.State.NOT_LOADED : Status.State.UNAVAILABLE)
+                            : Status.State.READY,
+                    System.currentTimeMillis(),
+                    identityNotBeforeMillis,
+                    identityNotAfterMillis,
+                    lastSuccessfulRefreshMillis,
+                    lastError);
+            return changed && refreshError == null;
+        }
+    }
+
+    /** Retires a slot without waiting for a refresh or an uninterruptible agent file read. */
+    void close() {
+        synchronized (publication) {
+            closed = true;
+            material = null;
+            diagnosticSnapshot = Status.notLoaded();
         }
     }
 
@@ -130,21 +178,25 @@ public final class CertificateFiles {
         return lastError;
     }
 
-    /** Observes accepted material only; does not read files or expose paths, identity or key-derived hashes. */
-    public synchronized Status inspect() {
+    /** Observes accepted metadata without locking, file IO or exposing paths, identity or key-derived hashes. */
+    public Status inspect() {
+        Status snapshot = diagnosticSnapshot;
         long now = System.currentTimeMillis();
-        Status.State state;
-        if (material == null) {
-            state = lastError == null ? Status.State.NOT_LOADED : Status.State.UNAVAILABLE;
-        } else if (identityNotAfterMillis != null && now > identityNotAfterMillis) {
-            state = Status.State.EXPIRED;
-        } else if (identityNotBeforeMillis != null && now < identityNotBeforeMillis) {
-            state = Status.State.NOT_YET_VALID;
-        } else {
-            state = Status.State.READY;
+        Status.State state = snapshot.state;
+        if (state == Status.State.READY) {
+            if (snapshot.identityNotAfterMillis != null && now > snapshot.identityNotAfterMillis) {
+                state = Status.State.EXPIRED;
+            } else if (snapshot.identityNotBeforeMillis != null && now < snapshot.identityNotBeforeMillis) {
+                state = Status.State.NOT_YET_VALID;
+            }
         }
         return new Status(
-                state, now, identityNotBeforeMillis, identityNotAfterMillis, lastSuccessfulRefreshMillis, lastError);
+                state,
+                now,
+                snapshot.identityNotBeforeMillis,
+                snapshot.identityNotAfterMillis,
+                snapshot.lastSuccessfulRefreshMillis,
+                snapshot.lastRefreshError);
     }
 
     public static final class Status {
@@ -213,9 +265,7 @@ public final class CertificateFiles {
         if (value == null) {
             throw new IOException("No certificate material");
         }
-        if (value.leaf != null) {
-            value.leaf.checkValidity();
-        }
+        value.checkValidity();
     }
 
     private static byte[] read(Path path) throws IOException {
@@ -343,14 +393,29 @@ public final class CertificateFiles {
         final byte[] key;
         final byte[] roots;
         final X509Certificate leaf;
+        private final X509Certificate[] identityChain;
         private final String fingerprint;
 
-        Material(byte[] chain, byte[] key, byte[] roots, X509Certificate leaf, String fingerprint) {
+        Material(
+                byte[] chain,
+                byte[] key,
+                byte[] roots,
+                X509Certificate leaf,
+                X509Certificate[] identityChain,
+                String fingerprint) {
             this.chain = chain;
             this.key = key;
             this.roots = roots;
             this.leaf = leaf;
+            this.identityChain = identityChain;
             this.fingerprint = fingerprint;
+        }
+
+        /** Validates the full accepted identity chain without IO or exposing credential contents. */
+        void checkValidity() throws CertificateException {
+            for (X509Certificate certificate : identityChain) {
+                certificate.checkValidity();
+            }
         }
 
         public String getFingerprint() {

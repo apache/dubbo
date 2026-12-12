@@ -43,9 +43,28 @@ public final class XdsLoadReports implements AutoCloseable {
     private final Map<Key, Counter> counters = new LinkedHashMap<>();
     private final Map<String, Counter> current = new LinkedHashMap<>();
     private final ReferenceQueue<Cluster> releasedResources = new ReferenceQueue<>();
-    private final Map<ResourceIdentity, Counter> contexts = new HashMap<>();
+    // Keep only the origin key for a late attempt. A retained resource must not resurrect
+    // a discarded window (or pin its per-locality counters after retirement).
+    private final Map<ResourceIdentity, Key> contexts = new HashMap<>();
+    private final int retiredLimit;
+    private final Set<Counter> idleRetired = new LinkedHashSet<>();
+    private long peakRetired;
+    private long evictedWindows;
+    private long evictedIssued;
+    private long evictedSuccessful;
+    private long evictedErrors;
+    private long evictedDrops;
     private Runnable changeListener = () -> {};
     private boolean closed;
+
+    public XdsLoadReports() {
+        this(1024);
+    }
+
+    XdsLoadReports(int retiredLimit) {
+        if (retiredLimit < 1) throw new IllegalArgumentException("Invalid LRS retirement budget");
+        this.retiredLimit = retiredLimit;
+    }
 
     public static void validate(Cluster cluster) {
         if (cluster.hasLrsServer() && !cluster.getLrsServer().hasSelf()) {
@@ -75,7 +94,7 @@ public final class XdsLoadReports implements AutoCloseable {
             Counter value = counters.computeIfAbsent(key, unused -> new Counter(key, origin));
             value.subscribed = true;
             current.put(cluster.getName(), value);
-            contexts.put(new ResourceIdentity(cluster, releasedResources), value);
+            contexts.put(new ResourceIdentity(cluster, releasedResources), key);
         }
         prune();
         changeListener.run();
@@ -90,13 +109,13 @@ public final class XdsLoadReports implements AutoCloseable {
 
     private Counter current(Cluster cluster) {
         releaseContexts();
-        Counter context = contexts.get(new ResourceIdentity(cluster, null));
-        if (context == null) return null;
-        Counter value = counters.get(context.key);
+        Key key = contexts.get(new ResourceIdentity(cluster, null));
+        if (key == null) return null;
+        Counter value = counters.get(key);
         if (value == null) {
-            counters.put(context.key, context);
+            value = new Counter(key, key.server);
+            counters.put(key, value);
             changeListener.run();
-            value = context;
         }
         return value;
     }
@@ -106,6 +125,7 @@ public final class XdsLoadReports implements AutoCloseable {
         LocalityCounter load =
                 value == null ? null : value.localities.computeIfAbsent(locality, unused -> new LocalityCounter());
         if (load != null) {
+            idleRetired.remove(value);
             value.inProgress++;
             load.inProgress++;
             load.issued++;
@@ -123,6 +143,8 @@ public final class XdsLoadReports implements AutoCloseable {
     }
 
     public synchronized Set<ServerInfo> servers() {
+        // Called by the serialized LRS refresh, including after late attempts finish.
+        prune();
         Set<ServerInfo> result = new LinkedHashSet<>();
         counters.values().forEach(value -> result.add(value.origin));
         return Collections.unmodifiableSet(result);
@@ -168,7 +190,57 @@ public final class XdsLoadReports implements AutoCloseable {
 
     private void prune() {
         releaseContexts();
-        counters.values().removeIf(value -> !value.subscribed && value.drained());
+        // Prune only on the protocol executor, never between prepare and a synchronous send.
+        // Order by retirement, not creation. In-flight streams and subscribed clusters are exempt.
+        counters.values().removeIf(value -> {
+            if (value.subscribed || value.inProgress > 0 || value.drained()) {
+                idleRetired.remove(value);
+                return !value.subscribed && value.inProgress == 0;
+            }
+            idleRetired.add(value);
+            return false;
+        });
+        while (idleRetired.size() > retiredLimit) {
+            Counter oldest = idleRetired.iterator().next();
+            idleRetired.remove(oldest);
+            counters.remove(oldest.key);
+            evictedWindows++;
+            evictedDrops += oldest.dropped - oldest.reportedDropped;
+            for (LocalityCounter count : oldest.localities.values()) {
+                evictedIssued += count.issued - count.reportedIssued;
+                evictedSuccessful += count.successful - count.reportedSuccessful;
+                evictedErrors += count.errors - count.reportedErrors;
+            }
+        }
+        peakRetired = Math.max(peakRetired, idleRetired.size());
+    }
+
+    /** Runtime-wide gauges and explicit loss counters. No resource, address or category labels. */
+    public synchronized Map<String, Long> inspectBacklog() {
+        long now = System.nanoTime();
+        long oldest = 0;
+        long pending = 0;
+        long inProgress = 0;
+        for (Counter counter : counters.values()) {
+            inProgress += counter.inProgress;
+            if (!counter.drained()) {
+                pending++;
+                oldest = Math.max(oldest, now - counter.since);
+            }
+        }
+        Map<String, Long> result = new LinkedHashMap<>();
+        result.put("pendingWindows", pending);
+        result.put("oldestWindowNanos", oldest);
+        result.put("inProgress", inProgress);
+        result.put("idleRetiredWindows", (long) idleRetired.size());
+        result.put("retiredWindowLimit", (long) retiredLimit);
+        result.put("peakIdleRetiredWindows", peakRetired);
+        result.put("evictedWindows", evictedWindows);
+        result.put("evictedIssued", evictedIssued);
+        result.put("evictedSuccessful", evictedSuccessful);
+        result.put("evictedErrors", evictedErrors);
+        result.put("evictedDrops", evictedDrops);
+        return Collections.unmodifiableMap(result);
     }
 
     @Override
@@ -178,6 +250,7 @@ public final class XdsLoadReports implements AutoCloseable {
         current.clear();
         contexts.clear();
         counters.clear();
+        idleRetired.clear();
     }
 
     public final class Attempt {
@@ -197,6 +270,7 @@ public final class XdsLoadReports implements AutoCloseable {
                     locality.inProgress--;
                     if (error == null) locality.successful++;
                     else locality.errors++;
+                    if (!closed && !counter.subscribed && counter.inProgress == 0) changeListener.run();
                 }
             }
         }
@@ -245,6 +319,7 @@ public final class XdsLoadReports implements AutoCloseable {
                     value.localities.values().removeIf(count -> count.inProgress == 0 && count.drained());
                 }
                 prune();
+                // A committed checkpoint is observable even if the set of LRS servers did not change.
                 changeListener.run();
             }
         }

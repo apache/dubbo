@@ -27,6 +27,7 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.TreeMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
@@ -63,6 +64,11 @@ final class XdsPriorityState implements AutoCloseable {
                     NativeTlsAdapter.endpoint(invoker.getUrl()).getLocality().getPriority());
             groups.computeIfAbsent(priority, unused -> new ArrayList<>()).add(invoker);
         }
+        if (groups.isEmpty()) {
+            Map<Long, Child> removed = scopes.remove(scope);
+            if (removed != null) removed.values().forEach(Child::close);
+            return new ArrayList<>();
+        }
         Map<Long, Child> children = scopes.computeIfAbsent(scope, unused -> new LinkedHashMap<>());
         for (Long priority : new ArrayList<>(children.keySet())) {
             if (!groups.containsKey(priority)) children.remove(priority).close();
@@ -94,6 +100,31 @@ final class XdsPriorityState implements AutoCloseable {
         }
         // After all grace timers expired, a remaining CONNECTING child still buffers instead of failing.
         return connecting ? null : new ArrayList<>();
+    }
+
+    synchronized void retain(String target, Set<String> endpoints) {
+        scopes.entrySet().removeIf(entry -> {
+            if (!entry.getKey().startsWith(target)) return false;
+            entry.getValue().values().removeIf(child -> {
+                child.refreshing = true;
+                for (String key : new ArrayList<>(child.watches.keySet())) {
+                    if (!endpoints.contains(child.watches.get(key).endpoint))
+                        child.watches.remove(key).close();
+                }
+                child.refreshing = false;
+                if (child.watches.isEmpty()) return true;
+                child.observe();
+                return false;
+            });
+            return entry.getValue().isEmpty();
+        });
+    }
+
+    synchronized int watchCount() {
+        return scopes.values().stream()
+                .flatMap(children -> children.values().stream())
+                .mapToInt(child -> child.watches.size())
+                .sum();
     }
 
     static State state(Invoker<?> invoker) {
@@ -130,6 +161,10 @@ final class XdsPriorityState implements AutoCloseable {
             for (String key : new ArrayList<>(watches.keySet())) {
                 if (!desired.containsKey(key)) watches.remove(key).close();
             }
+            // Failure/grace belongs to a set of transports, not the numeric priority forever.
+            if (watches.isEmpty()) {
+                history.set(new History(State.CONNECTING, false, clock.getAsLong() + grace));
+            }
             desired.forEach((key, invoker) -> {
                 Object provider = invoker.getUrl().getAttribute(ConnectionStateProvider.ATTRIBUTE);
                 Watch previous = watches.get(key);
@@ -138,7 +173,8 @@ final class XdsPriorityState implements AutoCloseable {
                     previous = null;
                 }
                 if (previous == null) {
-                    Watch watch = new Watch(provider, state(invoker));
+                    Watch watch = new Watch(
+                            provider, state(invoker), XdsLoadBalance.key(NativeTlsAdapter.endpoint(invoker.getUrl())));
                     watches.put(key, watch);
                     if (provider instanceof ConnectionStateProvider) {
                         watch.subscription = ((ConnectionStateProvider) provider).addConnectivityListener(next -> {
@@ -198,12 +234,14 @@ final class XdsPriorityState implements AutoCloseable {
     }
 
     private static final class Watch {
+        final String endpoint;
         final Object provider;
         final AtomicReference<State> state;
         final AtomicBoolean active = new AtomicBoolean(true);
         AutoCloseable subscription;
 
-        Watch(Object provider, State state) {
+        Watch(Object provider, State state, String endpoint) {
+            this.endpoint = endpoint;
             this.provider = provider;
             this.state = new AtomicReference<>(state);
         }

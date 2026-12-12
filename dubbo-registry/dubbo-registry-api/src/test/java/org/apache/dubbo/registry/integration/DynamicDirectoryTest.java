@@ -19,7 +19,20 @@ package org.apache.dubbo.registry.integration;
 import org.apache.dubbo.common.URL;
 import org.apache.dubbo.common.url.component.ServiceConfigURL;
 import org.apache.dubbo.registry.Registry;
+import org.apache.dubbo.rpc.Invocation;
+import org.apache.dubbo.rpc.Invoker;
+import org.apache.dubbo.rpc.RpcException;
+import org.apache.dubbo.rpc.RpcInvocation;
+import org.apache.dubbo.rpc.cluster.PreRoutingRouter.RoutingConflictException;
+import org.apache.dubbo.rpc.cluster.Router;
+import org.apache.dubbo.rpc.cluster.RouterChain;
+import org.apache.dubbo.rpc.cluster.SingleRouterChain;
+import org.apache.dubbo.rpc.cluster.router.AbstractRouter;
+import org.apache.dubbo.rpc.cluster.router.RouterSnapshotSwitcher;
+import org.apache.dubbo.rpc.cluster.router.state.BitList;
+import org.apache.dubbo.rpc.model.FrameworkModel;
 
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -38,6 +51,7 @@ import static org.apache.dubbo.rpc.cluster.Constants.REFER_KEY;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 class DynamicDirectoryTest {
 
@@ -124,10 +138,94 @@ class DynamicDirectoryTest {
         Assertions.assertEquals(subscribeUrl, demoDynamicDirectory.getSubscribeUrl());
     }
 
+    @Test
+    void routingConflictPreservesItsIdentityAtThePublicDirectoryBoundary() {
+        FrameworkModel framework = new FrameworkModel();
+        try {
+            URL reference = URL.valueOf("tri://localhost/" + DemoService.class.getName())
+                    .setScopeModel(framework.newApplication().getDefaultModule());
+            RoutingConflictException conflict = new RoutingConflictException("Conflicting governance");
+            Router router = new AbstractRouter(reference) {
+                private boolean first = true;
+
+                @Override
+                public <T> List<Invoker<T>> route(List<Invoker<T>> invokers, URL url, Invocation invocation) {
+                    if (first) {
+                        first = false;
+                        throw conflict;
+                    }
+                    return invokers;
+                }
+            };
+            DemoDynamicDirectory<DemoService> directory = routingDirectory(reference, router);
+            try {
+                Assertions.assertSame(
+                        conflict,
+                        Assertions.assertThrows(
+                                RoutingConflictException.class, () -> directory.list(new RpcInvocation())));
+                Assertions.assertEquals(
+                        1, directory.list(new RpcInvocation()).size(), "A fresh call may route normally");
+            } finally {
+                directory.destroy();
+            }
+        } finally {
+            framework.destroy();
+        }
+    }
+
+    @Test
+    void ordinaryRouterFailuresIncludingRpcExceptionsStillRecoverAsEmpty() {
+        FrameworkModel framework = new FrameworkModel();
+        try {
+            URL reference = URL.valueOf("tri://localhost/" + DemoService.class.getName())
+                    .setScopeModel(framework.newApplication().getDefaultModule());
+            for (RuntimeException failure : new RuntimeException[] {
+                new IllegalStateException("Ordinary router failure"),
+                new RpcException("Ordinary RPC router failure"),
+                new RpcException(RpcException.FORBIDDEN_EXCEPTION, "Ordinary forbidden router failure")
+            }) {
+                Router router = new AbstractRouter(reference) {
+                    @Override
+                    public <T> List<Invoker<T>> route(List<Invoker<T>> invokers, URL url, Invocation invocation) {
+                        throw failure;
+                    }
+                };
+                DemoDynamicDirectory<DemoService> directory = routingDirectory(reference, router);
+                try {
+                    Assertions.assertTrue(directory.list(new RpcInvocation()).isEmpty());
+                } finally {
+                    directory.destroy();
+                }
+            }
+        } finally {
+            framework.destroy();
+        }
+    }
+
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    private DemoDynamicDirectory<DemoService> routingDirectory(URL reference, Router router) {
+        DemoDynamicDirectory<DemoService> directory = new DemoDynamicDirectory<>(DemoService.class, reference);
+        SingleRouterChain<DemoService> main = new SingleRouterChain<>(
+                Collections.singletonList(router), Collections.emptyList(), true, new RouterSnapshotSwitcher());
+        SingleRouterChain<DemoService> backup = new SingleRouterChain<>(
+                Collections.singletonList(router), Collections.emptyList(), true, new RouterSnapshotSwitcher());
+        RouterChain<DemoService> chain = new RouterChain<>(new SingleRouterChain[] {main, backup});
+        directory.setRouterChain(chain);
+        Invoker<DemoService> provider = mock(Invoker.class);
+        when(provider.getUrl()).thenReturn(reference);
+        BitList<Invoker<DemoService>> available = new BitList<>(Collections.singletonList(provider));
+        chain.setInvokers(available, () -> directory.install(available));
+        return directory;
+    }
+
     static class DemoDynamicDirectory<T> extends DynamicDirectory<T> {
 
         public DemoDynamicDirectory(Class<T> serviceType, URL url) {
             super(serviceType, url);
+        }
+
+        void install(BitList<Invoker<T>> invokers) {
+            setInvokers(invokers);
         }
 
         @Override

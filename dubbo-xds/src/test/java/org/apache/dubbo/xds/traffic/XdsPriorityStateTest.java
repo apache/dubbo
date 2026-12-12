@@ -147,6 +147,26 @@ class XdsPriorityStateTest {
     }
 
     @Test
+    void replacementOfEveryEndpointGetsItsOwnGracePeriodAndCannotInheritFailure() {
+        AtomicLong clock = new AtomicLong();
+        Source old = new Source(State.TRANSIENT_FAILURE);
+        Source fresh = new Source(State.CONNECTING);
+        Invoker<Object> fallback = invoker(1, 17071, new Source(State.READY));
+        try (XdsPriorityState state = new XdsPriorityState(clock::get, 10)) {
+            state.ready("scope", Arrays.asList(invoker(0, 17070, old), fallback));
+            Invoker<Object> replacement = invoker(0, 17072, fresh);
+            assertNull(state.ready("scope", Arrays.asList(replacement, fallback)));
+            assertTrue(old.listeners.isEmpty());
+            clock.set(10);
+            assertEquals(
+                    Collections.singletonList(fallback), state.ready("scope", Arrays.asList(replacement, fallback)));
+            fresh.set(State.READY);
+            assertEquals(
+                    Collections.singletonList(replacement), state.ready("scope", Arrays.asList(replacement, fallback)));
+        }
+    }
+
+    @Test
     void targetsOwnTheirHistoryAndSubscriptionsIndependently() {
         AtomicLong clock = new AtomicLong();
         Source source = new Source(State.CONNECTING);

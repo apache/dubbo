@@ -80,6 +80,9 @@ public class SingleRouterChain<T> {
 
     private final ReadWriteLock lock = new ReentrantReadWriteLock();
 
+    // Per chain and per invocation: no mutable selection state is shared across snapshot switches.
+    private final Object preRoutingContextKey = new Object();
+
     public SingleRouterChain(
             List<Router> routers,
             List<StateRouter<T>> stateRouters,
@@ -97,7 +100,8 @@ public class SingleRouterChain<T> {
         StateRouter<T> stateRouter = TailStateRouter.getInstance();
         for (int i = stateRouters.size() - 1; i >= 0; i--) {
             StateRouter<T> nextStateRouter = stateRouters.get(i);
-            nextStateRouter.setNextRouter(stateRouter);
+            nextStateRouter.setNextRouter(
+                    new CandidateGuard(nextStateRouter.getClass().getSimpleName(), stateRouter));
             stateRouter = nextStateRouter;
         }
         this.headStateRouter = stateRouter;
@@ -161,6 +165,10 @@ public class SingleRouterChain<T> {
     }
 
     public List<Invoker<T>> simpleRoute(URL url, BitList<Invoker<T>> availableInvokers, Invocation invocation) {
+        List<Router> currentRouters = routers;
+        if (hasPreRoutingRouter(currentRouters)) {
+            return routeWithPreSelection(url, availableInvokers, invocation, currentRouters, null);
+        }
         BitList<Invoker<T>> resultInvokers = availableInvokers.clone();
 
         // 1. route state router
@@ -230,6 +238,11 @@ public class SingleRouterChain<T> {
         BitList<Invoker<T>> resultInvokers = availableInvokers.clone();
         RouterSnapshotNode<T> parentNode = new RouterSnapshotNode<>("Parent", resultInvokers.clone());
         parentNode.setNodeOutputInvokers(resultInvokers.clone());
+        List<Router> currentRouters = routers;
+        if (hasPreRoutingRouter(currentRouters)) {
+            routeWithPreSelection(url, availableInvokers, invocation, currentRouters, parentNode);
+            return parentNode;
+        }
 
         // 1. route state router
         Holder<RouterSnapshotNode<T>> nodeHolder = new Holder<>();
@@ -297,6 +310,238 @@ public class SingleRouterChain<T> {
             currentNode = parent;
         }
         return parentNode;
+    }
+
+    private boolean hasPreRoutingRouter(List<Router> currentRouters) {
+        for (Router router : currentRouters) {
+            if (router instanceof PreRoutingRouter) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** Execution and snapshots deliberately share the same opt-in selection contract. */
+    private List<Invoker<T>> routeWithPreSelection(
+            URL url,
+            BitList<Invoker<T>> availableInvokers,
+            Invocation invocation,
+            List<Router> currentRouters,
+            RouterSnapshotNode<T> parentNode) {
+        boolean snapshot = parentNode != null;
+        RouterSnapshotNode<T> lastNode = parentNode;
+        List<Invoker<T>> candidates = availableInvokers.cloneToArrayList();
+        PreRoutingContext context = new PreRoutingContext();
+        for (Router router : currentRouters) {
+            if (!(router instanceof PreRoutingRouter)) {
+                continue;
+            }
+            List<Invoker<T>> input = new ArrayList<>(candidates);
+            RouterResult<Invoker<T>> result = router.route(new ArrayList<>(input), url, invocation, snapshot);
+            candidates = result.getResult();
+            // Keep the registry BitList universe intact; selection cannot introduce another invoker.
+            if (!isIdentitySubset(input, candidates)) {
+                throw new IllegalStateException("Pre-routing selection expanded candidates: "
+                        + router.getClass().getSimpleName());
+            }
+            context.validate(candidates, url, invocation, router.getClass().getSimpleName());
+            context.validators.add((PreRoutingRouter) router);
+            context.previous = new ArrayList<>(candidates);
+            RpcDiagnostics.route(
+                    invocation,
+                    router.getClass().getSimpleName(),
+                    input.size(),
+                    candidates.size(),
+                    router.isForce(),
+                    router.isRuntime());
+            if (snapshot) {
+                RouterSnapshotNode<T> node =
+                        new RouterSnapshotNode<>(router.getClass().getSimpleName(), input);
+                lastNode.appendNode(node);
+                node.setNodeOutputInvokers(new ArrayList<>(candidates));
+                node.setRouterMessage(result.getMessage());
+                lastNode = node;
+            }
+            if (candidates.isEmpty() || !result.isNeedContinueRoute()) {
+                return finishPreSelection(url, availableInvokers, invocation, candidates, lastNode);
+            }
+        }
+
+        // Intersect into a clone, never new BitList(selected): state-router bitmap caches use origin identity.
+        BitList<Invoker<T>> selected = availableInvokers.clone();
+        java.util.IdentityHashMap<Invoker<T>, Boolean> selectedIdentities = new java.util.IdentityHashMap<>();
+        context.previous.forEach(invoker -> selectedIdentities.put(invoker, Boolean.TRUE));
+        selected.removeIf(invoker -> !selectedIdentities.containsKey(invoker));
+        Object previousContext = invocation.put(preRoutingContextKey, context);
+        try {
+            Holder<RouterSnapshotNode<T>> holder = null;
+            if (snapshot) {
+                holder = new Holder<>();
+                holder.set(lastNode);
+            }
+            BitList<Invoker<T>> stateResult = headStateRouter.route(selected, url, invocation, snapshot, holder);
+            context.validate(
+                    stateResult, url, invocation, headStateRouter.getClass().getSimpleName());
+            candidates = stateResult.cloneToArrayList();
+            // An empty selected subset is terminal even when legacy fail-fast routing is disabled.
+            if (!candidates.isEmpty()) {
+                if (snapshot) {
+                    RouterSnapshotNode<T> commonNode = new RouterSnapshotNode<>("CommonRouter", stateResult.clone());
+                    commonNode.setNodeOutputInvokers(stateResult.clone());
+                    lastNode.appendNode(commonNode);
+                    lastNode = commonNode;
+                }
+                for (Router router : currentRouters) {
+                    if (router instanceof PreRoutingRouter) {
+                        continue;
+                    }
+                    List<Invoker<T>> input = new ArrayList<>(candidates);
+                    RouterResult<Invoker<T>> result = router.route(new ArrayList<>(input), url, invocation, snapshot);
+                    candidates = result.getResult();
+                    // Validate before both fail-fast and needContinue=false, including in-place mutations.
+                    context.validate(
+                            candidates, url, invocation, router.getClass().getSimpleName());
+                    RpcDiagnostics.route(
+                            invocation,
+                            router.getClass().getSimpleName(),
+                            input.size(),
+                            candidates.size(),
+                            router.isForce(),
+                            router.isRuntime());
+                    if (snapshot) {
+                        RouterSnapshotNode<T> node =
+                                new RouterSnapshotNode<>(router.getClass().getSimpleName(), input);
+                        lastNode.appendNode(node);
+                        node.setNodeOutputInvokers(new ArrayList<>(candidates));
+                        node.setRouterMessage(result.getMessage());
+                        lastNode = node;
+                    }
+                    if (candidates.isEmpty() || !result.isNeedContinueRoute()) {
+                        break;
+                    }
+                }
+            }
+            return finishPreSelection(url, availableInvokers, invocation, candidates, lastNode);
+        } finally {
+            if (previousContext == null) {
+                invocation.getAttributes().remove(preRoutingContextKey);
+            } else {
+                invocation.put(preRoutingContextKey, previousContext);
+            }
+        }
+    }
+
+    private List<Invoker<T>> finishPreSelection(
+            URL url,
+            BitList<Invoker<T>> availableInvokers,
+            Invocation invocation,
+            List<Invoker<T>> candidates,
+            RouterSnapshotNode<T> lastNode) {
+        if (lastNode == null) {
+            if (candidates.isEmpty()) {
+                printRouterSnapshot(url, availableInvokers, invocation);
+            }
+        } else {
+            for (RouterSnapshotNode<T> node = lastNode; node != null; node = node.getParentNode()) {
+                node.setChainOutputInvokers(new ArrayList<>(candidates));
+            }
+        }
+        return candidates;
+    }
+
+    private static boolean isIdentitySubset(List<?> input, List<?> result) {
+        java.util.IdentityHashMap<Object, Boolean> remaining = new java.util.IdentityHashMap<>();
+        for (Object invoker : input) {
+            remaining.put(invoker, Boolean.TRUE);
+        }
+        for (Object invoker : result) {
+            if (remaining.remove(invoker) == null) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private final class PreRoutingContext {
+        private final List<PreRoutingRouter> validators = new ArrayList<>();
+        private List<Invoker<T>> previous = Collections.emptyList();
+        private RuntimeException conflict;
+
+        private void validate(List<Invoker<T>> result, URL url, Invocation invocation, String routerName) {
+            if (conflict != null) {
+                throw conflict;
+            }
+            try {
+                for (PreRoutingRouter validator : validators) {
+                    validator.validateCandidates(previous, result, url, invocation, routerName);
+                }
+            } catch (RuntimeException error) {
+                // Some custom state routers catch downstream failures and restore their original input.
+                // A rejected governance boundary must remain rejected even if such a router catches it.
+                conflict = error;
+                throw error;
+            }
+            previous = new ArrayList<>(result);
+        }
+    }
+
+    /** Check before the next state router and again on unwind (custom routers may restore a subset). */
+    private final class CandidateGuard implements StateRouter<T> {
+        private final String previousRouter;
+        private final StateRouter<T> delegate;
+
+        private CandidateGuard(String previousRouter, StateRouter<T> delegate) {
+            this.previousRouter = previousRouter;
+            this.delegate = delegate;
+        }
+
+        @Override
+        public BitList<Invoker<T>> route(
+                BitList<Invoker<T>> candidates,
+                URL url,
+                Invocation invocation,
+                boolean snapshot,
+                Holder<RouterSnapshotNode<T>> holder) {
+            PreRoutingContext context = (PreRoutingContext) invocation.get(preRoutingContextKey);
+            if (context != null) {
+                context.validate(candidates, url, invocation, previousRouter);
+            }
+            BitList<Invoker<T>> result = delegate.route(candidates, url, invocation, snapshot, holder);
+            if (context != null) {
+                context.validate(result, url, invocation, delegate.getClass().getSimpleName());
+            }
+            return result;
+        }
+
+        @Override
+        public URL getUrl() {
+            return delegate.getUrl();
+        }
+
+        @Override
+        public boolean isRuntime() {
+            return delegate.isRuntime();
+        }
+
+        @Override
+        public boolean isForce() {
+            return delegate.isForce();
+        }
+
+        @Override
+        public void notify(BitList<Invoker<T>> candidates) {
+            delegate.notify(candidates);
+        }
+
+        @Override
+        public String buildSnapshot() {
+            return delegate.buildSnapshot();
+        }
+
+        @Override
+        public void setNextRouter(StateRouter<T> nextRouter) {
+            delegate.setNextRouter(nextRouter);
+        }
     }
 
     private void logRouterSnapshot(URL url, Invocation invocation, RouterSnapshotNode<T> snapshotNode) {

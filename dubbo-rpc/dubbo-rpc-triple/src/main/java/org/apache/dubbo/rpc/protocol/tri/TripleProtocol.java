@@ -35,13 +35,14 @@ import org.apache.dubbo.rpc.PathResolver;
 import org.apache.dubbo.rpc.RpcException;
 import org.apache.dubbo.rpc.model.ApplicationModel;
 import org.apache.dubbo.rpc.model.FrameworkModel;
-import org.apache.dubbo.rpc.protocol.AbstractExporter;
 import org.apache.dubbo.rpc.protocol.AbstractProtocol;
 import org.apache.dubbo.rpc.protocol.tri.compressor.DeCompressor;
 import org.apache.dubbo.rpc.protocol.tri.rest.mapping.DefaultRequestMappingRegistry;
 import org.apache.dubbo.rpc.protocol.tri.rest.mapping.RequestMappingRegistry;
 import org.apache.dubbo.rpc.protocol.tri.service.TriBuiltinService;
 
+import java.util.LinkedHashMap;
+import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.ExecutorService;
 
@@ -65,6 +66,8 @@ public class TripleProtocol extends AbstractProtocol {
     private final RequestMappingRegistry mappingRegistry;
     private final TriBuiltinService triBuiltinService;
     private final String acceptEncodings;
+    // Serialize route ownership changes and health publication, including unexport.
+    private final Object exportLock = new Object();
 
     public static boolean CONVERT_NO_LOWER_HEADER = true;
     public static boolean IGNORE_1_0_0_VERSION = false;
@@ -101,55 +104,180 @@ public class TripleProtocol extends AbstractProtocol {
     }
 
     @Override
+    @SuppressWarnings("unchecked")
     public <T> Exporter<T> export(Invoker<T> invoker) throws RpcException {
-        URL url = invoker.getUrl();
-        String key = serviceKey(url);
-
-        // create exporter
-        AbstractExporter<T> exporter = new AbstractExporter<T>(invoker) {
-            @Override
-            public void afterUnExport() {
-                // unregister grpc request mapping
-                pathResolver.unregister(invoker);
-
-                // unregister rest request mapping
-                if (REST_ENABLED) {
-                    mappingRegistry.unregister(invoker);
-                }
-
-                // set service status to NOT_SERVING
-                setServiceStatus(url, false);
-
-                exporterMap.remove(key);
+        Objects.requireNonNull(invoker, "service invoker == null");
+        Objects.requireNonNull(invoker.getInterface(), "service type == null");
+        URL url = Objects.requireNonNull(invoker.getUrl(), "service url == null");
+        synchronized (exportLock) {
+            // Validation must not happen after a shared listener can dispatch this service.
+            optimizeSerialization(url);
+            String key = serviceKey(url);
+            Exporter<?> existing = exporterMap.get(key);
+            if (existing != null) {
+                // Re-exporting the same service must not steal the existing exporter's routes.
+                return (Exporter<T>) existing;
             }
-        };
-        exporterMap.put(key, exporter);
 
-        // add invoker
-        invokers.add(invoker);
+            TripleExporter<T> exporter = new TripleExporter<>(invoker, url, key);
+            try {
+                exporter.snapshotPaths();
+                exporter.invokerAdded = invokers.add(invoker);
+                // Registration may throw after adding only some of its mappings.
+                exporter.pathRegistered = true;
+                pathResolver.register(invoker);
+                if (exporter.restEnabled) {
+                    exporter.restRegistered = true;
+                    mappingRegistry.register(invoker);
+                }
+                ExecutorRepository.getInstance(url.getOrDefaultApplicationModel())
+                        .createExecutorIfAbsent(ExecutorUtil.setThreadName(url, SERVER_THREAD_POOL_NAME));
+                bindServerPort(url);
+                if (exporterMap.putIfAbsent(key, exporter) != null) {
+                    throw new RpcException("A concurrent exporter already owns " + key);
+                }
+                exporter.healthPublished = true;
+                setServiceStatus(url, true);
+                return exporter;
+            } catch (Throwable failure) {
+                exporter.unexported = true;
+                clean(failure, () -> exporter.cleanup(failure, true));
+                throw propagate(failure);
+            }
+        }
+    }
 
-        // register grpc path mapping
-        pathResolver.register(invoker);
+    private final class TripleExporter<T> implements Exporter<T> {
+        private final Invoker<T> invoker;
+        private final URL url;
+        private final String key;
+        private final boolean restEnabled = REST_ENABLED;
+        private final Map<String, Invoker<?>> previousPaths = new LinkedHashMap<>();
+        private boolean invokerAdded;
+        private boolean pathRegistered;
+        private boolean restRegistered;
+        private boolean healthPublished;
+        private boolean unexported;
 
-        // register rest request mapping
-        if (REST_ENABLED) {
-            mappingRegistry.register(invoker);
+        private TripleExporter(Invoker<T> invoker, URL url, String key) {
+            this.invoker = invoker;
+            this.url = url;
+            this.key = key;
         }
 
-        // set service status to SERVING
-        setServiceStatus(url, true);
+        private void snapshotPaths() {
+            String serviceInterface = url.getServiceModel().getServiceModel().getInterfaceName();
+            String path = url.getPath();
+            int index = path.lastIndexOf('/');
+            String fallbackPath = index == -1 ? serviceInterface : path.substring(0, index + 1) + serviceInterface;
+            snapshotPath(url.getServiceKey());
+            snapshotPath(URL.buildKey(path, url.getGroup(), url.getVersion()));
+            snapshotPath(serviceInterface);
+            snapshotPath(fallbackPath);
+        }
 
-        // init server executor
-        ExecutorRepository.getInstance(url.getOrDefaultApplicationModel())
-                .createExecutorIfAbsent(ExecutorUtil.setThreadName(url, SERVER_THREAD_POOL_NAME));
+        private void snapshotPath(String path) {
+            previousPaths.put(path, pathResolver.resolve(path, null, null));
+        }
 
-        // bind server port
-        bindServerPort(url);
+        @Override
+        public Invoker<T> getInvoker() {
+            return invoker;
+        }
 
-        // optimize serialization
-        optimizeSerialization(url);
+        @Override
+        public void unexport() {
+            synchronized (exportLock) {
+                if (unexported) {
+                    return;
+                }
+                unexported = true;
+                Throwable failure = cleanup(null, false);
+                if (failure != null) {
+                    throw propagate(failure);
+                }
+            }
+        }
 
-        return exporter;
+        private Throwable cleanup(Throwable failure, boolean rollback) {
+            // Do not let invoker destruction or one registry's failure skip another cleanup.
+            failure = clean(failure, () -> exporterMap.remove(key, this));
+            if (invokerAdded) {
+                failure = clean(failure, () -> invokers.remove(invoker));
+            }
+            if (pathRegistered) {
+                failure = clean(failure, () -> pathResolver.unregister(invoker));
+                for (Map.Entry<String, Invoker<?>> entry : previousPaths.entrySet()) {
+                    Invoker<?> previous = entry.getValue();
+                    if (previous != null && previous != invoker) {
+                        failure = clean(failure, () -> {
+                            if (invokers.contains(previous) || (rollback && previous.isAvailable())) {
+                                // A later owner wins; never overwrite a replacement during cleanup.
+                                pathResolver.addIfAbsent(entry.getKey(), previous);
+                            }
+                        });
+                    }
+                }
+            }
+            if (restRegistered) {
+                failure = clean(failure, () -> mappingRegistry.unregister(invoker));
+            }
+            if (healthPublished) {
+                failure = clean(failure, () -> clearServiceStatus(url.getServiceKey(), rollback));
+                failure = clean(failure, () -> clearServiceStatus(url.getServiceInterface(), rollback));
+            }
+            if (invokerAdded) {
+                failure = clean(failure, invoker::destroy);
+            }
+            // Listeners/executors are shared by protocols and services. Do not close them here,
+            // even if binding succeeded before a later step failed. Protocol destruction owns them.
+            return failure;
+        }
+
+        @Override
+        public void register() {}
+
+        @Override
+        public void unregister() {}
+    }
+
+    private static Throwable clean(Throwable failure, Runnable cleanup) {
+        try {
+            cleanup.run();
+        } catch (Throwable secondary) {
+            if (failure == null) {
+                return secondary;
+            }
+            if (failure != secondary) {
+                failure.addSuppressed(secondary);
+            }
+        }
+        return failure;
+    }
+
+    private static RuntimeException propagate(Throwable failure) {
+        if (failure instanceof Error) {
+            throw (Error) failure;
+        }
+        return failure instanceof RuntimeException ? (RuntimeException) failure : new RpcException(failure);
+    }
+
+    private void clearServiceStatus(String service, boolean rollback) {
+        if (!triBuiltinService.enable()) {
+            return;
+        }
+        for (Exporter<?> exporter : exporterMap.values()) {
+            URL other = exporter.getInvoker().getUrl();
+            if (service.equals(other.getServiceKey()) || service.equals(other.getServiceInterface())) {
+                triBuiltinService.getHealthStatusManager().setStatus(service, ServingStatus.SERVING);
+                return;
+            }
+        }
+        if (rollback) {
+            triBuiltinService.getHealthStatusManager().clearStatus(service);
+        } else {
+            triBuiltinService.getHealthStatusManager().setStatus(service, ServingStatus.NOT_SERVING);
+        }
     }
 
     private void setServiceStatus(URL url, boolean serving) {
@@ -219,8 +347,8 @@ public class TripleProtocol extends AbstractProtocol {
         if (logger.isInfoEnabled()) {
             logger.info("Destroying protocol [{}] ...", getClass().getSimpleName());
         }
-        PortUnificationExchanger.close();
-        Http3Exchanger.close();
+        PortUnificationExchanger.close(frameworkModel);
+        Http3Exchanger.close(frameworkModel);
         pathResolver.destroy();
         if (REST_ENABLED) {
             mappingRegistry.destroy();
