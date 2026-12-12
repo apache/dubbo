@@ -466,6 +466,7 @@ public class NacosNamingServiceWrapper {
                     try {
                         Thread.sleep(sleepMsBetweenRetries);
                     } catch (InterruptedException ex) {
+                        Thread.currentThread().interrupt();
                         logger.warn(
                                 LoggerCodeConstants.INTERNAL_INTERRUPTED,
                                 "",
@@ -512,6 +513,7 @@ public class NacosNamingServiceWrapper {
                     try {
                         Thread.sleep(sleepMsBetweenRetries);
                     } catch (InterruptedException ex) {
+                        Thread.currentThread().interrupt();
                         logger.warn(
                                 LoggerCodeConstants.INTERNAL_INTERRUPTED,
                                 "",

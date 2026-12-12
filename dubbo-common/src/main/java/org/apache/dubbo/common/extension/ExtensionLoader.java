@@ -962,6 +962,8 @@ public class ExtensionLoader<T> {
                     try {
                         classes = loadExtensionClasses();
                     } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        Thread.currentThread().interrupt();
                         logger.error(
                                 COMMON_ERROR_LOAD_EXTENSION,
                                 "",
@@ -1102,6 +1104,7 @@ public class ExtensionLoader<T> {
                         loadingStrategy.onlyExtensionClassLoaderPackages());
             }));
         } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
             throw e;
         } catch (Throwable t) {
             logger.error(

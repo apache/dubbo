@@ -168,6 +168,8 @@ public class MigrationRuleListener implements RegistryProtocolListener, Configur
         try {
             ruleQueue.put(rawRule);
         } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            Thread.currentThread().interrupt();
             logger.error(
                     COMMON_THREAD_INTERRUPTED_EXCEPTION,
                     "",
@@ -186,6 +188,8 @@ public class MigrationRuleListener implements RegistryProtocolListener, Configur
                             Thread.sleep(1000);
                         }
                     } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        Thread.currentThread().interrupt();
                         logger.error(
                                 COMMON_THREAD_INTERRUPTED_EXCEPTION, "", "", "Poll Rule from config center failed.", e);
                     }
@@ -217,9 +221,11 @@ public class MigrationRuleListener implements RegistryProtocolListener, Configur
                         }
 
                         for (Future<?> future : migrationFutures) {
+                            Thread.currentThread().interrupt();
                             try {
                                 future.get();
                             } catch (InterruptedException ie) {
+                                Thread.currentThread().interrupt();
                                 logger.warn(
                                         INTERNAL_ERROR,
                                         "unknown error in registry module",

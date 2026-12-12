@@ -51,6 +51,7 @@ public class EagerThreadPoolExecutor extends ThreadPoolExecutor {
                     throw new RejectedExecutionException("Queue capacity is full.", rx);
                 }
             } catch (InterruptedException x) {
+                Thread.currentThread().interrupt();
                 throw new RejectedExecutionException(x);
             }
         }

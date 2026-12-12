@@ -750,6 +750,7 @@ public class DefaultApplicationDeployer extends AbstractDeployer<ApplicationMode
         //                        try {
         //                            stateLock.wait(500);
         //                        } catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
         //                            // ignore
         //                        }
         //                    }

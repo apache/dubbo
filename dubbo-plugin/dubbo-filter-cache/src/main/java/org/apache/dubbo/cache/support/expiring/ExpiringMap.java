@@ -281,6 +281,7 @@ public class ExpiringMap<K, V> implements Map<K, V> {
                 try {
                     Thread.sleep(expirationIntervalMillis);
                 } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
                     running = false;
                 }
             }

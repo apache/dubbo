@@ -314,6 +314,8 @@ public class MulticastRegistry extends FailbackRegistry {
             try {
                 listener.wait(url.getParameter(TIMEOUT_KEY, DEFAULT_TIMEOUT));
             } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                Thread.currentThread().interrupt();
             }
         }
     }
