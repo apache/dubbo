@@ -18,6 +18,7 @@ package org.apache.dubbo.common.utils;
 
 import java.time.Instant;
 import java.time.LocalDate;
+import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.time.ZonedDateTime;
 import java.time.format.DateTimeFormatter;
@@ -28,7 +29,6 @@ import java.util.Date;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
-import java.util.TimeZone;
 import java.util.concurrent.CopyOnWriteArrayList;
 
 public final class DateUtils {
@@ -251,9 +251,9 @@ public final class DateUtils {
         }
         if (temporal.isSupported(ChronoField.OFFSET_SECONDS)) {
             timestamp -= temporal.getLong(ChronoField.OFFSET_SECONDS) * 1000;
-        } else {
-            timestamp -= TimeZone.getDefault().getRawOffset();
+            return new Date(timestamp);
         }
-        return new Date(timestamp);
+        LocalDateTime localTime = LocalDateTime.ofInstant(Instant.ofEpochMilli(timestamp), UTC);
+        return Date.from(localTime.atZone(ZoneId.systemDefault()).toInstant());
     }
 }
