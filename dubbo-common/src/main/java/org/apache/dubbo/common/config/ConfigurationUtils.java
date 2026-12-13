@@ -34,6 +34,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Properties;
@@ -359,6 +360,7 @@ public final class ConfigurationUtils {
         if (!prefix.endsWith(".")) {
             prefix += ".";
         }
+        String osStylePrefix = StringUtils.toOSStyleKey(prefix);
         Set<String> ids = new LinkedHashSet<>();
         for (Map<String, V> configMap : configMaps) {
             Map<String, V> copy;
@@ -368,14 +370,23 @@ public final class ConfigurationUtils {
             for (Map.Entry<String, V> entry : copy.entrySet()) {
                 String key = entry.getKey();
                 V val = entry.getValue();
-                if (StringUtils.startsWithIgnoreCase(key, prefix)
-                        && key.length() > prefix.length()
-                        && !ConfigurationUtils.isEmptyValue(val)) {
-
+                if (ConfigurationUtils.isEmptyValue(val)) {
+                    continue;
+                }
+                if (StringUtils.startsWithIgnoreCase(key, prefix) && key.length() > prefix.length()) {
                     String k = key.substring(prefix.length());
                     int endIndex = k.indexOf(".");
                     if (endIndex > 0) {
                         String id = k.substring(0, endIndex);
+                        ids.add(id);
+                    }
+                } else if (StringUtils.startsWithIgnoreCase(key, osStylePrefix)
+                        && key.length() > osStylePrefix.length()) {
+                    // OS-style environment key, e.g. DUBBO_REGISTRIES_REGISTRY1_ADDRESS
+                    String k = key.substring(osStylePrefix.length());
+                    int endIndex = k.indexOf("_");
+                    if (endIndex > 0) {
+                        String id = k.substring(0, endIndex).toLowerCase(Locale.ROOT);
                         ids.add(id);
                     }
                 }

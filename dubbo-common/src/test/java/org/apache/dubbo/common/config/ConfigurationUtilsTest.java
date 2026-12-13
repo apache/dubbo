@@ -20,7 +20,11 @@ import org.apache.dubbo.rpc.model.ApplicationModel;
 import org.apache.dubbo.rpc.model.FrameworkModel;
 import org.apache.dubbo.rpc.model.ModuleModel;
 
+import java.util.Arrays;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Map;
+import java.util.Set;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
@@ -81,6 +85,22 @@ class ConfigurationUtilsTest {
         Assertions.assertEquals(
                 "10000", ConfigurationUtils.getProperty(ApplicationModel.defaultModel(), SHUTDOWN_WAIT_KEY));
         System.clearProperty(SHUTDOWN_WAIT_KEY);
+    }
+
+    @Test
+    void testGetSubIdsWithOsStyleEnvKeys() {
+        Map<String, String> envMap = new HashMap<>();
+        envMap.put("DUBBO_REGISTRIES_REGISTRY1_ADDRESS", "zookeeper://127.0.0.1:2181");
+        envMap.put("DUBBO_REGISTRIES_REGISTRY2_ADDRESS", "nacos://127.0.0.1:8848");
+        envMap.put("DUBBO_REGISTRY_ADDRESS", "zookeeper://127.0.0.1:2181");
+
+        Map<String, String> propsMap = new HashMap<>();
+        propsMap.put("dubbo.registries.registry1.port", "2181");
+        propsMap.put("dubbo.registries.registry3.address", "zookeeper://127.0.0.1:2182");
+
+        Set<String> ids = ConfigurationUtils.getSubIds(Arrays.asList(envMap, propsMap), "dubbo.registries.");
+
+        Assertions.assertEquals(new HashSet<>(Arrays.asList("registry1", "registry2", "registry3")), ids);
     }
 
     @Test
