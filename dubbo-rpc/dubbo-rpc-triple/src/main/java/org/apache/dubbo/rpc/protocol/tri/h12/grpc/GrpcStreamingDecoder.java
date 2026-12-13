@@ -20,6 +20,7 @@ import org.apache.dubbo.remoting.http12.message.LengthFieldStreamingDecoder;
 import org.apache.dubbo.rpc.RpcException;
 import org.apache.dubbo.rpc.protocol.tri.compressor.DeCompressor;
 
+import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 
@@ -29,6 +30,20 @@ public class GrpcStreamingDecoder extends LengthFieldStreamingDecoder {
     private static final int RESERVED_MASK = 0xFE;
 
     private boolean compressedFlag;
+    private boolean unary;
+    private int received;
+
+    void requireUnaryMessage() {
+        unary = true;
+    }
+
+    @Override
+    protected void validateEndOfInput(boolean truncated, int bufferedBytes) {
+        if (truncated) throw new RpcException("Incomplete gRPC frame");
+        if (unary && (received != 1 || bufferedBytes != 0)) {
+            throw new RpcException("Expected exactly one gRPC request message");
+        }
+    }
 
     private DeCompressor deCompressor = DeCompressor.NONE;
 
@@ -51,11 +66,15 @@ public class GrpcStreamingDecoder extends LengthFieldStreamingDecoder {
 
     @Override
     protected MessageStream readMessageStream(InputStream inputStream, int length) throws IOException {
+        received++;
+        if (compressedFlag && deCompressor == DeCompressor.NONE) {
+            throw new RpcException("Compressed gRPC message without an encoding");
+        }
         if (compressedFlag) {
             // For compressed messages, we need to read bytes first, then decompress
             byte[] rawMessage = readRawMessage(inputStream, length);
             byte[] decompressed = deCompressor.decompress(rawMessage);
-            return new MessageStream(new java.io.ByteArrayInputStream(decompressed), decompressed.length);
+            return new MessageStream(new ByteArrayInputStream(decompressed), decompressed.length);
         }
         return super.readMessageStream(inputStream, length);
     }

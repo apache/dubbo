@@ -20,10 +20,8 @@ under the License.
 # Native Istio xDS integration (in development)
 
 `dubbo-xds` is an optional integration for the `3.3` branch. Add it explicitly
-alongside Dubbo. The implementation and evidence are tracked in
-[the implementation plan](../dubbo-test/xds/IMPLEMENTATION-PLAN.md).
-The current implementation checkpoint and subsequent acceptance scope are
-summarized in [the delivery record](DELIVERY.md).
+alongside Dubbo. This guide describes configuration and supported behavior;
+see the [operations guide](OPERATIONS.md) for deployment and diagnosis.
 
 The module currently provides bootstrap loading, a process-wide shared ADS
 runtime, LDS/RDS/CDS/EDS subscriptions and resource graphs, and application-level
@@ -35,14 +33,9 @@ and business RPCs. Native routing applies virtual hosts,
 wire paths/headers, weighted subsets and separate locality/endpoint selection.
 Route/HCM deadlines, cancellation propagation, unary retry and shared
 `max_requests` admission are implemented, along with fault,
-RR/LEAST_REQUEST/RING_HASH and priority waiting. Local checks and native Kubernetes
-light batches cover the main discovery, traffic, security and recovery paths,
-including four admitted RPC forms across real Istiod CA transitions and actual
-destination SAN rejection with cross-Service isolation. These batches do not
-replace concentrated load/recovery acceptance. The current security scope is
-mTLS/SAN/ALLOW-DENY RBAC, with JWT/CUSTOM deferred to the next implementation
-round. Absent Istio LRS/outlier output is not an
-end-to-end execution claim. See the current support matrix below and
+RR/LEAST_REQUEST/RING_HASH and priority waiting. The declared security scope is
+mTLS/SAN/ALLOW-DENY RBAC; JWT/CUSTOM is outside that support contract.
+See the capability boundaries below and
 [the application assembly](../dubbo-test/xds/istio/README.md#native-dubbo-application-assembly).
 
 ## Deployment contract
@@ -61,6 +54,18 @@ embedded supported resource and a matching name. TTL, alias and heartbeat-only
 wrappers are rejected rather than treated as ordinary full resources. These
 boundaries belong to the current Istio grpc-agent contract; the module is not
 a general implementation of every Envoy discovery transport or extension.
+
+The client accepts and ACKs resources independently of route publication.
+A replacement route waits for its dependencies. If CDS changes only the EDS
+service name, the published assignment stays subscribed until the replacement
+resolves. A withdrawal or an empty update on the old assignment takes effect
+during the wait. A simultaneous change to security or LB policy prevents reuse.
+A named rejection or absence resolves a dependency as unavailable.
+
+The shared ADS stream requests its next response after the current callbacks
+and discovery handoffs complete. Slow consumers can delay other targets on
+that stream. Repeated connection errors may be coalesced per watcher while a
+notification is queued. A queued resource delivery separates error batches.
 
 ## Discovery configuration
 
@@ -106,9 +111,7 @@ protects the metadata port even with `filter=-default`. Istio 1.31.1 grpcgen
 constructs ISTIO_MUTUAL SAN matchers from the destination ServiceAccounts;
 its [CDS generator](https://github.com/istio/istio/blob/1.31.1/pilot/pkg/networking/grpcgen/cds.go#L241)
 does not consume DestinationRule's custom `subjectAltNames`. The SDK enforces
-the SAN matchers actually delivered by xDS. A native observation of an incorrect
-custom metadata SAN still allowing destination calls records this control-plane
-limit; it is not counted as a SAN rejection acceptance pass. Enable V1 on the provider
+the SAN matchers actually delivered by xDS. Enable V1 on the provider
 (`only-use-metadata-v2=false`); for Triple, set
 `metadata-service-protocol=tri` and `metadata-service-port` to the exposed Triple
 workload port. Set `xds.metadata.application` when the Dubbo application differs
@@ -161,17 +164,7 @@ configuration because future route updates may select any destination.
 Cross-Service metadata uses the destination metadata target's fixed CDS/EDS
 and its TLS/SAN/authority context. Its endpoint must uniquely match the business
 workload host. The SDK isolates missing metadata and incorrect identity rather
-than querying the entry Service's metadata. Local real RPC checks cover source
-and destination groups on the same metadata socket, different business ports,
-route changes, wrong destination SAN, recovery and metadata endpoint removal.
-Native normal-SDK light checks passed source/destination application, separate
-metadata/business ports and ServiceAccounts, sync/async/server streaming route
-changes, metadata caller RBAC/cache-expiry isolation, metadata port withdrawal
-with business EDS retained, and recovery without JVM/Pod restart. Native wrong-destination SAN rejection and recovery have also passed in the
-isolated single-destination and cross-Service fixtures. Concentrated acceptance
-remains a subsequent phase. The per-target configuration is the
-current additive implementation assumption for D5 and may be adjusted after
-user feedback.
+than querying the entry Service's metadata.
 
 Each endpoint is queried directly, outside the Registry/Directory chain.
 Metadata is shared across references to the same target. The listener exposes
@@ -224,11 +217,6 @@ is needed. Normal ServiceConfig wildcard binding now selects the matching
 inbound LDS resource even when its published `bind.ip` is a concrete address.
 Explicit non-wildcard binding continues to use that address.
 
-Two local bootstrap checks cover real V1 metadata, protocol/port filtering,
-synchronous/asynchronous calls, mTLS and online DENY/restore. A separate native
-cluster smoke covers Triple server streaming as well. These checks do not
-replace the concentrated acceptance matrix.
-
 ## Traffic integration
 
 Triple references from a native xDS registry install `XdsRouter` and
@@ -237,6 +225,13 @@ request metadata builder, including the actual method descriptor and Service
 FQDN:Service port authority. Socket connections still use EDS workload ports.
 Multiple explicit Services are selected uniformly before each Service's own
 route policy is evaluated; they do not share subset identities.
+
+xDS selects its route/cluster before StateRouter and ordinary Router filters.
+The Reference option `xds.router-combination` defaults to `strict`: another router
+changing the selected candidate set raises a routing conflict without retrying
+into another cluster. Explicit `restrict` permits narrowing that set, but never
+adding candidates or redistributing an empty subset's weight. This contract is
+scoped to native xDS References; other registries retain their normal routing.
 
 When ServiceDiscovery removes every provider, native xDS reports `UNAVAILABLE`.
 This also applies to a call whose fault delay ends after withdrawal. The normal
@@ -247,16 +242,19 @@ Virtual-host precedence and ordered path/header/fraction matching choose the
 route, then its configured weights choose the cluster independently of endpoint
 count or connectivity. An unavailable selected subset fails; its weight is not
 redirected to another subset. Locality selection is separate from endpoint policy
-within the selected cluster. Legacy `ROUND_ROBIN` uses endpoint weights;
-`LEAST_REQUEST` uniformly samples unique logical endpoints and prefers the one
+within the selected cluster. `ROUND_ROBIN` ignores endpoint weights;
+`LEAST_REQUEST` uniformly samples logical endpoints with replacement and prefers the one
 with fewer active attempts. Its choice_count defaults to 2, rejects values below
 2 and caps larger values at 10, following
 [gRFC A48](https://github.com/grpc/proposal/blob/master/A48-xds-least-request-lb-policy.md).
 Locality weights remain independent. Weighted least-request, active_request_bias
 and slow-start are not executed. Zero locality weights and unhealthy endpoints
-are excluded before priority selection. RR excludes zero endpoint weights;
-least-request ignores endpoint weights, including zero, in discovery and selection.
-EDS rejects sparse priorities and duplicate localities within one priority.
+are excluded before priority selection. RR and least-request ignore endpoint
+weights, including zero, in discovery and selection. This changes the initial
+xDS adapter's weighted RR behavior; use route or locality weights for those
+explicit weighting levels, rather than relying on RR endpoint weights.
+EDS rejects sparse priorities, duplicate localities within one priority and
+per-priority locality weight sums above the unsigned 32-bit maximum. A missing locality weight contributes one to this sum, matching the Dubbo picker. Primary endpoints require TCP and a numeric port. Each endpoint uses its primary address for metadata and business calls. Additional addresses stay in the accepted EDS message and do not create extra invokers.
 Each Reference tracks priority children and transport state independently.
 Native Triple connections publish nonblocking snapshots and repeated,
 independently cancellable state notifications. READY requires the HTTP/2 preface.
@@ -265,6 +263,14 @@ allows immediate fallback. READY/IDLE recovery restores promotion and the next
 CONNECTING grace; reconnecting after an explicit failure does not restart it.
 If every remaining priority is connecting, calls keep waiting within their
 original deadline. Health and zero-weight eligibility are evaluated first.
+Replacing all transports in a priority starts a fresh grace period for the new
+group. Removing an endpoint releases its priority listener on publication,
+including when no later call reaches the picker.
+
+CDS also accepts typed `round_robin`, `least_request`, `ring_hash` and
+`wrr_locality` policy composition. Policy lists select the first supported type;
+malformed supported configurations and lists with no supported type are rejected.
+The locality wrapper and endpoint policy retain separate weighting semantics.
 
 A bounded executor buffers unary and streaming calls before dispatch. Waiting
 consumes the existing call budget without acquiring endpoint-active or
@@ -277,6 +283,8 @@ metadata reads use the same readiness gate before admission. Native reconnect
 uses bounded exponential backoff with jitter; other transports retain their
 existing constructor behavior. HTTP/3 readiness is outside this integration's
 HTTP/2 acceptance scope.
+
+IPv6 primary address keys use a compressed literal and preserve explicit interface scopes. Equivalent spellings therefore collide within a ring. Deployments using expanded IPv6 literals may see key placement change on upgrade.
 
 Legacy `RING_HASH` uses one weighted XXH64 ring across all localities in the
 selected priority. Each address weight is locality weight times endpoint weight;
@@ -336,6 +344,11 @@ not yet sent its first message. Expiry cancels transport immediately; terminal
 observer delivery is serialized with messages and may wait for a blocked user
 callback. Explicit Future cancellation propagates through deadline calls' filter
 wrappers to the Triple stream. An expired call is rejected before dispatch.
+When `actives` limits concurrent consumer calls, waiting for a slot consumes
+the same remaining call budget. A shorter positive method wait limit still
+applies. Cancelling a queued attempt wakes the waiter without releasing the
+slot held by the running request.
+
 Unary retry follows gRFC A44: route policy overrides virtual-host policy;
 `cancelled`, `deadline-exceeded`, `internal`, `resource-exhausted` and `unavailable`
 are supported, with at most five total attempts, exponential jittered backoff
@@ -359,9 +372,7 @@ Reference's calls on the shared connection.
 Per-try timeout, hedging, HTTP retry conditions and proxy host-selection
 predicates are ignored according to the gRPC baseline. Deprecated
 `max_grpc_timeout` and route `Decorator` are accepted without adding proxy
-execution semantics. Compatibility with complete, actual Istio RDS output still
-requires the later cluster acceptance suite. Fault, supported LB and priority waiting are integrated as described below. The plan
-records remaining capabilities and semantic differences.
+execution semantics. Fault, supported LB and priority waiting are described below.
 
 ## Protocol scope and current support
 
@@ -384,52 +395,32 @@ Applications using binary business or metadata calls must include
 `dubbo-rpc-dubbo` through their normal Dubbo distribution or explicit dependency;
 it is a test-only dependency of this optional module.
 
-| Capability | Istio capture | Native behavior / recorded evidence | Remaining scope |
-| --- | --- | --- | --- |
-| Bootstrap, UDS, shared ADS | grpc-agent bootstrap and native probes | Native SDK-to-agent ADS and HTTP/2 reconnect passed; native consumer agent container restart retains the JVM/References and accepts a fresh route, with one agent restart and zero app restarts; a second FrameworkModel/Registry created after agent bootstrap rewrite shares one runtime, executes Triple/Binary calls and releases without disrupting original References; native agent-to-Istiod connection loss retains accepted routes during BACKOFF and accepts a fresh route after upstream recovery, with one runtime and unchanged processes; native provider-agent restart preserves dispatched async unary/server streams and actual IDL client-stream/bidi calls; existing input writers continue messages and half-close, four admissions stay held until successful completion and return to zero, the application container/JVM stays unchanged, and the restarted agent accepts fresh inbound DENY/recovery for ordinary and input-stream RPCs | Other in-flight disruptions and concentrated recovery/load acceptance |
-| App discovery, MetadataService V1 | CDS/EDS and Service/workload ports | Fixed endpoint reads; interface/protocol/port filtering, TTL and isolation; native all-EDS withdrawal keeps dispatched async unary/server streams and actual IDL client-stream/bidi calls alive; existing input writers send a second message and half-close after withdrawal with four admissions retained, then each call finishes once and releases admission; new input streams fail UNAVAILABLE without dispatch, and both input forms plus ordinary business recover without restart | Per-target metadata config, local cross-Service SAN isolation and native cross-Service route/metadata-caller authorization/port-withdrawal recovery light checks passed; actual same-CA wrong-ServiceAccount destination SAN rejection and correct-identity recovery on separate business/metadata ports pass with retained EDS and metadata-driven isolation; native Entry A→B routing with different SA/metadata application/group also passes actual B SAN rejection, selective Triple isolation while binary A continues, and correct-identity recovery; other resource/in-flight and concentrated cross-Service boundaries remain |
-| Binary discovery | Dual Service TCP CDS/EDS captured separately | Dual-protocol real RPC and TLS refusal checks; native Triple-subset metadata isolation, endpoint withdrawal and Service deletion/recreation passed; native empty binary discovery reports UNAVAILABLE through ordinary Cluster policy | Native in-flight and mixed-load acceptance |
-| mTLS, SAN, certificate files | ISTIO_MUTUAL/SPIFFE fields | TLS/rotation local checks; native valid/wrong-SA, no-client-cert, test-only SAN mismatch and plaintext negatives passed; isolated native client/server leaf renewal advances SDK epochs and new TLSv1.3/h2 sessions consume both renewed certificates without process/Pod restart; native SDK A/A+B/B test-root rollover with actual Istio xDS advances both epochs 0→1→2→3 and uses new h2 sessions for every phase; four actual async unary/server/client/bidi RPCs admitted under A remain active through overlap, B identity migration and retirement of A, accept continued input/half-close under B-only trust, and complete once without cancellation within the unchanged budget, releasing four admissions to zero; real local mTLS and established Triple connections reject retired-root peers; native pinned A-credential business/MetadataService calls succeed under A+B, then receive PERMISSION_DENIED on the same ready TLSv1.3/h2 channel under B-only trust, with no business dispatch and normal B Reference recovery; actual isolated Istiod signing-CA A/A+B/B-identity/B-only phases also pass with both SDK epochs 0→1→2→3, new TLSv1.3/h2 business sessions, authenticated fresh metadata reads and no process/Pod restart, 38 native records and cleanup of all 28 owned resources; actual Istio destination SAN rules reject a different SA server leaf under the same mesh CA at business/metadata ports while PKIX-only test controls succeed, metadata isolates the still-healthy endpoint, and correct-identity restoration recovers normal References without restart (33 native records, 10 owned resources cleaned); Entry A→B with distinct SAs/metadata applications also rejects A credentials at B while preserving A binary metadata/calls, and restores the original Triple Reference (33 cross-Service records, 15 resources cleaned); four actual async unary/server/client/bidi calls admitted under A also span the real Istiod CA overlap, B identity migration and B-only trust, continue input/half-close, complete once inside explicitly declared 20-minute test budgets and release four admissions to zero (77 native records, 28 resources cleaned) | Subsequent concentrated CA/cross-Service/lifecycle acceptance |
-| ALLOW/DENY RBAC | Inbound grpcgen LDS | Native HTTP/2 entry protects business and MetadataService; native DENY/recovery and wrong-SA direct business/metadata checks passed; native business-only DENY rejects new sync/async/server-stream and actual IDL client-stream/bidi RPCs before dispatch; previously authorized async unary/server/client/bidi streams continue, input streams accept a second message and half-close, each call finishes once and releases admission, then all forms recover without restart; request cancellation is isolated across mixed POJO/IDL streams | Other in-flight lifecycle combinations and concentrated security acceptance |
-| JWT/CUSTOM | grpcgen gap documented | No complete JWT/CUSTOM integration | Next implementation round (D4) |
-| Routes, subsets, wire headers | Real RDS samples | Ordered routing, weighted clusters, POJO/IDL wire checks | Cross-Service acceptance |
-| Timeout, cancel, unary retry | RDS baseline fields | Original budget, transport cleanup, replay and ownership checks; native budget/retry/cancel light checks passed | Mixed load and cluster updates |
-| Fault delay/abort | LDS/RDS extension capture | Unary and three streaming forms locally; native sync/async/server-stream abort and delay/budget checks passed | Mixed load and remaining stream forms in cluster |
-| max_requests | CDS threshold=2 | Shared admission/release; native saturation, one local drop without retry, completion and recovery passed | Remaining lifecycle/load acceptance |
-| Diagnostics | Runtime-local snapshots and counts | Shared cluster/EDS attempt and drop totals, per-instance metadata status/cause types, lazy certificate validity/refresh state; local regression and public API/artifact checks passed | Subsequent native-load acceptance; latest diagnostic bundle not deployed to retained echo Pods |
-| EDS drop | Absent from current native captures | Ordered per-attempt drop gate, cumulative totals and LRS categories implemented; synthetic EDS real-RPC/NACK checks recorded in the plan | Native control-plane capability evidence and empty Directory boundaries |
-| LRS | No lrs_server in current native CDS captures | SELF negotiation, per-origin locality intervals, filters, streaming gauges, uncategorized circuit drops and EDS categories; real ADS/LRS and Triple fixtures | Native control-plane enablement and concentrated load acceptance; no endpoint/ORCA metric support |
-| ROUND_ROBIN, LEAST_REQUEST | Actual CDS policies | Weighted RR / unweighted A48 least-request; local real RPC/lifecycle checks, native RR route/priority batches | Native LEAST_REQUEST execution and concentrated policy/load combinations |
-| RING_HASH | CDS minimum=1024 and `x-user` RDS | A42 hash/ring and stable attempts; native header-key stability and MAGLEV last-good retention passed | Membership changes and concentrated load |
-| MAGLEV | CDS tableSize=65537 | Explicit NACK, last-good retained (D6) | Deliberately unsupported this round |
-| Priority/locality | Native EDS 0/1/2 from explicit Triple/metadata port failoverPriority; ordinary binary EDS remains priority=0 | Synthetic EDS plus real transport/RPC failover and waiting; deterministic delayed-notification/selection races fixed with failing-before regressions and a passing 56-check mixed local batch; native three-provider listener faults select P1 then P2 while all three EDS members and fresh per-instance metadata remain, restored listeners preempt to P0, and owned Service member withdrawal/return selects P1/P0 with the same consumer JVM/References/runtime | Concentrated failover timing/load and additional policy/lifecycle combinations |
-| Outlier detection | Configured but absent from captured grpcgen CDS | No outlier execution claim | Control-plane/product decision |
-| Per-try timeout, hedging, proxy-only retry | Baseline fields accepted where applicable | Ignored according to the selected gRPC semantics | Separate scope decision if required |
-| Revision / interface-application mapping | Not used | Explicit Services and direct MetadataService | Deliberately excluded this round |
+| Capability | Documented behavior and boundary |
+| --- | --- |
+| Bootstrap and ADS | grpc-agent bootstrap, local UDS and shared v3 SotW LDS/RDS/CDS/EDS runtime; reconnect and last-good resources |
+| Application discovery | Explicit Service FQDN + Service port + protocol; per-endpoint MetadataService V1, protocol/workload-port filtering, TTL and isolation |
+| Binary Dubbo | Discovery only through the normal Dubbo Directory/Cluster/LB; a TLS-required xDS cluster is rejected without plaintext fallback |
+| Triple security | Client/server mTLS, PKIX/SAN, file-provider rotation, retained-connection revalidation and inbound ALLOW/DENY RBAC for business and metadata |
+| Routing | Virtual hosts, ordered wire path/header matching, weighted clusters/subsets and destination-specific metadata context |
+| Deadlines and retry | One call budget, transport cancellation and bounded unary retry; no streaming replay |
+| Fault | Pre-dispatch delay/abort; delay consumes the original budget and a local abort sends no upstream call |
+| Admission and EDS drop | Shared max_requests and ordered per-attempt drop policy; local drops do not trigger upstream retries |
+| Load reporting | SELF LRS, locality intervals, stream gauges and drop categories; requires control-plane enablement, with no endpoint/ORCA metrics |
+| Load balancing | ROUND_ROBIN, LEAST_REQUEST, RING_HASH and priority/locality selection within the field semantics described above |
+| MAGLEV | Explicit NACK with the last valid configuration retained; no silent replacement policy |
+| Diagnostics | Resource/graph state, metadata status and cause types, load counts and certificate-provider validity; no credential or payload dumps |
+| JWT/CUSTOM and outlier detection | Not part of the declared end-to-end Istio support contract in this guide |
+| Per-try timeout, hedging and proxy-only retry | Ignored where accepted by the selected gRPC baseline; no proxy execution semantics |
+| Revision / interface-application mapping | Excluded; configure explicit Services and use direct MetadataService lookup |
 
-These entries distinguish control-plane generation, SDK execution and local
-verification. Capturing a resource does not establish native Kubernetes business
-acceptance. Sources, commands and failures are recorded in the implementation plan.
+SDK support requires the corresponding resources to be generated by the control
+plane. A captured resource or successful ACK alone does not prove usable business
+endpoints. See the [operations guide](OPERATIONS.md) for diagnosis and the
+[test environment guide](../dubbo-test/xds/istio/README.md) for reproducible checks.
 
-## Light verification
+<a id="light-verification"></a>
 
-The current-source reactor regression on 2026-10-12 passed 277 checks in one
-command: all 37 xDS test classes (202 checks) and 18 selected core test classes
-(75 checks), with no failures, errors or skips. XML reports and the actual test
-classpath were checked against the source inventory; the relevant core modules
-were loaded from the reactor's `target/classes`. A separate ordinary registry
-factory/cache cleanup follow-up passed four checks. These results cover the
-local xDS suite and selected changed-core behavior, not the whole project's
-test suite, release process or concentrated Kubernetes acceptance. Commands and
-the verification manifest are recorded in the implementation plan below.
-
-The module's public API Javadoc jar also builds with errors treated as failures
-(offline, without external API links). Its generated pages include the current
-certificate status and metadata-cause inspection APIs. Source-header checks using
-the repository's `.licenserc.yaml` passed for the xDS/native sources and the
-whole checkout. Maven's `licenseCheck` profile resolved 107 dependency metadata
-entries, or 82 with compile/runtime scope only, without an unknown license name;
-the runtime report excludes test-only crypto/JUnit/Mockito/Hamcrest dependencies.
+## Reproducible verification
 These are build/header/metadata results, not completion of the full release workflow.
 
 From the main checkout:
@@ -501,58 +492,44 @@ mvn -pl dubbo-xds org.apache.dubbo:dubbo-maven-plugin:3.3.7-SNAPSHOT:compile \
 Copy the five generated Java files under `org/apache/dubbo/xds/fixture` into
 `dubbo-xds/src/test/java`, preserve the ASF license headers, and normalize imports/formatting.
 
-The previous native-module verification covered 117 unique cases in 24 classes
-across two runs (2026-10-11 16:43/16:45). The main run passed 116 cases and had one
-mock still targeting the old watch signature; after updating it, all 10 related
-watch/client/shared-transport checks passed. It is not a single green 117-case
-command. This includes six real least-request/lifecycle scenarios, 17 fault
-execution checks, IDL client streaming and LDS/RDS NACK checks. The related core
-regressions retain their earlier 62-case evidence; this batch changed no core
-module code. The implementation plan records commands and
-the failure/fix history. These checks are not a substitute for the later
-concentrated Istio acceptance suite. The Linux agent-only control-plane probe
-and reference environment are documented in
-[the cluster test assets](../dubbo-test/xds/istio/README.md).
-
-The priority/EDS batch passed 26 checks in five classes (2026-10-11
-17:01), including four real Triple scenarios for health/weight changes, listener
-loss and recovery, preserving an active fallback call, and EDS NACK retaining
-the last usable snapshot. These overlap the previous suite. That batch used short
-heartbeat/reconnect intervals. The transport follow-up passed 43 native checks
-and seven related core checks in separate runs (17:09–17:13), including default
-heartbeat recovery and a real TCP listener that never sends HTTP/2 settings.
-Priority state selection, cancellable call waiting and asynchronous initial
-connections have passed related local checks. The follow-up covers 53 native
-checks and 38 core checks across separate runs, reconstructed after fixing the
-direct-transport security fixture and cancellation propagation. The 52-check
-native main run had one failure; the final 10-check targeted run passed, including
-security, waiting, shared-connection destruction and cancellation. Overlapping
-checks are counted once; this is not one all-green 91-check invocation or a full
-module regression. Evidence is recorded in the plan. Concentrated native
-Kubernetes acceptance remains pending.
-
-The hash follow-up captured real RING_HASH and MAGLEV resources. Local hash,
-wire routing, NACK and priority checks cover 51 unique cases across separate
-runs. The 51-case main rerun passed 50 and had one intermittent priority timing
-failure; its standalone rerun and the final 10-case hash/priority combination
-passed. This is not one green 51-case command. An exact test-only POJO allowlist
-removed a serialization fixture order dependency while preserving production
-STRICT checks. The priority timing issue was retained for follow-up; the later deterministic fixes and mixed rerun are recorded below.
-The related reactor build passed. Native Kubernetes business acceptance remains
-pending.
-
-The dependency-alignment follow-up covers 60 related checks across separate
-runs, including bootstrap/client, mTLS/RBAC, actual Istio samples, hash RPCs,
-dual-protocol metadata and LB diagnostics. The main 51-case command had one
-refresh-fixture failure; final targeted runs passed after preserving the
-original fixture port and publishing subscription diagnostics at creation.
-The related reactor install passed (2026-10-11 18:26). Full native-cluster
-acceptance remained pending at that batch; later native evidence and priority follow-up are recorded in the current matrix and plan.
+The Linux agent-only control-plane probes and native business fixtures are
+documented in [the test environment guide](../dubbo-test/xds/istio/README.md).
 
 `XdsServiceDiscovery.inspectTargets()` reports discovered/available counts,
 graph readiness and the latest error category without returning credentials or
 metadata payloads. ADS connection state and resource metadata are available
 from `XdsClient` for further diagnostics.
+
+For Triple, the graph subscribes to the clusters of the VirtualHost selected by
+the Service authority, using the same domain ranking and port handling as the
+request router. A replacement route waits for its RDS, CDS and EDS results.
+While it waits, the published route still observes live cluster removals, empty
+endpoint sets and security changes. A named rejection without a previous value
+resolves that branch as unavailable. A weighted call selecting it fails without
+another draw. A rejected update to an accepted resource keeps its last valid
+value. Fixed metadata discovery continues to use its own Service cluster.
+
+In the `getXdsConfig` targets page, compare `candidateGeneration` and
+`routeGeneration` within the same target. `waitingFor` identifies the first
+unresolved dependency type. A published route can remain ready while its
+replacement waits. These local generations are independent of ADS versions.
+
+Bootstrap servers have ordered priority within this client. After a stream that received a response closes, Dubbo retries its server. A connection failure before the first response enables fallback when a watched resource is still missing. An accepted value or a confirmed absence satisfies that watch. The next server receives all subscriptions. Higher-priority servers continue to receive subscription changes and can regain ownership on their first watched response. A switch starts with fresh wire versions and nonces. Each cached resource keeps its effective version and CDS reporting origin until updated or removed.
+
+The selected ADS stream reads one response at a time. Each recovering higher-priority stream can read one response to establish readiness. The client sends the ACK or
+NACK after protocol validation, then waits for watcher dispatch and for discovery
+to dequeue the resulting snapshots before requesting another response. A slow
+watcher can therefore delay other targets on that client. Watchers must return
+promptly and must never wait for a later ADS update. Metadata RPC completion is
+independent of this window.
+
+The `getXdsConfig` summary includes `adsFlowControl`. Check `pendingResponses`,
+`pendingResponseBytes` and `pendingMillis` for an outstanding update. The byte
+counts use serialized protobuf sizes, including each resource's Any envelope,
+and do not estimate JVM heap or transport buffering. `receivedResponses`,
+`maxResponseBytes`, `maxResourceBytes` and `maxProcessingMillis` cover the
+shared session. `pendingDiscoveryUpdates` counts queued graph updates for the
+selected discovery only.
 
 `XdsClient.ResourceMetadata.getStatus()` distinguishes `REQUESTED`, `ACKED`,
 `ABSENT`, `NACKED_WITH_LAST_GOOD` and `NACKED_WITHOUT_RESOURCE`. Version and
@@ -561,8 +538,10 @@ latest response. Unsupported LB diagnostics report the policy enum, including
 MAGLEV, without dumping resource payloads. An ACK describes ADS acceptance;
 a Reference can still be locally unavailable because its metadata, TLS or
 Directory is not ready. Consult `inspectTargets()` alongside ADS metadata.
-The current rejection is response-wide for its resource type. It is not a
-historical rejection counter or a per-RPC diagnostic.
+The wire NACK applies to the response, while valid resources in that response
+can still advance independently. Rejected resources retain their last valid
+state according to the resource contract. Inspect each resource's accepted and
+rejected versions; a response NACK does not mean every resource was rolled back.
 
 `grpc-xds` follows the dependency BOM's `grpc.version`, matching the core,
 API, transport and other gRPC artifacts at 1.81.0. The chosen gRFC behavior and
@@ -603,6 +582,28 @@ Binary Dubbo remains discovery-only. The sampling follows
 [gRPC A27](https://github.com/grpc/proposal/blob/master/A27-xds-global-load-balancing.md);
 no native Istio-generated EDS drop or LRS execution is claimed from the current captures.
 
+## Passive endpoint ejection
+
+When CDS supplies `outlier_detection`, the SDK executes A50 success-rate and
+failure-percentage detection. State is isolated by Reference, target, cluster,
+priority and logical socket. Only actual attempt outcomes count; fault aborts,
+local admission/EDS drops and stream establishment or individual messages do not.
+Streaming contributes one terminal outcome. Metadata discovery does not feed a
+business load balancer's detector.
+
+Ejection removes a socket from picks temporarily without deleting its discovery
+metadata or closing its reusable connection. Interval, volume, minimum-host,
+enforcement, maximum-ejection and recovery settings control execution. Accepted
+disable/re-enable and endpoint remove/re-add create a new accounting generation;
+late outcomes from old calls cannot contaminate it, even between maintenance ticks.
+Label/weight-only changes retain the same logical endpoint's accounting.
+
+The supported algorithms do not implement Envoy consecutive-failure counters or
+all of its outlier extensions. Istio 1.31.1 grpcgen does not generate the required
+CDS fields in the standard configuration used here. Setting DestinationRule
+outlier options alone therefore does not establish SDK ejection: inspect actual
+accepted CDS and use a compatible control-plane generator.
+
 ## Load reporting
 
 Accepted CDS `lrs_server: { self: {} }` enables native LRS automatically. Other LRS
@@ -611,8 +612,10 @@ absent `lrs_server` opens no LRS stream. Each needed bootstrap server has its ow
 LRS control channel and shares the ADS protocol executor; it adds no ADS stream.
 The initial request preserves the bootstrap Node and advertises
 `envoy.lrs.supports_send_all_clusters`. The server controls cluster filters,
-`send_all_clusters` and report intervals. A zero interval pauses reporting; invalid
-intervals end the LRS stream and trigger an independent reconnect with backoff.
+`send_all_clusters` and report intervals. A zero interval pauses reporting until
+a positive interval arrives. Dubbo limits positive intervals below 10 ms to
+10 ms (`RATE_LIMITED`). Missing, negative, malformed or overflowing intervals
+end the LRS stream and trigger independent reconnection with backoff.
 LRS failure does not restart ADS or stop native business calls.
 
 Reports distinguish the CDS origin, cluster name and EDS service name. Resource
@@ -629,11 +632,12 @@ Preparing a report does not clear its window. Backpressure postpones collection;
 synchronous send failure leaves counts pending. Committing the local gRPC handoff
 advances only captured checkpoints, preserving events that arrive during the send.
 LRS has no report ACK, so this is best-effort delivery, not remote exactly-once
-delivery. Filtered-out clusters retain their pending windows. Retired clusters and
-control-plane origins remain until pending counts and in-flight attempts drain;
-unlike cumulative diagnostic history, pending reports have no 128-entry eviction.
-Disabling LRS stops accounting for new snapshots but retains old unsent results,
-including retries to an unavailable LRS service, until reporting or runtime close.
+delivery. Filtered-out subscribed clusters retain their pending windows. Disabling
+LRS stops accounting for new snapshots. Each shared runtime retains up to 1,024
+unsent windows from retired origins, clusters or service names with no in-flight
+attempts. At capacity, it evicts the oldest idle retired window and records its
+unreported deltas. Active streams and current subscriptions are exempt. This
+window count does not bound the number of localities or categories in a window.
 The shared runtime closes streams/channels and releases all reporting state.
 
 `XdsServiceDiscovery.inspectLoadReporting()` exposes immutable status entries keyed
@@ -675,11 +679,9 @@ The sample contains fault delay/abort, LEAST_REQUEST and max_requests=2; the
 configured outlierDetection was absent from its CDS. Baseline RDS accepts Istio
 provenance metadata and the Envoy attempt-count option (ignored by gRPC xDS).
 The parser accepts fault overrides and retains them for the invocation gate;
-the fixture test retains the captured fault configuration. Parser/fixture checks
-and local real-RPC fault execution have passed. The captured LEAST_REQUEST policy
-is now accepted and the SDK executes it with local real-RPC evidence. This resource
-capture is not a native cluster business-RPC
-acceptance.
+the fixture test retains the captured fault configuration. These are parser and
+invocation fixtures; resource capture alone does not establish native business
+execution.
 
 ## Client certificate lifecycle
 
@@ -720,18 +722,7 @@ checked, and appended configured roots or self-signed CA roots are excluded from
 extra identity issuers. Unrelated workload certificates are rejected. The
 TrustManager still uses only the configured root file and xDS SAN constraints;
 a retired root left in an identity file never restores trust. This also avoids
-the JDK PKCS12 `Certificate chain is not valid` failure. Intermediate/duplicate/
-dual-root and retired-root-tail real mTLS regressions pass, including wrong SAN,
-wrong root and unrelated workload negatives. The corrected native bundle also
-passed all four actual Istiod signing-CA phases with normal Dubbo TLS, business
-and authenticated metadata calls: both SDK epochs advanced 0→1→2→3 with new
-TLSv1.3/h2 channels, unchanged JVMs/agents/Pod UIDs, 38 recorded checks and all
-28 owned resources removed. A separate native batch also proves four admitted RPC forms across all actual
-Istiod CA transitions, with original input writers continuing under B-only trust,
-one terminal per call and four admissions released to zero. That test explicitly
-uses fixed 20-minute fixture budgets before call creation; ordinary fixtures keep
-180 seconds and production timeouts remain unchanged. Concentrated load
-acceptance remains separate.
+the JDK PKCS12 `Certificate chain is not valid` failure.
 
 The shared runtime notifies discovery owners after a valid rotation. Endpoint
 snapshots carry an immutable certificate generation; discovery refreshes
@@ -786,9 +777,8 @@ A malformed update retains the last accepted policy; a valid deletion does not.
 `XdsFaultPolicy` and `XdsFaultFilters` implement configuration validation,
 independent delay/abort decisions, header percentage caps, gRPC status mapping,
 ordered filter instances, most-specific overrides and a process-wide active-fault
-permit. Nine configuration/decision checks passed in the last verified baseline,
-including the real captured Istio RDS. Outbound LDS validates filter instance names,
-mandatory types and terminal router order.
+permit. Outbound LDS validates filter instance names, mandatory types and
+terminal router order.
 
 `XdsFaultExecutor` runs after route selection and before endpoint selection,
 admission and upstream retry. A local abort sends no upstream RPC and is never
@@ -800,34 +790,28 @@ a different instance. Its route/HCM deadline applies even when no fault action i
 active.
 
 `XdsDeferredStream` exposes cancellation and flow control during delay, calls
-`beforeStart` once, and buffers at most 128 operations per pending stream. This
-is an operation limit, not a byte limit. Overflow returns RESOURCE_EXHAUSTED;
-cancelled or expired waiting calls send no messages. Unary, server/client and
+`beforeStart` once, and buffers at most 128 operations per pending stream.
+Encoded buffers and transport copies share byte budgets of 4 MiB per call,
+16 MiB per Reference and 64 MiB per process. Allocation is admitted before
+encoding; temporary wrapper argument buffers consume the same budget.
+Overflow returns RESOURCE_EXHAUSTED, including when a serializer wraps the
+buffer's failure; a swallowed write failure cannot publish a partial message.
+Cancelled or expired waiting calls send no messages. Unary, server/client and
 bidirectional streaming retain the existing transport lifecycle after dispatch.
 An OK abort completes server/bidirectional streams without messages; unary and
 client-streaming calls fail INTERNAL because their required response is missing.
 
-Each fault executor permits at most 1024 registered calls and uses bounded workers.
+Fault/readiness/retry execution shares at most 128 admitted calls per Reference
+and 1024 per process, with four process workers and at most two active workers
+per Reference. Waiting work is scheduled fairly across References.
 Deadline timers release waiting resources immediately and dispatch terminal
 notifications to workers, so user callbacks do not run on the deadline timer.
 A terminal observer notification waits for `beforeStart` to finish; destruction
 still cancels resources while that callback is blocked. The process-wide active
 fault permit remains held through terminal delivery and is released exactly once.
-These bounds do not establish a process-wide pending-byte limit; queue saturation,
-mixed concurrency and full resource recovery remain part of M6 acceptance.
-
-
-The 2026-10-11 priority follow-up fixes deterministic state-publication races:
-priority aggregation reads live connectivity while notifications catch up, and
-an empty READY candidate group is reconciled before failing or selecting a lower
-priority. Two controlled-clock regressions failed before this change. Real socket
-fixtures now keep negotiation separate from short RPC deadlines and control the
-exact physical business channel; transport failure before deadline remains
-UNAVAILABLE with no dispatch/admission. Seven state-machine and eight real
-transport checks passed together. A historical mixed batch exposed a fixture
-peer-accept timeout; the fixed physical-channel diagnostic combination passed
-11 checks. The final mixed rerun passed all 56 checks in ten classes (23:29:15), and the optional native app package passed (23:29:46). The preceding 15/11-check runs overlap with this batch and are not additional unique checks. Production grace and RPC
-budgets retain their existing values. Multi-priority native cluster and membership
-changes were pending at that batch; the later 2026-10-12 native 42-record listener
-fault/recovery and membership batch passed as recorded in the current matrix.
-Concentrated timing/load and additional combinations remain pending.
+Pending operations retain immutable encoded bytes. Reusing them across gates
+does not charge the same allocation twice. A codec must support bounded streaming
+encoding; deferred POJO wrappers currently require hessian2, while protobuf
+requests use a pre-admitted encoding buffer. Opaque byte-array-only codecs are
+rejected before whole-message allocation. These limits bound SDK-owned encoded
+storage, not arbitrary application object graphs or allocations inside custom codecs.

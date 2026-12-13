@@ -82,7 +82,9 @@ public final class XdsEndpoint {
             if (policy.isTls() && !"tri".equals(getTarget().getProtocol())) {
                 throw new IllegalStateException("Native xDS TLS requires Triple; binary Dubbo supports discovery only");
             }
-            certificate = security.certificate(policy);
+            // Metadata decoration precedes its RPC budget: never wait for the provider's first IO.
+            // A failed load leaves the cache empty so metadata retry/certificate watch can recover.
+            certificate = security.currentCertificate(policy);
         }
         certificate.checkValidity();
         return certificate;

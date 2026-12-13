@@ -18,4 +18,22 @@ package org.apache.dubbo.remoting.http12.h2;
 
 import org.apache.dubbo.remoting.http12.HttpInputMessage;
 
-public interface Http2InputMessage extends HttpInputMessage, Http2StreamFrame {}
+public interface Http2InputMessage extends HttpInputMessage, Http2StreamFrame {
+
+    /**
+     * Immutable DATA payload length captured on receipt, excluding padding; -1 if unknown.
+     * This is not the body's remaining readable length and must not be inferred from available().
+     */
+    default int getDataLength() {
+        return -1;
+    }
+
+    /**
+     * Immutable initial HTTP/2 flow-controlled byte count, including padding; -1 if unknown.
+     * This evidence does not imply that these bytes still need to be consumed: the transport
+     * may already have returned them automatically.
+     */
+    default int getFlowControlledBytes() {
+        return -1;
+    }
+}

@@ -34,7 +34,12 @@ import static org.junit.jupiter.api.Assertions.*;
 class TypeSchemaUtilsTest {
 
     enum TestEnum {
-        VALUE1,
+        VALUE1 {
+            @Override
+            public String toString() {
+                return "Display label";
+            }
+        },
         VALUE2,
         VALUE3
     }
@@ -78,15 +83,11 @@ class TypeSchemaUtilsTest {
     }
 
     @Test
-    void testResolveEnumTypes() {
+    void testResolveEnumTypesWithCustomDisplayValue() {
         TypeSchemaUtils.TypeSchemaInfo enumSchema =
                 TypeSchemaUtils.resolveTypeSchema(TestEnum.class, TestEnum.class, "test enum");
         assertEquals(JsonSchemaType.STRING_SCHEMA.getJsonSchemaType(), enumSchema.getType());
-        assertNotNull(enumSchema.getEnumValues());
-        assertEquals(3, enumSchema.getEnumValues().size());
-        assertTrue(enumSchema.getEnumValues().contains("VALUE1"));
-        assertTrue(enumSchema.getEnumValues().contains("VALUE2"));
-        assertTrue(enumSchema.getEnumValues().contains("VALUE3"));
+        assertEquals(List.of("VALUE1", "VALUE2", "VALUE3"), enumSchema.getEnumValues());
     }
 
     @Test

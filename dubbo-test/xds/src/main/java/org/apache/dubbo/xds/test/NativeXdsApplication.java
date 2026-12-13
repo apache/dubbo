@@ -25,6 +25,11 @@ import org.apache.dubbo.config.ReferenceConfig;
 import org.apache.dubbo.config.RegistryConfig;
 import org.apache.dubbo.config.ServiceConfig;
 import org.apache.dubbo.config.bootstrap.DubboBootstrap;
+import org.apache.dubbo.metrics.collector.MetricsCollector;
+import org.apache.dubbo.metrics.model.sample.GaugeMetricSample;
+import org.apache.dubbo.metrics.model.sample.MetricSample;
+import org.apache.dubbo.qos.api.BaseCommand;
+import org.apache.dubbo.qos.api.CommandContext;
 import org.apache.dubbo.registry.Registry;
 import org.apache.dubbo.registry.client.ServiceDiscoveryRegistry;
 import org.apache.dubbo.registry.client.ServiceInstance;
@@ -141,6 +146,7 @@ public final class NativeXdsApplication {
     private static MetricsConfig metrics() {
         MetricsConfig metrics = new MetricsConfig();
         metrics.setExportMetricsService(false);
+        metrics.setEnableRegistry(true);
         return metrics;
     }
 
@@ -448,6 +454,13 @@ public final class NativeXdsApplication {
                 if (cluster == null) continue;
                 Map<String, Object> policy = new LinkedHashMap<>();
                 policy.put("lb_policy", cluster.getLbPolicy().name());
+                policy.put(
+                        "lrs_server",
+                        cluster.hasLrsServer()
+                                ? cluster.getLrsServer()
+                                        .getConfigSourceSpecifierCase()
+                                        .name()
+                                : "ABSENT");
                 policy.put("max_requests", XdsCircuitBreaker.limit(cluster));
                 policy.put("active_requests", XdsCircuitBreaker.active(bootstrap.getFingerprint(), cluster));
                 policy.put("tls", tlsDescription(TlsPolicy.client(cluster, bootstrap)));
@@ -609,6 +622,41 @@ public final class NativeXdsApplication {
             });
         }
         result.put("targets", targets);
+        result.putAll(pullDiagnostics(application));
+        return result;
+    }
+
+    /** Pull existing QoS and metric views without loading bootstrap or acquiring an ADS runtime. */
+    static Map<String, Object> pullDiagnostics(ApplicationModel application) {
+        Map<String, Object> result = new LinkedHashMap<>();
+        BaseCommand qos = application
+                .getFrameworkModel()
+                .getExtensionLoader(BaseCommand.class)
+                .getExtension("getXdsConfig");
+        CommandContext qosContext = new CommandContext("getXdsConfig");
+        String qosReport = qos.execute(qosContext, new String[] {"--app", application.getInternalId(), "0", "summary"});
+        result.put("qos_http_code", qosContext.getHttpCode());
+        if (qosReport.startsWith("{")) result.put("qos_xds", JSON.parseObject(qosReport));
+        else result.put("qos_xds_error", qosReport);
+        MetricsCollector<?> collector =
+                application.getExtensionLoader(MetricsCollector.class).getExtension("xds");
+        Map<String, Object> gauges = new LinkedHashMap<>();
+        for (MetricSample sample : collector.collect()) {
+            if (!(sample instanceof GaugeMetricSample)) {
+                throw new IllegalStateException("xDS collector returned a non-gauge sample");
+            }
+            Map<String, Object> gauge = new LinkedHashMap<>();
+            gauge.put("tags", sample.getTags());
+            gauge.put("value", ((GaugeMetricSample<?>) sample).applyAsDouble());
+            String key = sample.getName();
+            String status = sample.getTags().get("status");
+            if (status != null) key += ":" + status;
+            if (gauges.put(key, gauge) != null) {
+                throw new IllegalStateException("Duplicate xDS metric series");
+            }
+        }
+        result.put("xds_metrics_enabled", collector.isCollectEnabled());
+        result.put("xds_metrics", gauges);
         return result;
     }
 

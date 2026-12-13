@@ -28,22 +28,28 @@ import org.apache.dubbo.remoting.http12.HttpResponse;
 import org.apache.dubbo.remoting.http12.HttpResult;
 import org.apache.dubbo.remoting.http12.HttpStatus;
 import org.apache.dubbo.remoting.http12.exception.HttpResultPayloadException;
+import org.apache.dubbo.remoting.http12.exception.HttpStatusException;
+import org.apache.dubbo.remoting.http12.exception.UnsupportedMediaTypeException;
 import org.apache.dubbo.remoting.http12.message.MediaType;
 import org.apache.dubbo.remoting.http12.message.codec.CodecUtils;
 import org.apache.dubbo.rpc.model.FrameworkModel;
+import org.apache.dubbo.rpc.protocol.tri.TripleCodec;
 import org.apache.dubbo.rpc.protocol.tri.TripleConstants;
+import org.apache.dubbo.rpc.protocol.tri.TripleContentType;
 import org.apache.dubbo.rpc.protocol.tri.rest.RestConstants;
 import org.apache.dubbo.rpc.protocol.tri.rest.RestHttpMessageCodec;
 import org.apache.dubbo.rpc.protocol.tri.rest.argument.ArgumentResolver;
 import org.apache.dubbo.rpc.protocol.tri.rest.argument.CompositeArgumentResolver;
 import org.apache.dubbo.rpc.protocol.tri.rest.argument.GeneralTypeConverter;
 import org.apache.dubbo.rpc.protocol.tri.rest.argument.TypeConverter;
+import org.apache.dubbo.rpc.protocol.tri.rest.cors.CorsHeaderFilter;
 import org.apache.dubbo.rpc.protocol.tri.rest.mapping.condition.MethodsCondition;
 import org.apache.dubbo.rpc.protocol.tri.rest.mapping.meta.HandlerMeta;
 import org.apache.dubbo.rpc.protocol.tri.rest.util.RequestUtils;
 import org.apache.dubbo.rpc.protocol.tri.route.RequestHandler;
 import org.apache.dubbo.rpc.protocol.tri.route.RequestHandlerMapping;
 
+import java.util.Locale;
 import java.util.Set;
 
 @Activate(order = -2000)
@@ -83,11 +89,51 @@ public final class RestRequestHandlerMapping implements RequestHandlerMapping {
 
         String method = request.method();
         if (HttpMethods.OPTIONS.name().equals(method)) {
+            CorsHeaderFilter.handlePreflight(request, response);
             handleOptionsRequest(request);
         }
 
         String requestMediaType = request.mediaType();
         String responseMediaType = contentNegotiator.negotiate(request, meta);
+        URL serviceUrl = meta.getInvoker().getUrl();
+        Set<TripleContentType> allowed =
+                TripleContentType.allowed(serviceUrl, meta.getMethodDescriptor().getJavaMethodName());
+        boolean bare = allowed != null
+                && HttpMethods.POST.name().equals(method)
+                && TripleContentType.unaryMessage(meta.getMethodDescriptor());
+        TripleCodec custom = null;
+        if (bare) {
+            TripleContentType input = TripleContentType.parse(request.contentType());
+            if (input == null
+                    || !input.isHttp()
+                    || !allowed.contains(input)
+                    || request.headers().get("content-type").size() != 1) {
+                throw new UnsupportedMediaTypeException(requestMediaType);
+            }
+            requestMediaType = input.mediaType().getName();
+            if (input.isCustom()) {
+                // Extension media types are symmetric and local to explicitly enabled IDL methods.
+                custom = input.codec(serviceUrl);
+                responseMediaType = requestMediaType;
+            }
+            if (responseMediaType == null) responseMediaType = requestMediaType;
+            TripleContentType output = TripleContentType.parse(responseMediaType);
+            if (output == null
+                    || !output.isHttp()
+                    || (output.isCustom() && !input.equals(output))
+                    || !allowed.contains(output)
+                    || !accepts(request.accept(), responseMediaType)) {
+                throw new HttpStatusException(406, "No acceptable Triple response type");
+            }
+            responseMediaType = output.mediaType().getName();
+        } else if (requestMediaType != null
+                && requestMediaType.toLowerCase(Locale.ROOT).startsWith("application/vnd.triple.")) {
+            throw new UnsupportedMediaTypeException(requestMediaType);
+        } else if (MediaType.APPLICATION_PROTO.getName().equalsIgnoreCase(requestMediaType)
+                || MediaType.APPLICATION_PROTO.getName().equalsIgnoreCase(responseMediaType)) {
+            // Codec registration alone must not enable binary input on existing REST methods.
+            throw new UnsupportedMediaTypeException(MediaType.APPLICATION_PROTO.getName());
+        }
         if (responseMediaType != null) {
             response.setContentType(responseMediaType);
         } else {
@@ -103,9 +149,9 @@ public final class RestRequestHandlerMapping implements RequestHandlerMapping {
                 meta.getParameters(),
                 argumentResolver,
                 typeConverter,
-                codecUtils.determineHttpMessageEncoder(url, responseMediaType));
+                custom == null ? codecUtils.determineHttpMessageEncoder(url, responseMediaType) : custom);
 
-        if (HttpMethods.supportBody(method) && !RequestUtils.isFormOrMultiPart(request)) {
+        if (custom == null && HttpMethods.supportBody(method) && !RequestUtils.isFormOrMultiPart(request)) {
             if (StringUtils.isEmpty(requestMediaType)) {
                 requestMediaType = responseMediaType;
             }
@@ -121,9 +167,43 @@ public final class RestRequestHandlerMapping implements RequestHandlerMapping {
         handler.setMethodDescriptor(meta.getMethodDescriptor());
         handler.setMethodMetadata(meta.getMethodMetadata());
         handler.setServiceDescriptor(meta.getServiceDescriptor());
-        handler.setHttpMessageDecoder(codec);
+        handler.setHttpMessageDecoder(
+                custom != null
+                        ? custom
+                        : bare && MediaType.APPLICATION_PROTO.getName().equals(requestMediaType)
+                                ? codecUtils.determineHttpMessageDecoder(serviceUrl, requestMediaType)
+                                : codec);
         handler.setHttpMessageEncoder(codec);
         return handler;
+    }
+
+    private static boolean accepts(String accept, String mediaType) {
+        if (accept == null || accept.isEmpty()) return true;
+        int specificity = -1;
+        boolean accepted = false;
+        for (String item : accept.split(",")) {
+            String[] parts = item.split(";");
+            String range = parts[0].trim();
+            int rank = range.equalsIgnoreCase(mediaType)
+                    ? 2
+                    : range.equalsIgnoreCase("application/*") ? 1 : range.equals("*/*") ? 0 : -1;
+            if (rank <= specificity) continue;
+            specificity = rank;
+            accepted = true;
+            for (int i = 1; i < parts.length; i++) {
+                String[] parameter = parts[i].split("=", 2);
+                if (parameter.length == 2 && "q".equalsIgnoreCase(parameter[0].trim())) {
+                    try {
+                        double q = Double.parseDouble(parameter[1].trim());
+                        accepted = q > 0 && q <= 1;
+                    } catch (NumberFormatException ignored) {
+                        accepted = false;
+                    }
+                    break;
+                }
+            }
+        }
+        return accepted;
     }
 
     private static void handleOptionsRequest(HttpRequest request) {

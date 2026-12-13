@@ -102,11 +102,19 @@ class MergeableClusterInvokerTest {
 
     @Test
     void testGetMenuSuccessfully() {
+        verifyMenuMerge("getMenu");
+    }
 
-        // setup
+    @Test
+    void mergeUsingGeneratedStubReturnTypeWhenWireNameDiffers() {
+        given(((RpcInvocation) invocation).getReturnType()).willAnswer(call -> Menu.class);
+        verifyMenuMerge("GetMenu");
+    }
+
+    private void verifyMenuMerge(String methodName) {
         url = url.addParameter(MERGER_KEY, ".merge");
 
-        given(invocation.getMethodName()).willReturn("getMenu");
+        given(invocation.getMethodName()).willReturn(methodName);
         given(invocation.getParameterTypes()).willReturn(new Class<?>[] {});
         given(invocation.getArguments()).willReturn(new Object[] {});
         given(invocation.getObjectAttachments()).willReturn(new HashMap<>());

@@ -27,6 +27,7 @@ import org.apache.dubbo.rpc.TriRpcStatus;
 import org.apache.dubbo.rpc.model.FrameworkModel;
 import org.apache.dubbo.rpc.protocol.tri.ClassLoadUtil;
 import org.apache.dubbo.rpc.protocol.tri.ExceptionUtils;
+import org.apache.dubbo.rpc.protocol.tri.TripleContentType;
 import org.apache.dubbo.rpc.protocol.tri.TripleHeaderEnum;
 import org.apache.dubbo.rpc.protocol.tri.command.CancelQueueCommand;
 import org.apache.dubbo.rpc.protocol.tri.command.DataQueueCommand;
@@ -50,6 +51,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicLong;
@@ -253,7 +255,9 @@ public abstract class AbstractTripleClientStream extends AbstractStream implemen
         final int messageSize = message.length;
         onSendingBytes(messageSize);
 
-        final DataQueueCommand cmd = DataQueueCommand.create(streamChannelFuture, message, false, compressFlag);
+        final DataQueueCommand cmd = isHttp()
+                ? DataQueueCommand.httpBody(streamChannelFuture, message)
+                : DataQueueCommand.create(streamChannelFuture, message, false, compressFlag);
         return this.writeQueue.enqueueFuture(cmd, parent.eventLoop()).addListener(future -> {
             if (!future.isSuccess()) {
                 rollbackSendingBytes(messageSize);
@@ -332,6 +336,11 @@ public abstract class AbstractTripleClientStream extends AbstractStream implemen
         });
     }
 
+    private boolean isHttp() {
+        TripleContentType type = listener.expectedContentType();
+        return type != null && type.isHttp();
+    }
+
     private ChannelFuture preCheck() {
         if (rst) {
             return parent.newFailedFuture(new IOException("stream channel has reset"));
@@ -382,6 +391,37 @@ public abstract class AbstractTripleClientStream extends AbstractStream implemen
 
     class ClientTransportListener extends AbstractH2TransportListener implements H2TransportListener {
 
+        private HttpUnaryResponse http;
+        private Http2Headers httpHeaders;
+
+        private void httpHeaders(Http2Headers headers, boolean endStream) {
+            if (headers.status() != null) {
+                int status = Integer.parseInt(headers.status().toString());
+                if (status < 200) return;
+                if (http == null) http = new HttpUnaryResponse(listener);
+                httpHeaders = headers;
+                http.start(
+                        status,
+                        headers.getAll("content-type").size() == 1
+                                ? Objects.toString(headers.get("content-type"), null)
+                                : null,
+                        Objects.toString(headers.get("content-encoding"), null));
+            }
+            if (endStream) finishHttp();
+        }
+
+        private void finishHttp() {
+            inboundClosed = true;
+            TriRpcStatus status =
+                    http == null ? TriRpcStatus.INTERNAL.withDescription("Missing HTTP headers") : http.finish();
+            http = null;
+            Map<CharSequence, String> reserved = filterReservedHeaders(httpHeaders);
+            Map<String, Object> attachments =
+                    headersToMap(httpHeaders, () -> reserved.get(TripleHeaderEnum.TRI_HEADER_CONVERT.getKey()));
+            listener.onComplete(status, attachments, reserved, false);
+            httpHeaders = null;
+        }
+
         private TriRpcStatus transportError;
         private DeCompressor decompressor;
         private boolean headerReceived;
@@ -419,6 +459,16 @@ public abstract class AbstractTripleClientStream extends AbstractStream implemen
             if (contentType == null || !GrpcUtils.isGrpcRequest(contentType.toString())) {
                 return TriRpcStatus.fromCode(TriRpcStatus.httpStatusToGrpcCode(httpStatus))
                         .withDescription("HTTP status: " + httpStatus + ", invalid content-type: " + contentType);
+            }
+            TripleContentType expected = listener.expectedContentType();
+            CharSequence status = headers.get(TripleHeaderEnum.STATUS_KEY.getKey());
+            if (expected != null
+                    && expected != TripleContentType.LEGACY
+                    && httpStatus == 200
+                    && (status == null || "0".contentEquals(status))
+                    && TripleContentType.parse(contentType.toString()) != expected) {
+                return TriRpcStatus.INTERNAL.withDescription(
+                        "Expected " + expected.mediaType().getName() + " response");
             }
             return null;
         }
@@ -609,6 +659,10 @@ public abstract class AbstractTripleClientStream extends AbstractStream implemen
                 if (inboundClosed || cleanupOnly) {
                     return;
                 }
+                if (isHttp()) {
+                    httpHeaders(headers, endStream);
+                    return;
+                }
                 if (endStream) {
                     if (!halfClosed) {
                         Channel channel = streamChannelFuture.getNow();
@@ -650,8 +704,24 @@ public abstract class AbstractTripleClientStream extends AbstractStream implemen
                 ReferenceCountUtil.release(data);
                 return;
             }
+            if (isHttp()) {
+                int length = data.readableBytes();
+                try {
+                    boolean ok = http != null && http.append(data);
+                    if (!ok && !endStream) {
+                        writeQueue.enqueue(CancelQueueCommand.createCommand(streamChannelFuture, Http2Error.CANCEL));
+                    }
+                    if (!ok || endStream) finishHttp();
+                } finally {
+                    ReferenceCountUtil.release(data);
+                    consumeBytes(length);
+                }
+                return;
+            }
             if (transportError != null) {
-                transportError.appendDescription("Data:" + data.toString(StandardCharsets.UTF_8));
+                if (listener.expectedContentType() == TripleContentType.LEGACY) {
+                    transportError.appendDescription("Data:" + data.toString(StandardCharsets.UTF_8));
+                }
                 ReferenceCountUtil.release(data);
                 if (transportError.description.length() > 512 || endStream) {
                     handleH2TransportError(transportError);

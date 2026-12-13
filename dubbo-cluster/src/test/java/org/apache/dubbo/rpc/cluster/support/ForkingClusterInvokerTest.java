@@ -151,6 +151,28 @@ class ForkingClusterInvokerTest {
     }
 
     @Test
+    void testInvokeTimeout() {
+        URL timeoutUrl = URL.valueOf("test://test:11/test?forks=2&timeout=100");
+        given(dic.getUrl()).willReturn(timeoutUrl);
+        given(dic.getConsumerUrl()).willReturn(timeoutUrl);
+        // all providers respond slower than the configured timeout
+        for (Invoker<ForkingClusterInvokerTest> mockInvoker : invokers) {
+            given(mockInvoker.invoke(any())).willAnswer(invocation -> {
+                Thread.sleep(500);
+                return result;
+            });
+            given(mockInvoker.getUrl()).willReturn(timeoutUrl);
+            given(mockInvoker.isAvailable()).willReturn(true);
+            given(mockInvoker.getInterface()).willReturn(ForkingClusterInvokerTest.class);
+        }
+
+        ForkingClusterInvoker<ForkingClusterInvokerTest> invoker = new ForkingClusterInvoker<>(dic);
+        RpcException expected = Assertions.assertThrows(RpcException.class, () -> invoker.invoke(invocation));
+        Assertions.assertTrue(expected.isTimeout());
+        Assertions.assertTrue(expected.getMessage().contains("Failed to forking invoke provider"));
+    }
+
+    @Test
     void testInvokeWithIllegalForksParam() {
         URL url = URL.valueOf("test://test:11/test?forks=-1");
         given(dic.getUrl()).willReturn(url);

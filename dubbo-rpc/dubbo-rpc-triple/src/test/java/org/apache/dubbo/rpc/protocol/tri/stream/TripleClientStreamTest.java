@@ -29,6 +29,7 @@ import org.apache.dubbo.rpc.model.ModuleServiceRepository;
 import org.apache.dubbo.rpc.model.ServiceDescriptor;
 import org.apache.dubbo.rpc.protocol.tri.RequestMetadata;
 import org.apache.dubbo.rpc.protocol.tri.TripleConstants;
+import org.apache.dubbo.rpc.protocol.tri.TripleContentType;
 import org.apache.dubbo.rpc.protocol.tri.TripleHeaderEnum;
 import org.apache.dubbo.rpc.protocol.tri.command.CancelQueueCommand;
 import org.apache.dubbo.rpc.protocol.tri.command.CreateStreamQueueCommand;
@@ -212,6 +213,20 @@ class TripleClientStreamTest {
         }
     }
 
+    @Test
+    void rejectsWrongResponseFormatBeforeDecodingEvenWithOkTrailers() {
+        try (ClientStreamFixture fixture = new ClientStreamFixture(ImmediateEventExecutor.INSTANCE)) {
+            fixture.expected = TripleContentType.JSON;
+            ByteBuf data = fixture.receiveBufferedMessage();
+            DefaultHttp2Headers trailers = new DefaultHttp2Headers();
+            trailers.set(TripleHeaderEnum.STATUS_KEY.getKey(), "0");
+            fixture.transport.onHeader(trailers, true);
+            Assertions.assertEquals(0, data.refCnt());
+            Assertions.assertNull(fixture.listener.message);
+            Assertions.assertEquals(TriRpcStatus.Code.INTERNAL, fixture.listener.status.code);
+        }
+    }
+
     private enum Termination {
         LOCAL_CANCEL,
         REMOTE_RESET,
@@ -220,7 +235,13 @@ class TripleClientStreamTest {
 
     private static final class ClientStreamFixture implements AutoCloseable {
         final EmbeddedChannel channel = new EmbeddedChannel();
-        final MockClientStreamListener listener = new MockClientStreamListener();
+        TripleContentType expected = TripleContentType.LEGACY;
+        final MockClientStreamListener listener = new MockClientStreamListener() {
+            @Override
+            public TripleContentType expectedContentType() {
+                return expected;
+            }
+        };
         final AbstractTripleClientStream stream;
         final H2TransportListener transport;
 

@@ -78,7 +78,7 @@ class DefaultProviderURLMergeProcessorTest {
                 .addParameter(DEFAULT_KEY_PREFIX + THREAD_NAME_KEY, "test")
                 .addParameter(APPLICATION_KEY, "provider")
                 .addParameter(REFERENCE_FILTER_KEY, "filter1,filter2")
-                .addParameter(TAG_KEY, "TTT")
+                .addParameter(TAG_KEY, "TTT,b1,b2")
                 .build();
 
         URL consumerURL = new URLBuilder(DUBBO_PROTOCOL, "localhost", 55555)
@@ -86,7 +86,7 @@ class DefaultProviderURLMergeProcessorTest {
                 .addParameter(THREADPOOL_KEY, "foo")
                 .addParameter(APPLICATION_KEY, "consumer")
                 .addParameter(REFERENCE_FILTER_KEY, "filter3")
-                .addParameter(TAG_KEY, "UUU")
+                .addParameter(TAG_KEY, "UUU,c1")
                 .build();
 
         URL url = providerURLMergeProcessor.mergeUrl(providerURL, consumerURL.getParameters());
@@ -117,7 +117,9 @@ class DefaultProviderURLMergeProcessorTest {
         Assertions.assertEquals("provider", url.getRemoteApplication());
         Assertions.assertEquals("filter1,filter2,filter3", url.getParameter(REFERENCE_FILTER_KEY));
 
-        Assertions.assertEquals("TTT", url.getParameter(TAG_KEY));
+        // dubbo.tag (an ordered, comma-separated list of tags) is a provider-side attribute;
+        // the consumer's value must not override it.
+        Assertions.assertEquals("TTT,b1,b2", url.getParameter(TAG_KEY));
     }
 
     @Test
@@ -125,10 +127,10 @@ class DefaultProviderURLMergeProcessorTest {
         // present in both local and remote, but uses remote value.
         URL localURL =
                 URL.valueOf("dubbo://localhost:20880/DemoService?version=local&group=local&dubbo=local&release=local"
-                        + "&methods=local&tag=local&timestamp=local");
+                        + "&methods=local&tag=local,local2&timestamp=local");
         URL remoteURL = URL.valueOf(
                 "dubbo://localhost:20880/DemoService?version=remote&group=remote&dubbo=remote&release=remote"
-                        + "&methods=remote&tag=remote&timestamp=remote");
+                        + "&methods=remote&tag=remote,remote2&timestamp=remote");
         URL mergedUrl = providerURLMergeProcessor.mergeUrl(remoteURL, localURL.getParameters());
 
         Assertions.assertEquals(remoteURL.getVersion(), mergedUrl.getVersion());
@@ -137,11 +139,12 @@ class DefaultProviderURLMergeProcessorTest {
         Assertions.assertEquals(remoteURL.getParameter(RELEASE_KEY), mergedUrl.getParameter(RELEASE_KEY));
         Assertions.assertEquals(remoteURL.getParameter(METHODS_KEY), mergedUrl.getParameter(METHODS_KEY));
         Assertions.assertEquals(remoteURL.getParameter(TIMESTAMP_KEY), mergedUrl.getParameter(TIMESTAMP_KEY));
+        // dubbo.tag is provider-side -> remote value wins
         Assertions.assertEquals(remoteURL.getParameter(TAG_KEY), mergedUrl.getParameter(TAG_KEY));
 
         // present in local url but not in remote url, parameters of remote url is empty
         localURL = URL.valueOf("dubbo://localhost:20880/DemoService?version=local&group=local&dubbo=local&release=local"
-                + "&methods=local&tag=local&timestamp=local");
+                + "&methods=local&tag=local,local2&timestamp=local");
         remoteURL = URL.valueOf("dubbo://localhost:20880/DemoService");
         mergedUrl = providerURLMergeProcessor.mergeUrl(remoteURL, localURL.getParameters());
 
@@ -151,11 +154,12 @@ class DefaultProviderURLMergeProcessorTest {
         Assertions.assertNull(mergedUrl.getParameter(RELEASE_KEY));
         Assertions.assertNull(mergedUrl.getParameter(METHODS_KEY));
         Assertions.assertNull(mergedUrl.getParameter(TIMESTAMP_KEY));
+        // consumer-side dubbo.tag must not leak onto the merged url
         Assertions.assertNull(mergedUrl.getParameter(TAG_KEY));
 
         // present in local url but not in remote url
         localURL = URL.valueOf("dubbo://localhost:20880/DemoService?version=local&group=local&dubbo=local&release=local"
-                + "&methods=local&tag=local&timestamp=local");
+                + "&methods=local&tag=local,local2&timestamp=local");
         remoteURL = URL.valueOf("dubbo://localhost:20880/DemoService?key=value");
         mergedUrl = providerURLMergeProcessor.mergeUrl(remoteURL, localURL.getParameters());
 
@@ -165,6 +169,7 @@ class DefaultProviderURLMergeProcessorTest {
         Assertions.assertNull(mergedUrl.getParameter(RELEASE_KEY));
         Assertions.assertNull(mergedUrl.getParameter(METHODS_KEY));
         Assertions.assertNull(mergedUrl.getParameter(TIMESTAMP_KEY));
+        // consumer-side dubbo.tag must not leak onto the merged url
         Assertions.assertNull(mergedUrl.getParameter(TAG_KEY));
 
         // present in both local and remote, uses local url params

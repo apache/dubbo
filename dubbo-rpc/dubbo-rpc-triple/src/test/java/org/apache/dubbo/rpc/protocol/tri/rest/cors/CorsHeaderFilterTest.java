@@ -359,6 +359,37 @@ class CorsHeaderFilterTest {
     }
 
     @Test
+    void mappingPreflightHonorsConfiguredOriginsAndCommaSeparatedHeaderNames() {
+        Mockito.when(request.method()).thenReturn("OPTIONS");
+        Mockito.when(request.header(CorsHeaderFilter.ORIGIN)).thenReturn("https://client.example");
+        Mockito.when(request.hasHeader(CorsHeaderFilter.ACCESS_CONTROL_REQUEST_METHOD))
+                .thenReturn(true);
+        Mockito.when(request.header(CorsHeaderFilter.ACCESS_CONTROL_REQUEST_METHOD))
+                .thenReturn("POST");
+        Mockito.when(request.headerValues(CorsHeaderFilter.ACCESS_CONTROL_REQUEST_HEADERS))
+                .thenReturn(Arrays.asList("content-type, tri-service-group,x-forbidden", "Tri-Service-Version"));
+        Mockito.when(build.getCors())
+                .thenReturn(CorsMeta.builder()
+                        .allowedOrigins("https://client.example")
+                        .allowedMethods("POST")
+                        .allowedHeaders("Content-Type", "Tri-Service-Group", "Tri-Service-Version")
+                        .build());
+        HttpResultPayloadException result = Assertions.assertThrows(
+                HttpResultPayloadException.class, () -> CorsHeaderFilter.handlePreflight(request, response));
+        Assertions.assertEquals(204, result.getStatusCode());
+        Assertions.assertEquals(
+                "https://client.example", response.header(CorsHeaderFilter.ACCESS_CONTROL_ALLOW_ORIGIN));
+        Assertions.assertEquals(
+                "content-type, tri-service-group, Tri-Service-Version",
+                response.header(CorsHeaderFilter.ACCESS_CONTROL_ALLOW_HEADERS));
+        Mockito.when(request.header(CorsHeaderFilter.ORIGIN)).thenReturn("https://unlisted.example");
+        HttpResultPayloadException denied = Assertions.assertThrows(
+                HttpResultPayloadException.class,
+                () -> CorsHeaderFilter.handlePreflight(request, new DefaultHttpResponse()));
+        Assertions.assertEquals(403, denied.getStatusCode());
+    }
+
+    @Test
     void preflightRequestWithEmptyHeaders() {
         Mockito.when(request.method()).thenReturn(HttpMethods.OPTIONS.name());
         Mockito.when(request.header(CorsHeaderFilter.ORIGIN)).thenReturn("https://domain2.com");

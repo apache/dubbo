@@ -115,6 +115,12 @@ public class ForkingClusterInvoker<T> extends AbstractClusterInvoker<T> {
             });
             try {
                 Object ret = ref.poll(timeout, TimeUnit.MILLISECONDS);
+                if (ret == null) {
+                    throw new RpcException(
+                            RpcException.TIMEOUT_EXCEPTION,
+                            "Failed to forking invoke provider " + selected
+                                    + ", but no luck to perform the invocation. Timeout: " + timeout + "ms elapsed.");
+                }
                 if (ret instanceof Throwable) {
                     Throwable e = ret instanceof CompletionException
                             ? ((CompletionException) ret).getCause()

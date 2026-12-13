@@ -45,6 +45,9 @@ import io.grpc.xds.shaded.io.envoyproxy.envoy.service.load_stats.v3.LoadStatsRes
 
 /** Opt-in SELF LRS streams share ADS's protocol executor, but failures never restart ADS. */
 final class XdsLoadReportClient implements AutoCloseable {
+    // An LRS peer cannot consume the shared ADS executor with a nanosecond timer loop.
+    static final long MIN_INTERVAL_NANOS = TimeUnit.MILLISECONDS.toNanos(10);
+
     private final BootstrapInfo bootstrap;
     private final Node node;
     private final XdsLoadReports reports;
@@ -140,6 +143,7 @@ final class XdsLoadReportClient implements AutoCloseable {
                             @Override
                             public void beforeStart(ClientCallStreamObserver<LoadStatsRequest> request) {
                                 stream = request;
+                                request.disableAutoRequestWithInitial(1);
                             }
 
                             @Override
@@ -183,9 +187,17 @@ final class XdsLoadReportClient implements AutoCloseable {
             clusters = new LinkedHashSet<>(response.getClustersList());
             all = response.getSendAllClusters();
             failures = 0;
-            state = interval == 0 ? "PAUSED" : "READY";
+            boolean limited = interval > 0 && interval < MIN_INTERVAL_NANOS;
+            if (limited) interval = MIN_INTERVAL_NANOS;
+            state = interval == 0 ? "PAUSED" : limited ? "RATE_LIMITED" : "READY";
             schedule(expected);
             publish();
+            // Admit only one control message at a time; a pause still accepts a later resume.
+            try {
+                stream.request(1);
+            } catch (RuntimeException error) {
+                failed(expected, Status.fromThrowable(error));
+            }
         }
 
         void schedule(long expected) {
@@ -208,8 +220,8 @@ final class XdsLoadReportClient implements AutoCloseable {
                         .setNode(node)
                         .addAllClusterStats(batch.getStats())
                         .build());
+                // Commit notifies the shared, coalesced refresh task on this executor.
                 batch.commit();
-                refresh();
                 schedule(expected);
             } catch (RuntimeException error) {
                 failed(expected, Status.fromThrowable(error));

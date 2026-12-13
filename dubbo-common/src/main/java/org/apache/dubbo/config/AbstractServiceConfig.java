@@ -41,6 +41,21 @@ public abstract class AbstractServiceConfig extends AbstractInterfaceConfig {
 
     private static final long serialVersionUID = -9026290350363878309L;
 
+    private String[] contentTypes;
+
+    /** Accepted Triple media types. Restrictions at different provider scopes are intersected. */
+    @Parameter(excluded = true, attribute = false)
+    public String[] getContentTypes() {
+        return contentTypes == null ? null : contentTypes.clone();
+    }
+
+    public void setContentTypes(String... contentTypes) {
+        if (contentTypes != null && contentTypes.length == 0) {
+            throw new IllegalArgumentException("Triple contentTypes cannot be empty");
+        }
+        this.contentTypes = contentTypes == null ? null : contentTypes.clone();
+    }
+
     /**
      * The service version.
      */

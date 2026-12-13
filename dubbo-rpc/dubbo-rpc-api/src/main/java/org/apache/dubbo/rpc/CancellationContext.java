@@ -24,6 +24,9 @@ import java.util.concurrent.Executor;
 
 public class CancellationContext implements Closeable {
 
+    /** Local cancellation signal for a pending dispatch. Never sent as an attachment. */
+    public static final String DISPATCH_ATTRIBUTE = "dubbo.rpc.dispatch-cancellation";
+
     private volatile ArrayList<ExecutableListener> listeners;
     private Throwable cancellationCause;
     private boolean cancelled;

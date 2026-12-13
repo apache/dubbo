@@ -30,6 +30,7 @@ import org.apache.dubbo.common.url.component.ServiceConfigURL;
 import org.apache.dubbo.common.utils.Assert;
 import org.apache.dubbo.common.utils.CollectionUtils;
 import org.apache.dubbo.common.utils.ConcurrentHashMapUtils;
+import org.apache.dubbo.common.utils.ConfigUtils;
 import org.apache.dubbo.common.utils.NetUtils;
 import org.apache.dubbo.common.utils.StringUtils;
 import org.apache.dubbo.metadata.MetadataInfo;
@@ -47,6 +48,7 @@ import org.apache.dubbo.rpc.RpcContext;
 import org.apache.dubbo.rpc.RpcException;
 import org.apache.dubbo.rpc.RpcInvocation;
 import org.apache.dubbo.rpc.RpcServiceContext;
+import org.apache.dubbo.rpc.cluster.ClusterInvoker;
 import org.apache.dubbo.rpc.cluster.Configurator;
 import org.apache.dubbo.rpc.cluster.RouterChain;
 import org.apache.dubbo.rpc.cluster.SingleRouterChain;
@@ -87,6 +89,7 @@ import static org.apache.dubbo.common.constants.RegistryConstants.REGISTRY_KEY;
 import static org.apache.dubbo.common.constants.RegistryConstants.REGISTRY_TYPE_KEY;
 import static org.apache.dubbo.common.constants.RegistryConstants.SERVICE_REGISTRY_TYPE;
 import static org.apache.dubbo.registry.Constants.CONFIGURATORS_SUFFIX;
+import static org.apache.dubbo.rpc.Constants.MERGER_KEY;
 import static org.apache.dubbo.rpc.model.ScopeModelUtil.getModuleModel;
 
 public class ServiceDiscoveryRegistryDirectory<T> extends DynamicDirectory<T> {
@@ -145,7 +148,7 @@ public class ServiceDiscoveryRegistryDirectory<T> extends DynamicDirectory<T> {
     public List<Invoker<T>> doList(
             SingleRouterChain<T> singleRouterChain, BitList<Invoker<T>> invokers, Invocation invocation) {
         try {
-            return super.doList(singleRouterChain, invokers, invocation);
+            return filterMedia(super.doList(singleRouterChain, invokers, invocation), invocation, multiGroup);
         } catch (RpcException error) {
             URL registryUrl = getUrl();
             URL reference = getConsumerUrl();
@@ -163,6 +166,74 @@ public class ServiceDiscoveryRegistryDirectory<T> extends DynamicDirectory<T> {
             }
             throw error;
         }
+    }
+
+    private List<Invoker<T>> filterMedia(List<Invoker<T>> routed, Invocation invocation, boolean grouped) {
+        if (routed.isEmpty() || invocation == null) return routed;
+        String protocol = consumerProtocolServiceKey.getProtocol();
+        if (protocol != null && !protocol.isEmpty() && !"tri".equals(protocol)) return routed;
+        URL consumer = getConsumerUrl();
+        String method = invocation.getMethodName();
+        Object override = invocation.get("tri.content-type");
+        if (override == null) override = invocation.get("tri.selected-content-type");
+        String configured =
+                override == null ? consumer.getMethodParameter(method, "tri.content-type") : override.toString();
+        boolean http1 = "1.1".equals(consumer.getParameter("tri.http-version"));
+        TripleMediaCapabilities media = new TripleMediaCapabilities(method, configured, http1);
+        boolean merge = grouped && ConfigUtils.isNotEmpty(consumer.getMethodParameter(method, MERGER_KEY));
+        List<Invoker<T>> matches = null;
+        for (Invoker<T> candidate : routed) {
+            boolean group = grouped
+                    && candidate instanceof ClusterInvoker
+                    && ((ClusterInvoker<T>) candidate).getDirectory() instanceof StaticDirectory;
+            boolean compatible;
+            if (group) {
+                // The group's URL may belong to any one replica. Inspect its members
+                // before dispatching a merge, then filter again after internal routing.
+                compatible = false;
+                for (Invoker<T> member :
+                        ((ClusterInvoker<T>) candidate).getDirectory().getAllInvokers()) {
+                    if (supportsMedia(member, media, configured != null)) {
+                        compatible = true;
+                        break;
+                    }
+                }
+                if (!compatible && merge) throw incompatibleMedia(method);
+            } else {
+                compatible = supportsMedia(candidate, media, configured != null);
+            }
+            if (!compatible && matches == null) {
+                matches = new ArrayList<>(routed.size());
+                for (Invoker<T> accepted : routed) {
+                    if (accepted == candidate) break;
+                    matches.add(accepted);
+                }
+            }
+            if (compatible && matches != null) matches.add(candidate);
+        }
+        if (matches != null && matches.isEmpty()) throw incompatibleMedia(method);
+        // Freeze selection locally without changing the diagnostic source of the configuration.
+        if (configured != null && override == null) invocation.put("tri.selected-content-type", configured);
+        return matches == null ? routed : matches;
+    }
+
+    private static RpcException incompatibleMedia(String method) {
+        return new RpcException(
+                RpcException.FORBIDDEN_EXCEPTION,
+                "No compatible Triple provider for " + method + " and the requested Content-Type");
+    }
+
+    private static boolean supportsMedia(Invoker<?> candidate, TripleMediaCapabilities media, boolean explicit) {
+        // Calling InstanceWrappedInvoker.getUrl() switches the thread's consumer
+        // context to that group. Checking a candidate must not change the next one.
+        InstanceWrappedInvoker<?> wrapped =
+                candidate instanceof InstanceWrappedInvoker ? (InstanceWrappedInvoker<?>) candidate : null;
+        URL address = wrapped == null ? candidate.getUrl() : wrapped.originInvoker.getUrl();
+        if (!(address instanceof InstanceAddressURL) || !"tri".equals(address.getProtocol())) return !explicit;
+        MetadataInfo info = ((InstanceAddressURL) address).getMetadataInfo();
+        String key = wrapped == null ? address.getProtocolServiceKey() : wrapped.protocolServiceKey.toString();
+        MetadataInfo.ServiceInfo service = info == null || key == null ? null : info.getValidServiceInfo(key);
+        return media.supports(service == null ? null : service.getParams());
     }
 
     @Override
@@ -624,7 +695,13 @@ public class ServiceDiscoveryRegistryDirectory<T> extends DynamicDirectory<T> {
             mergedInvokers.addAll(groupMap.values().iterator().next());
         } else if (groupMap.size() > 1) {
             for (List<Invoker<T>> groupList : groupMap.values()) {
-                StaticDirectory<T> staticDirectory = new StaticDirectory<>(groupList);
+                StaticDirectory<T> staticDirectory = new StaticDirectory<T>(groupList) {
+                    @Override
+                    protected List<Invoker<T>> doList(
+                            SingleRouterChain<T> chain, BitList<Invoker<T>> members, Invocation invocation) {
+                        return filterMedia(super.doList(chain, members, invocation), invocation, false);
+                    }
+                };
                 staticDirectory.buildRouterChain();
                 mergedInvokers.add(cluster.join(staticDirectory, false));
             }

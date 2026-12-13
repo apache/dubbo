@@ -179,7 +179,7 @@ public final class InboundPolicy {
             synchronized (this) {
                 cached = cachedCredentials;
                 if (cached == null || cached.epoch != runtime.getEpoch() || cached.runtime != runtime) {
-                    cached = new Credentials(runtime, runtime.getEpoch(), runtime.certificate(tls));
+                    cached = new Credentials(runtime, runtime.getEpoch(), runtime.currentCertificate(tls));
                     cachedCredentials = cached;
                 }
             }

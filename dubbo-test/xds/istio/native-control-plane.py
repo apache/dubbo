@@ -51,9 +51,7 @@ def main():
     if options.timeout < 1:
         parser.error("--timeout must be positive")
     kube = [options.kubectl, "--kubeconfig", options.kubeconfig, "--request-timeout=30s"]
-    jar = options.bundle / "dubbo-xds-native-test-app-3.3.7-SNAPSHOT.jar"
-    if not jar.is_file() or not (options.bundle / "lib").is_dir():
-        raise ValueError("Build the current native application bundle first")
+    jar = smoke.resolve_jar(options.bundle)
     original = {kind: policy.get_object(kube, kind, "echo") for kind in KINDS}
     echo_pods = {name: policy.get_object(kube, "pod", name)["metadata"]["uid"] for name in smoke.PODS}
     template = policy.get_object(kube, "pod", "echo-client")

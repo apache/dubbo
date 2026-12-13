@@ -28,6 +28,33 @@ public class TripleConfig implements Serializable {
 
     private static final long serialVersionUID = -3682252713701362155L;
 
+    private String contentType;
+
+    /** Preferred Triple request media type. An unset value preserves legacy transport defaults. */
+    @Parameter(excluded = true)
+    public String getContentType() {
+        return contentType;
+    }
+
+    public void setContentType(String contentType) {
+        this.contentType = contentType;
+    }
+
+    private String[] contentTypes;
+
+    /** Accepted Triple media types. Restrictions at different provider scopes are intersected. */
+    @Parameter(excluded = true, attribute = false)
+    public String[] getContentTypes() {
+        return contentTypes == null ? null : contentTypes.clone();
+    }
+
+    public void setContentTypes(String... contentTypes) {
+        if (contentTypes != null && contentTypes.length == 0) {
+            throw new IllegalArgumentException("Triple contentTypes cannot be empty");
+        }
+        this.contentTypes = contentTypes == null ? null : contentTypes.clone();
+    }
+
     public static final int DEFAULT_MAX_BODY_SIZE = 8_388_608;
     public static final int DEFAULT_MAX_RESPONSE_BODY_SIZE = 8_388_608;
     public static final int DEFAULT_MAX_CHUNK_SIZE = 8_388_608;

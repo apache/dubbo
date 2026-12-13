@@ -23,10 +23,13 @@ import org.apache.dubbo.config.ApplicationConfig;
 import org.apache.dubbo.config.RegistryConfig;
 import org.apache.dubbo.metadata.MetadataInfo;
 import org.apache.dubbo.metadata.MetadataService;
+import org.apache.dubbo.remoting.RemotingServer;
 import org.apache.dubbo.remoting.api.connection.ConnectionStateProvider;
+import org.apache.dubbo.rpc.DefaultProtocolServer;
 import org.apache.dubbo.rpc.Exporter;
 import org.apache.dubbo.rpc.Invoker;
 import org.apache.dubbo.rpc.Protocol;
+import org.apache.dubbo.rpc.ProtocolServer;
 import org.apache.dubbo.rpc.ProxyFactory;
 import org.apache.dubbo.rpc.RpcException;
 import org.apache.dubbo.rpc.model.ApplicationModel;
@@ -131,6 +134,7 @@ class InboundSecurityTest {
         List<Invoker<?>> consumers = new ArrayList<>();
         List<Exporter<?>> providers = new ArrayList<>();
         AtomicInteger metadataCalls = new AtomicInteger();
+        RemotingServer inbound = null;
         try (Ads ads = new Ads(listener(port, allowHttps()))) {
             String config = bootstrapJson(directory, ads.server.getPort(), "inbound-test");
             RegistryConfig registry = new RegistryConfig("xds://localhost");
@@ -154,6 +158,7 @@ class InboundSecurityTest {
                     Business.class,
                     name -> "hello " + name,
                     url(application, port, Business.class)));
+            inbound = actualServer(application, port).getRemotingServer();
             BootstrapInfo bootstrap = Bootstrapper.parse(config);
             try (XdsRuntimePool.Lease owner = XdsRuntimePool.acquire(bootstrap)) {
                 assertEquals(1, XdsRuntimePool.activeRuntimeCount());
@@ -207,6 +212,8 @@ class InboundSecurityTest {
                 assertTrue(nack.hasErrorDetail());
                 assertEquals("restore", nack.getVersionInfo());
                 assertSame(good, XdsServerBindings.binding(port).policy);
+                assertTrue(XdsServerBindings.inspect(application).get(port).isServing());
+                assertTrue(XdsServerBindings.isReady(framework), "A NACK retains last-good serving policy");
                 assertEquals("provider-app", remote.getMetadataInfos().get(0).getApp());
 
                 // Keep A's existing HTTP/2 calls alive while the server starts accepting B.
@@ -256,12 +263,21 @@ class InboundSecurityTest {
                 remote = replacementRemote;
                 ads.send("deleted");
                 await(() -> XdsServerBindings.binding(port).policy == null);
+                assertFalse(XdsServerBindings.inspect(application).get(port).isServing());
+                assertFalse(XdsServerBindings.isReady(framework));
+                ads.send("recovered", listener(port, allowHttps()));
+                await(() -> XdsServerBindings.binding(port).policy != null);
+                assertTrue(XdsServerBindings.isReady(framework));
+                assertEquals("provider-app", remote.getMetadataInfos().get(0).getApp());
+                ads.send("deleted-again");
+                await(() -> XdsServerBindings.binding(port).policy == null);
                 executed = metadataCalls.get();
                 assertPermissionDenied(remote::getMetadataInfos);
                 assertEquals(executed, metadataCalls.get());
                 providers.forEach(Exporter::unexport);
                 assertTrue(XdsServerBindings.isManaged(port));
                 assertTrue(XdsServerBindings.binding(port).closed.get());
+                assertFalse(XdsServerBindings.isReady(framework), "Unexport retains a non-serving guarded port");
             }
         } finally {
             consumers.forEach(Invoker::destroy);
@@ -269,7 +285,7 @@ class InboundSecurityTest {
             protocol.destroy();
             framework.destroy();
         }
-        assertFalse(XdsServerBindings.isManaged(port));
+        assertTransportGuard(application, port, inbound);
         assertEquals(0, XdsRuntimePool.activeRuntimeCount());
     }
 
@@ -288,6 +304,7 @@ class InboundSecurityTest {
         List<Invoker<?>> consumers = new ArrayList<>();
         Exporter<Business> provider = null;
         AtomicInteger calls = new AtomicInteger();
+        RemotingServer inbound = null;
         try (Ads ads = new Ads(plaintext)) {
             RegistryConfig registry = new RegistryConfig("xds://localhost");
             registry.setParameters(Collections.singletonMap(
@@ -304,6 +321,7 @@ class InboundSecurityTest {
                         return "hello " + value;
                     },
                     url);
+            inbound = actualServer(application, port).getRemotingServer();
             Business business = reference(application, protocol, proxy, Business.class, url, consumers);
             assertEquals("hello h2", business.hello("h2"));
             try (Socket socket = new Socket("127.0.0.1", port)) {
@@ -332,8 +350,119 @@ class InboundSecurityTest {
             protocol.destroy();
             framework.destroy();
         }
-        assertFalse(XdsServerBindings.isManaged(port));
+        assertTransportGuard(application, port, inbound);
         assertEquals(0, XdsRuntimePool.activeRuntimeCount());
+    }
+
+    @Test
+    void defaultProtocolServerCloseRevokesReadinessDespiteSuccessfulExportAndLastGoodLds() throws Exception {
+        assertActualServerClose(false);
+    }
+
+    @Test
+    void remotingServerCloseRevokesReadinessDespiteSuccessfulExportAndAdsDisconnect() throws Exception {
+        assertActualServerClose(true);
+    }
+
+    private void assertActualServerClose(boolean closeRemoting) throws Exception {
+        int port = NetUtils.getAvailablePort();
+        int advertised = NetUtils.getAvailablePort(port + 1);
+        Listener tls = listener(port);
+        Listener plaintext = tls.toBuilder()
+                .setFilterChains(0, tls.getFilterChains(0).toBuilder().clearTransportSocket())
+                .build();
+        FrameworkModel framework = new FrameworkModel();
+        FrameworkModel unrelated = new FrameworkModel();
+        ApplicationModel application = framework.newApplication();
+        application.getApplicationConfigManager().setApplication(new ApplicationConfig("socket-lifecycle"));
+        Protocol protocol = application.getExtensionLoader(Protocol.class).getExtension("tri");
+        ProxyFactory proxy = application.getExtensionLoader(ProxyFactory.class).getAdaptiveExtension();
+        List<Invoker<?>> consumers = new ArrayList<>();
+        Exporter<Business> provider = null;
+        RemotingServer inbound = null;
+        try (Ads ads = new Ads(plaintext)) {
+            String config = bootstrapJson(directory, ads.server.getPort(), "socket-lifecycle");
+            URL providerUrl = url(application, advertised, Business.class)
+                    .addParameter("bind.port", port)
+                    .addParameter("xds.enabled", true)
+                    .addParameter("xds.bootstrap.config", config);
+            provider = export(application, protocol, proxy, Business.class, value -> "hello " + value, providerUrl);
+            ProtocolServer server = actualServer(application, port);
+            assertInstanceOf(DefaultProtocolServer.class, server);
+            RemotingServer remoting = server.getRemotingServer();
+            inbound = remoting;
+            assertNotNull(remoting);
+            assertFalse(remoting.isClosed());
+            assertTrue(XdsServerBindings.isReady(framework));
+            assertTrue(XdsServerBindings.isReady(unrelated));
+            assertEquals(1, XdsServerBindings.inspect(application).get(port).getExportedReferences());
+            assertNull(XdsServerBindings.inspect(application).get(advertised));
+            Business remote = reference(
+                    application, protocol, proxy, Business.class, url(application, port, Business.class), consumers);
+            assertEquals("hello live", remote.hello("live"));
+            InboundPolicy good = XdsServerBindings.binding(port).policy;
+            ads.send("bad-live", unknownFilter(plaintext));
+            DiscoveryRequest nack = ads.await("bad-live");
+            assertTrue(nack.hasErrorDetail());
+            assertEquals("initial", nack.getVersionInfo());
+            assertSame(good, XdsServerBindings.binding(port).policy);
+            assertTrue(
+                    XdsServerBindings.isReady(framework), "NACK must not revoke an accepted policy on a live socket");
+            assertEquals("hello last-good", remote.hello("last-good"));
+            ads.server.shutdownNow().awaitTermination(5, TimeUnit.SECONDS);
+            await(() -> "StatusRuntimeException".equals(XdsServerBindings.binding(port).lastError));
+            assertSame(good, XdsServerBindings.binding(port).policy);
+            assertTrue(XdsServerBindings.isReady(framework), "ADS disconnect must retain a live last-good socket");
+            assertEquals("hello disconnected", remote.hello("disconnected"));
+            if (closeRemoting) {
+                remoting.close();
+            } else {
+                server.close();
+            }
+            assertEquals(
+                    remoting.isClosed()
+                            ? XdsServerBindings.ServingStatus.State.TRANSPORT_CLOSED
+                            : XdsServerBindings.ServingStatus.State.TRANSPORT_UNPROVEN,
+                    XdsServerBindings.inspect(application).get(port).getState());
+            assertEquals(1, XdsServerBindings.inspect(application).get(port).getExportedReferences());
+            assertFalse(XdsServerBindings.isReady(framework), "Export count is not socket liveness");
+            assertTrue(XdsServerBindings.isReady(unrelated));
+        } finally {
+            consumers.forEach(Invoker::destroy);
+            if (provider != null) provider.unexport();
+            protocol.destroy();
+            framework.destroy();
+            unrelated.destroy();
+        }
+        assertTransportGuard(application, port, inbound);
+        assertEquals(0, XdsRuntimePool.activeRuntimeCount());
+    }
+
+    private static ProtocolServer actualServer(ApplicationModel application, int port) {
+        // Some outer protocol wrappers inherit the empty default getServers; the native wrapper
+        // binds evidence from its actual delegate, not these unrelated outer wrappers.
+        return application.getExtensionLoader(Protocol.class).getExtension("tri", false).getServers().stream()
+                .filter(candidate -> candidate
+                                .getUrl()
+                                .getParameter("bind.port", candidate.getUrl().getPort())
+                        == port)
+                .findFirst()
+                .orElseThrow(AssertionError::new);
+    }
+
+    private static void assertTransportGuard(ApplicationModel application, int port, RemotingServer server) {
+        assertNotNull(server);
+        assertEquals(
+                !server.isClosed(),
+                XdsServerBindings.isManaged(port),
+                "Only an actual isClosed confirmation may remove the retired socket guard");
+        if (!server.isClosed()) {
+            assertEquals(
+                    XdsServerBindings.ServingStatus.State.RETIRED,
+                    XdsServerBindings.inspect(application).get(port).getState());
+            assertNull(XdsServerBindings.binding(port).policy);
+            assertFalse(XdsServerBindings.isReady(application.getFrameworkModel()));
+        }
     }
 
     @Test
@@ -357,6 +486,10 @@ class InboundSecurityTest {
             assertTrue(ads.await("initial").hasErrorDetail());
             assertTrue(XdsServerBindings.binding(port).closed.get());
             assertNull(XdsServerBindings.binding(port).policy);
+            assertEquals(
+                    XdsServerBindings.ServingStatus.State.RETIRED,
+                    XdsServerBindings.inspect(application).get(port).getState());
+            assertFalse(XdsServerBindings.isReady(framework));
         } finally {
             protocol.destroy();
             framework.destroy();
@@ -547,8 +680,9 @@ class InboundSecurityTest {
         return proxy.getProxy(invoker);
     }
 
-    private static URL clientUrl(XdsRuntimePool.Lease runtime, URL url) {
+    private static URL clientUrl(XdsRuntimePool.Lease runtime, URL url) throws Exception {
         Snapshot snapshot = mock(Snapshot.class);
+        when(snapshot.getLoadStats()).thenReturn(runtime.getClient().getLoadStats());
         Cluster selected = cluster(common(PRINCIPAL));
         when(snapshot.getClusters()).thenReturn(Collections.singletonMap(selected.getName(), selected));
         when(snapshot.getTarget()).thenReturn(new DiscoveryTarget("echo.test.svc.cluster.local", 7070, "tri"));
@@ -561,6 +695,16 @@ class InboundSecurityTest {
                 .build();
         XdsEndpoint endpoint = new XdsEndpoint(
                 snapshot, selected, LocalityLbEndpoints.getDefaultInstance(), lb, runtime.getSecurity());
+        // This direct transport fixture bypasses discovery's asynchronous credential gate.
+        // First use registers the provider but deliberately does not wait for file IO.
+        await(() -> {
+            try {
+                endpoint.getCertificate();
+                return true;
+            } catch (IllegalStateException notLoaded) {
+                return false;
+            }
+        });
         return NativeTlsAdapter.decorate(url.putAttribute(XdsEndpoint.ATTRIBUTE, endpoint));
     }
 

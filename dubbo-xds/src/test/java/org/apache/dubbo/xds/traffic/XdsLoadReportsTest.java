@@ -152,6 +152,54 @@ class XdsLoadReportsTest {
         assertTrue(stats.snapshot().isEmpty());
     }
 
+    @Test
+    void filteredRetirementsAreBoundedWithoutLosingInflightOrReplayingEvictions() throws Exception {
+        ServerInfo origin = servers().get(0);
+        XdsLoadReports reports = new XdsLoadReports(2);
+        reports.accepted(cluster, origin);
+        XdsLoadReports.Attempt held = reports.started(cluster, locality);
+        reports.retired(cluster.getName());
+        Cluster old = null;
+        for (int i = 0; i < 100; i++) {
+            Cluster next = cluster.toBuilder().setName("retired-" + i).build();
+            if (i == 0) old = next;
+            reports.accepted(next, origin);
+            reports.started(next, locality).finished(null);
+            reports.started(next, locality).finished(new IllegalStateException());
+            reports.dropped(next, "throttle");
+            reports.retired(next.getName());
+            reports.prepare(origin, Collections.singleton("filtered"), false).commit();
+        }
+        assertEquals(3L, reports.inspectBacklog().get("pendingWindows"));
+        assertEquals(2L, reports.inspectBacklog().get("peakIdleRetiredWindows"));
+        assertEquals(1L, reports.inspectBacklog().get("inProgress"));
+        assertTrue(reports.inspectBacklog().get("oldestWindowNanos") > 0);
+        assertEquals(98L, reports.inspectBacklog().get("evictedWindows"));
+        assertEquals(196L, reports.inspectBacklog().get("evictedIssued"));
+        assertEquals(98L, reports.inspectBacklog().get("evictedSuccessful"));
+        assertEquals(98L, reports.inspectBacklog().get("evictedErrors"));
+        assertEquals(98L, reports.inspectBacklog().get("evictedDrops"));
+        XdsLoadReports.Batch recovery = reports.prepare(origin, Collections.emptySet(), true);
+        assertEquals(3, recovery.getStats().size());
+        assertEquals(1, recovery.getStats().get(0).getUpstreamLocalityStats(0).getTotalRequestsInProgress());
+        held.finished(null);
+        recovery.commit();
+        reports.dropped(old, "late");
+        XdsLoadReports.Batch last = reports.prepare(origin, Collections.emptySet(), true);
+        assertEquals(2, last.getStats().size());
+        assertEquals(1, last.getStats().get(0).getUpstreamLocalityStats(0).getTotalSuccessfulRequests());
+        ClusterStats late = last.getStats().get(1);
+        assertEquals("retired-0", late.getClusterName());
+        assertEquals(0, late.getUpstreamLocalityStatsCount());
+        assertEquals(1, late.getTotalDroppedRequests());
+        assertEquals("late", late.getDroppedRequests(0).getCategory());
+        last.commit();
+        assertTrue(reports.servers().isEmpty());
+        assertEquals(0L, reports.inspectBacklog().get("oldestWindowNanos"));
+        assertEquals(0L, reports.inspectBacklog().get("pendingWindows"));
+        reports.close();
+    }
+
     private static List<ServerInfo> servers() throws Exception {
         return Bootstrapper.parse(
                         "{\"xds_servers\":[{\"server_uri\":\"localhost:17070\",\"channel_creds\":[{\"type\":\"insecure\"}]},{\"server_uri\":\"localhost:17071\",\"channel_creds\":[{\"type\":\"insecure\"}]}],\"node\":{\"id\":\"test\"}}")

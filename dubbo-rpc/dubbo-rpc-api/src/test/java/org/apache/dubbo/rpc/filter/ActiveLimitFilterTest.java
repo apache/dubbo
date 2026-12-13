@@ -21,17 +21,22 @@ import org.apache.dubbo.rpc.Invocation;
 import org.apache.dubbo.rpc.Invoker;
 import org.apache.dubbo.rpc.Result;
 import org.apache.dubbo.rpc.RpcException;
+import org.apache.dubbo.rpc.RpcInvocation;
 import org.apache.dubbo.rpc.RpcStatus;
+import org.apache.dubbo.rpc.TimeoutCountDown;
 import org.apache.dubbo.rpc.support.BlockMyInvoker;
 import org.apache.dubbo.rpc.support.MockInvocation;
 import org.apache.dubbo.rpc.support.MyInvoker;
 import org.apache.dubbo.rpc.support.RuntimeExceptionInvoker;
 
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
@@ -43,6 +48,85 @@ import static org.junit.jupiter.api.Assertions.fail;
 class ActiveLimitFilterTest {
 
     ActiveLimitFilter activeLimitFilter = new ActiveLimitFilter();
+
+    @Test
+    void expiredCallCannotTakeAnAvailableSlotOrReleaseSomeoneElses() {
+        URL url = URL.valueOf("test://test:11/expired?actives=2");
+        RpcInvocation invocation = budget(0);
+        MyInvoker<Object> invoker = new MyInvoker<>(url);
+        RpcStatus.beginCount(url, "call");
+        try {
+            RpcException error =
+                    Assertions.assertThrows(RpcException.class, () -> activeLimitFilter.invoke(invoker, invocation));
+            assertEquals(RpcException.TIMEOUT_EXCEPTION, error.getCode());
+            activeLimitFilter.onError(error, invoker, invocation);
+            assertEquals(1, RpcStatus.getStatus(url, "call").getActive());
+        } finally {
+            RpcStatus.endCount(url, "call", 0, true);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {0, 1500})
+    void shorterCallDeadlineWinsWhileWaitingForAnActiveSlot(int timeout) {
+        URL url = URL.valueOf("test://test:11/wait?actives=1&timeout=" + timeout);
+        MyInvoker<Object> invoker = new MyInvoker<>(url);
+        RpcStatus.beginCount(url, "call");
+        try {
+            RpcInvocation invocation = budget(60);
+            RpcException error =
+                    Assertions.assertThrows(RpcException.class, () -> activeLimitFilter.invoke(invoker, invocation));
+            assertEquals(RpcException.TIMEOUT_EXCEPTION, error.getCode());
+            activeLimitFilter.onError(error, invoker, invocation);
+            assertEquals(1, RpcStatus.getStatus(url, "call").getActive());
+        } finally {
+            RpcStatus.endCount(url, "call", 0, true);
+        }
+    }
+
+    @Test
+    void methodLimitCanWinAndDownstreamLimitStillReleasesExactlyOnce() {
+        URL url = URL.valueOf("test://test:11/method?actives=1&timeout=10");
+        MyInvoker<Object> invoker = new MyInvoker<>(url);
+        RpcInvocation owner = budget(5000);
+        activeLimitFilter.invoke(invoker, owner);
+        RpcInvocation blocked = budget(5000);
+        RpcException error =
+                Assertions.assertThrows(RpcException.class, () -> activeLimitFilter.invoke(invoker, blocked));
+        assertEquals(RpcException.LIMIT_EXCEEDED_EXCEPTION, error.getCode());
+        activeLimitFilter.onError(error, invoker, blocked);
+        assertEquals(1, RpcStatus.getStatus(url, "call").getActive());
+        activeLimitFilter.onError(error, invoker, owner);
+        activeLimitFilter.onError(error, invoker, owner);
+        assertEquals(0, RpcStatus.getStatus(url, "call").getActive());
+    }
+
+    @Test
+    void interruptedWaitRestoresTheInterruptAndLeavesTheOwnerAlone() {
+        URL url = URL.valueOf("test://test:11/interrupted?actives=1&timeout=2000");
+        MyInvoker<Object> invoker = new MyInvoker<>(url);
+        RpcStatus.beginCount(url, "call");
+        try {
+            RpcInvocation invocation = budget(5000);
+            Thread.currentThread().interrupt();
+            RpcException error =
+                    Assertions.assertThrows(RpcException.class, () -> activeLimitFilter.invoke(invoker, invocation));
+            Assertions.assertTrue(Thread.interrupted());
+            Assertions.assertInstanceOf(InterruptedException.class, error.getCause());
+            activeLimitFilter.onError(error, invoker, invocation);
+            assertEquals(1, RpcStatus.getStatus(url, "call").getActive());
+        } finally {
+            Thread.interrupted();
+            RpcStatus.endCount(url, "call", 0, true);
+        }
+    }
+
+    private static RpcInvocation budget(long millis) {
+        RpcInvocation invocation = new RpcInvocation();
+        invocation.setMethodName("call");
+        invocation.put(TimeoutCountDown.CALL_ATTRIBUTE, TimeoutCountDown.newCountDown(millis, TimeUnit.MILLISECONDS));
+        return invocation;
+    }
 
     @Test
     void testInvokeNoActives() {

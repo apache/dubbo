@@ -57,7 +57,7 @@ public final class NativeCertificate extends ProviderCert {
     public void checkValidity() {
         if (identity != null) {
             try {
-                identity.leaf.checkValidity();
+                identity.checkValidity();
             } catch (Exception error) {
                 throw new IllegalStateException("xDS identity certificate has expired", error);
             }

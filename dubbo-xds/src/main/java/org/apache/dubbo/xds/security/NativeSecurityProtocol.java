@@ -32,9 +32,9 @@ import org.apache.dubbo.xds.traffic.XdsAdmissionInvoker;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.apache.dubbo.common.constants.CommonConstants.ANYHOST_KEY;
@@ -47,8 +47,12 @@ import static org.apache.dubbo.rpc.cluster.Constants.EXPORT_KEY;
         order = 1000)
 public final class NativeSecurityProtocol implements Protocol {
     private final Protocol delegate;
-    private final Set<OwnedExporter<?>> exporters = ConcurrentHashMap.newKeySet();
-    private final Set<Integer> ports = ConcurrentHashMap.newKeySet();
+    private final Set<OwnedExporter<?>> exporters = new HashSet<>();
+    private final Set<ServerLease> leases = new HashSet<>();
+    private final Set<ServerLease> pendingExports = new HashSet<>();
+    private boolean destroyed;
+    private boolean destroying;
+    private boolean delegateDestroyed;
 
     public NativeSecurityProtocol(Protocol delegate) {
         this.delegate = delegate;
@@ -66,6 +70,9 @@ public final class NativeSecurityProtocol implements Protocol {
 
     @Override
     public <T> Exporter<T> export(Invoker<T> invoker) {
+        synchronized (this) {
+            checkActive();
+        }
         URL origin = invoker.getUrl();
         URL provider = origin;
         List<URL> sources = new ArrayList<>();
@@ -128,16 +135,75 @@ public final class NativeSecurityProtocol implements Protocol {
             host = ANYHOST_VALUE;
         }
         String address = (host.contains(":") ? "[" + host + "]" : host) + ":" + port;
-        ServerLease lease = XdsServerBindings.acquire(bootstrap, address, port);
-        ports.add(port);
+        ServerLease lease =
+                XdsServerBindings.acquire(bootstrap, address, port, provider.getOrDefaultApplicationModel());
+        OwnedExporter<T> exported = null;
+        boolean delegated = false;
         try {
+            synchronized (this) {
+                leases.add(lease);
+                pendingExports.add(lease);
+                checkActive();
+            }
             lease.awaitInitial(wait);
-            OwnedExporter<T> exported = new OwnedExporter<>(delegate.export(invoker), lease);
-            exporters.add(exported);
+            synchronized (this) {
+                checkActive();
+                delegated = true;
+                lease.beginExport();
+            }
+            exported = new OwnedExporter<>(delegate.export(invoker), lease);
+            bindTransport(lease, provider);
+            synchronized (this) {
+                // Keep the cleanup handle even if destroy won while delegate.export was outside our monitor.
+                exporters.add(exported);
+                checkActive();
+                lease.markExported();
+                pendingExports.remove(lease);
+            }
             return exported;
         } catch (RuntimeException | Error error) {
+            if (delegated && exported == null) {
+                // A throwing export may already have opened a socket; keep any real transport evidence.
+                bindTransport(lease, provider);
+            }
+            if (exported != null) {
+                try {
+                    exported.unexport();
+                } catch (RuntimeException | Error cleanup) {
+                    error.addSuppressed(cleanup);
+                }
+            }
             lease.close();
             throw error;
+        } finally {
+            boolean discard;
+            synchronized (this) {
+                pendingExports.remove(lease);
+                // No delegate call means no possible socket was created by this attempt. A concurrent
+                // successful destroy can safely acknowledge just this canceled reservation.
+                discard = destroyed && delegateDestroyed && !delegated;
+                if (discard) {
+                    leases.remove(lease);
+                }
+            }
+            if (discard) {
+                XdsServerBindings.discardRetired(lease);
+            }
+        }
+    }
+
+    private void bindTransport(ServerLease lease, URL provider) {
+        try {
+            lease.bindTransport(provider, delegate.getServers());
+        } catch (RuntimeException unavailable) {
+            // Successful export without supported transport introspection is explicitly unproven.
+            lease.bindTransport(provider, null);
+        }
+    }
+
+    private void checkActive() {
+        if (destroyed) {
+            throw new IllegalStateException("Native security protocol is destroyed");
         }
     }
 
@@ -152,13 +218,61 @@ public final class NativeSecurityProtocol implements Protocol {
 
     @Override
     public void destroy() {
+        List<ServerLease> retiring;
+        Set<ServerLease> covered;
+        List<OwnedExporter<?>> closing;
+        synchronized (this) {
+            if (destroying || (delegateDestroyed && leases.isEmpty() && exporters.isEmpty())) {
+                return;
+            }
+            destroyed = true;
+            destroying = true;
+            retiring = new ArrayList<>(leases);
+            covered = new HashSet<>(leases);
+            // An export outside our monitor can create a socket *after* delegate.destroy closes servers.
+            // Its guard/handle cannot be acknowledged by this destroy attempt.
+            covered.removeAll(pendingExports);
+            closing = new ArrayList<>();
+            for (OwnedExporter<?> exporter : exporters) {
+                if (covered.contains(exporter.lease)) {
+                    closing.add(exporter);
+                }
+            }
+        }
         try {
-            delegate.destroy();
+            retiring.forEach(ServerLease::retire);
+            try {
+                delegate.destroy();
+            } catch (RuntimeException | Error error) {
+                // No generation-isolated transport lookup exists: uncertainty revokes even a shared port.
+                retiring.forEach(ServerLease::failClosed);
+                throw error;
+            }
+            // A normal destroy return is not close confirmation (registry/shared transports may
+            // remain live). Retain both the generation guard and cleanup handles for another attempt.
+            covered.removeIf(lease -> {
+                if (XdsServerBindings.discardRetired(lease)) {
+                    return false;
+                }
+                lease.failClosed();
+                return true;
+            });
+            closing.removeIf(exporter -> !covered.contains(exporter.lease));
+            synchronized (this) {
+                delegateDestroyed = true;
+                closing.forEach(OwnedExporter::release);
+                exporters.removeAll(closing);
+                leases.removeAll(covered);
+            }
         } finally {
-            exporters.forEach(OwnedExporter::release);
-            exporters.clear();
-            ports.forEach(XdsServerBindings::discardRetired);
-            ports.clear();
+            // State is already retired, so another framework's readiness never waits for this cleanup.
+            try {
+                retiring.forEach(ServerLease::cleanup);
+            } finally {
+                synchronized (this) {
+                    destroying = false;
+                }
+            }
         }
     }
 
@@ -166,6 +280,7 @@ public final class NativeSecurityProtocol implements Protocol {
         final Exporter<T> delegate;
         final ServerLease lease;
         final AtomicBoolean closed = new AtomicBoolean();
+        final AtomicBoolean unexporting = new AtomicBoolean();
 
         OwnedExporter(Exporter<T> delegate, ServerLease lease) {
             this.delegate = delegate;
@@ -189,20 +304,36 @@ public final class NativeSecurityProtocol implements Protocol {
 
         @Override
         public void unexport() {
-            if (closed.compareAndSet(false, true)) {
+            if (closed.get() || !unexporting.compareAndSet(false, true)) {
+                return;
+            }
+            try {
+                if (closed.get()) {
+                    return;
+                }
                 try {
                     delegate.unexport();
-                } finally {
-                    lease.close();
+                } catch (RuntimeException | Error error) {
+                    // Preserve this handle for another unexport/destroy; failure is not socket-close proof.
+                    lease.failClosed();
+                    throw error;
+                }
+                closed.set(true);
+                synchronized (NativeSecurityProtocol.this) {
                     exporters.remove(this);
+                }
+            } finally {
+                try {
+                    lease.close();
+                } finally {
+                    unexporting.set(false);
                 }
             }
         }
 
         void release() {
-            if (closed.compareAndSet(false, true)) {
-                lease.close();
-            }
+            // Retirement was done before delegate.destroy, even if unexport is still in its delegate.
+            closed.set(true);
         }
     }
 }
