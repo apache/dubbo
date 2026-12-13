@@ -50,10 +50,7 @@ public class NettyChannelHandler extends ChannelInboundHandlerAdapter {
         // fallback: an idle connection must be closed here, otherwise a socket that dies without a TCP
         // FIN (e.g. a dropped network path) stays ESTABLISHED on the server forever.
         if (evt instanceof IdleStateEvent) {
-            io.netty.channel.Channel ch = ctx.channel();
-            if (logger.isInfoEnabled()) {
-                logger.info("IdleStateEvent triggered, close channel {}", ch);
-            }
+            logger.info("IdleStateEvent triggered, close channel {}", ctx.channel());
             ctx.close();
         }
         super.userEventTriggered(ctx, evt);

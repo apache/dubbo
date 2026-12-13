@@ -27,11 +27,13 @@ import org.apache.dubbo.rpc.model.FrameworkModel;
 import java.net.Socket;
 import java.util.concurrent.TimeUnit;
 
+import io.netty.channel.ChannelHandlerContext;
 import io.netty.handler.timeout.IdleStateEvent;
 import io.netty.handler.timeout.IdleStateHandler;
 import org.awaitility.Awaitility;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.mockito.Mockito;
 
 import static org.apache.dubbo.common.constants.CommonConstants.EXT_PROTOCOL;
 
@@ -41,12 +43,24 @@ import static org.apache.dubbo.common.constants.CommonConstants.EXT_PROTOCOL;
  * <p>
  * The former behavior suppresses {@code HeaderExchangeServer}'s CloseTimerTask fallback and leaves dead
  * sockets in ESTABLISHED forever. An accepted child channel must carry an {@link IdleStateHandler} and must
- * be closed when a read-idle event fires, matching the plain NettyServer and the netty3 port unification server.
+ * be closed when a all-idle event fires, matching the plain NettyServer and the netty3 port unification server.
  */
 class NettyPortUnificationServerIdleTest {
 
     @Test
-    void acceptedChannelInstallsIdleDetectionAndClosesOnReadIdle() throws Throwable {
+    void forwardsNonIdleEventsWithoutClosingChannel() throws Exception {
+        NettyChannelHandler handler = new NettyChannelHandler(null, null, null);
+        ChannelHandlerContext context = Mockito.mock(ChannelHandlerContext.class);
+        Object event = new Object();
+
+        handler.userEventTriggered(context, event);
+
+        Mockito.verify(context).fireUserEventTriggered(event);
+        Mockito.verify(context, Mockito.never()).close();
+    }
+
+    @Test
+    void acceptedChannelInstallsIdleDetectionAndClosesOnAllIdle() throws Throwable {
         FrameworkModel framework = new FrameworkModel();
         ApplicationModel application = framework.newApplication();
         application.getApplicationConfigManager().setApplication(new ApplicationConfig("idle-test"));
@@ -75,8 +89,8 @@ class NettyPortUnificationServerIdleTest {
                     clientChannel.pipeline().get(IdleStateHandler.class),
                     "accepted channel has no IdleStateHandler, so half-open sockets are never reclaimed");
 
-            // Firing the read-idle event must close the socket and unregister the Dubbo channel.
-            clientChannel.pipeline().fireUserEventTriggered(IdleStateEvent.READER_IDLE_STATE_EVENT);
+            // Firing the all-idle event must close the socket and unregister the Dubbo channel.
+            clientChannel.pipeline().fireUserEventTriggered(IdleStateEvent.ALL_IDLE_STATE_EVENT);
 
             Awaitility.await().atMost(10, TimeUnit.SECONDS).untilAsserted(() -> {
                 Assertions.assertTrue(server.getChannels().isEmpty(), "idle channel was not closed");
@@ -115,7 +129,9 @@ class NettyPortUnificationServerIdleTest {
 
             io.netty.channel.Channel clientChannel =
                     ((NettyChannel) server.getChannels().iterator().next()).getNioChannel();
-            Assertions.assertNotNull(clientChannel.pipeline().get(IdleStateHandler.class));
+            IdleStateHandler idleHandler = clientChannel.pipeline().get(IdleStateHandler.class);
+            Assertions.assertNotNull(idleHandler);
+            Assertions.assertEquals(200000, idleHandler.getAllIdleTimeInMillis());
 
             client.close();
         } finally {

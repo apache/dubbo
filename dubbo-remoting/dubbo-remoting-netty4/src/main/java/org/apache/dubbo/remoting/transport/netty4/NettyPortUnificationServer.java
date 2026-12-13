@@ -190,7 +190,7 @@ public class NettyPortUnificationServer extends AbstractPortUnificationServer {
                 .childHandler(new ChannelInitializer<SocketChannel>() {
                     @Override
                     protected void initChannel(SocketChannel ch) throws Exception {
-                        // Read-idle detection is required here: canHandleIdle() reports that this server
+                        // All-idle detection is required here: canHandleIdle() reports that this server
                         // closes its own idle connections, which suppresses HeaderExchangeServer's
                         // CloseTimerTask fallback. Without it, sockets that die without a TCP FIN (e.g. a
                         // dropped network path) are never reclaimed. Mirrors NettyServer and the netty3
