@@ -32,6 +32,8 @@
             </includes>
             <excludes>
                 <exclude>**/target/**</exclude>
+                <exclude>**/.tmp/**</exclude>
+                <exclude>**/.git.exec.error</exclude>
                 <exclude>**/build/**</exclude>
                 <exclude>**/eclipse-classes/**</exclude>
                 <exclude>*.enc</exclude>
