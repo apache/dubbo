@@ -30,6 +30,7 @@ import org.apache.dubbo.remoting.api.WireProtocol;
 import org.apache.dubbo.remoting.api.pu.AbstractPortUnificationServer;
 import org.apache.dubbo.remoting.transport.dispatcher.ChannelHandlers;
 import org.apache.dubbo.remoting.transport.netty4.ssl.SslContexts;
+import org.apache.dubbo.remoting.utils.UrlUtils;
 
 import java.net.InetSocketAddress;
 import java.util.ArrayList;
@@ -53,6 +54,7 @@ import io.netty.channel.ChannelOption;
 import io.netty.channel.ChannelPipeline;
 import io.netty.channel.EventLoopGroup;
 import io.netty.channel.socket.SocketChannel;
+import io.netty.handler.timeout.IdleStateHandler;
 import io.netty.util.concurrent.EventExecutor;
 import io.netty.util.concurrent.Future;
 import io.netty.util.concurrent.ImmediateEventExecutor;
@@ -188,8 +190,14 @@ public class NettyPortUnificationServer extends AbstractPortUnificationServer {
                 .childHandler(new ChannelInitializer<SocketChannel>() {
                     @Override
                     protected void initChannel(SocketChannel ch) throws Exception {
-                        // Do not add idle state handler here, because it should be added in the protocol handler.
+                        // All-idle detection is required here: canHandleIdle() reports that this server
+                        // closes its own idle connections, which suppresses HeaderExchangeServer's
+                        // CloseTimerTask fallback. Without it, sockets that die without a TCP FIN (e.g. a
+                        // dropped network path) are never reclaimed. Mirrors NettyServer and the netty3
+                        // port unification server.
                         final ChannelPipeline p = ch.pipeline();
+                        int closeTimeout = UrlUtils.getCloseTimeout(getUrl());
+                        p.addLast("idle-state-handler", new IdleStateHandler(0, 0, closeTimeout, MILLISECONDS));
                         NettyChannelHandler nettyChannelHandler =
                                 new NettyChannelHandler(dubboChannels, getUrl(), NettyPortUnificationServer.this);
                         NettyPortUnificationServerHandler puHandler = new NettyPortUnificationServerHandler(

@@ -20,4 +20,10 @@ import org.apache.dubbo.metadata.MetadataInfo;
 
 interface MetadataFetcher {
     MetadataInfo fetch(XdsEndpoint business, XdsEndpoint metadata, MetadataEntryOptions options) throws Exception;
+
+    default MetadataInfo fetch(
+            XdsEndpoint business, XdsEndpoint metadata, MetadataEntryOptions options, RevisionCache revisions)
+            throws Exception {
+        return fetch(business, metadata, options);
+    }
 }

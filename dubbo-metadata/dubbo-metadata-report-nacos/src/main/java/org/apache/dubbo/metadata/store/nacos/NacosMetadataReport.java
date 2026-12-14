@@ -40,7 +40,6 @@ import org.apache.dubbo.metadata.report.support.AbstractMetadataReport;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
@@ -182,6 +181,8 @@ public class NacosMetadataReport extends AbstractMetadataReport {
         Map<String, String> parameters = url.getParameters(of(PropertyKeyConst.class));
         // Put all parameters
         properties.putAll(parameters);
+        if (StringUtils.isNotEmpty(url.getUsername())) properties.put(PropertyKeyConst.USERNAME, url.getUsername());
+        if (StringUtils.isNotEmpty(url.getPassword())) properties.put(PropertyKeyConst.PASSWORD, url.getPassword());
     }
 
     private static void putPropertyIfAbsent(URL url, Properties properties, String propertyName) {
@@ -516,7 +517,7 @@ public class NacosMetadataReport extends AbstractMetadataReport {
             this.serviceKey = dataId;
             this.dataId = dataId;
             this.groupId = groupId;
-            this.listeners = new HashSet<>();
+            this.listeners = ConcurrentHashMap.newKeySet();
         }
 
         public void addListeners(MappingListener mappingListener) {
@@ -533,13 +534,17 @@ public class NacosMetadataReport extends AbstractMetadataReport {
 
         @Override
         public void process(ConfigChangedEvent event) {
-            if (ConfigChangeType.DELETED == event.getChangeType()) {
-                return;
-            }
-            if (!dataId.equals(event.getKey()) || !groupId.equals(event.getGroup())) {
+            if ((!dataId.equals(event.getKey())
+                            && !NacosConfigServiceWrapper.handleInnerSymbol(dataId)
+                                    .equals(event.getKey()))
+                    || !groupId.equals(event.getGroup())) {
                 return;
             }
 
+            if (ConfigChangeType.DELETED == event.getChangeType()) {
+                listeners.forEach(listener -> listener.onMappingDeleted(serviceKey));
+                return;
+            }
             Set<String> apps = getAppNames(event.getContent());
 
             MappingChangedEvent mappingChangedEvent = new MappingChangedEvent(serviceKey, apps);
