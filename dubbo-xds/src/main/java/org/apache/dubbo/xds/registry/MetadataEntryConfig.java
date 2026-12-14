@@ -40,8 +40,12 @@ final class MetadataEntryConfig {
     private final Map<DiscoveryTarget, Map<String, String>> targets = new LinkedHashMap<>();
     final String namespace;
     final String domain;
+    final GatewayRoute gateway;
 
     MetadataEntryConfig(URL reference, URL registry) {
+        String address = reference.getParameter(GatewayRoute.ADDRESS);
+        String identity = reference.getParameter(GatewayRoute.IDENTITY);
+        gateway = address == null && identity == null ? null : new GatewayRoute(address, identity);
         for (String field : FIELDS) {
             String value = MetadataEntryOptions.parameter(reference, registry, "xds.metadata." + field, null);
             if (value != null) defaults.put(field, value);
@@ -97,12 +101,13 @@ final class MetadataEntryConfig {
         MetadataEntryConfig value = (MetadataEntryConfig) other;
         return defaults.equals(value.defaults)
                 && targets.equals(value.targets)
+                && Objects.equals(gateway, value.gateway)
                 && Objects.equals(namespace, value.namespace)
                 && domain.equals(value.domain);
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(defaults, targets, namespace, domain);
+        return Objects.hash(defaults, targets, namespace, domain, gateway);
     }
 }

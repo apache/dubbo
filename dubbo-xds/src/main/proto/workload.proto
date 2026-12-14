@@ -1,0 +1,137 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one or more
+ * contributor license agreements. See the NOTICE file distributed with
+ * this work for additional information regarding copyright ownership.
+ * The ASF licenses this file to You under the Apache License, Version 2.0
+ * (the "License"); you may not use this file except in compliance with
+ * the License. You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+syntax = "proto3";
+
+package dubbo.platform.v2;
+
+option go_package = "github.com/apache/dubbo-admin/api/workload/v2;workloadv2";
+option java_multiple_files = true;
+option java_outer_classname = "WorkloadProtocol";
+option java_package = "org.apache.dubbo.xds.workload.v2";
+
+// Pod-local gRPC over a dedicated Unix domain socket. One owner per socket.
+// Both messages replace previous state in full. This service never proxies RPCs.
+service Workload {
+  rpc Sync(SyncRequest) returns (SyncResponse);
+}
+
+// Equality uses all four fields. Empty group and version are literal defaults.
+message Contract {
+  string interface_name = 1 [json_name = "interface"];
+  string group = 2;
+  string version = 3;
+  string protocol = 4; // tri
+}
+
+message ApplicationNames {
+  repeated string names = 1; // Sorted, unique app names. Never network addresses.
+}
+
+message SyncRequest {
+  string application = 1; // DNS subdomain
+  int32 port = 2; // Workload port in [1, 65535], also required for consumers.
+  string incarnation = 3; // Lowercase UUID, renewed on application restart.
+  string sdk_version = 4;
+  string capabilities = 5; // Informational, currently "triple-v1".
+  bool started = 6;
+  bool ready = 7; // Only a started provider may advertise ready.
+  bool stopping = 8; // Withdraw. Both started and ready must be false.
+  repeated Contract providers = 9;
+  repeated Contract references = 10;
+  // Send fields 11 and 12 only after negotiating revision-v1.
+  string metadata_revision = 11; // Ready provider's Dubbo revision, 32 lowercase hex digits.
+  map<string, ApplicationNames> mapping_candidates = 12; // Keyed by referenced interface.
+  Calls served = 13;
+  repeated Report reports = 14;
+}
+
+message SyncResponse {
+  // Required true on success, including an authoritative empty snapshot.
+  bool complete = 1;
+  repeated Binding bindings = 2;
+  repeated Issue unresolved = 3;
+  string metadata_protocol = 4; // "revision-v1" enables optional metadata fields.
+  map<string, RevisionSet> metadata_revisions = 5; // Keyed by exact local target URI.
+}
+
+message Binding {
+  Contract contract = 1;
+  string application = 2;
+  string target = 3; // tri://<authorized service hostname>:<service port>
+  // Both present for imported targets only.
+  optional string gateway_address = 4;
+  optional string gateway_identity = 5;
+}
+
+message Issue {
+  Contract contract = 1;
+  string reason = 2;
+}
+
+// Hints only. EDS remains authoritative for endpoint membership and addresses.
+message RevisionSet {
+  string application = 1;
+  string generation = 2;
+  repeated string revisions = 3;
+  string authority = 4;
+  map<string, string> members = 5; // Opaque endpoint fingerprint to membership stamp.
+}
+
+// Optional cumulative diagnostics. All counters are non-negative.
+message Calls {
+  int64 successful = 1;
+  int64 errors = 2;
+  int64 elapsed_micros = 3;
+}
+
+message Report {
+  string target = 1;
+  string connection = 2;
+  int32 available = 3;
+  bool ready = 4;
+  int64 timeout_millis = 5;
+  string route = 6;
+  repeated ResourceReport resources = 7;
+  repeated DestinationReport destinations = 8;
+  MetadataReads metadata_reads = 9; // Requires revision-v1.
+}
+
+message ResourceReport {
+  string kind = 1;
+  string name = 2;
+  string status = 3;
+  string version = 4;
+  int64 accepted_at = 5; // Unix epoch milliseconds
+}
+
+message DestinationReport {
+  string cluster = 1;
+  int64 weight = 2;
+  int64 max_requests = 3;
+  int64 successful = 4;
+  int64 errors = 5;
+  int64 elapsed_micros = 6;
+  Calls logical = 7;
+  string last_hit = 8;
+}
+
+message MetadataReads {
+  int64 confirmed = 1;
+  int64 center = 2;
+  int64 direct = 3;
+}

@@ -16,6 +16,7 @@
  */
 package org.apache.dubbo.xds.traffic;
 
+import org.apache.dubbo.metadata.MetadataService;
 import org.apache.dubbo.rpc.CancellationContext;
 import org.apache.dubbo.rpc.Invocation;
 import org.apache.dubbo.rpc.Invoker;
@@ -112,6 +113,10 @@ public final class XdsAdmissionInvoker<T> extends InvokerWrapper<T> {
                 stats.started(cluster, endpoint.getLocality().getLocality());
         CancellationContext streaming = null;
         XdsOutlierDetector.AttemptPermit outcome = null;
+        XdsRouteSelection routeSelection = (XdsRouteSelection) invocation.get(XdsRouteSelection.ATTRIBUTE);
+        boolean business =
+                getInterface() != MetadataService.class && routeSelection != null && routeSelection.counts != null;
+        long start = business ? System.nanoTime() : 0;
         try {
             if (TripleInvoker.resolveMethodDescriptor(getUrl(), invocation).getRpcType() != RpcType.UNARY) {
                 streaming = (CancellationContext) invocation.get(TripleInvoker.STREAM_CANCELLATION_ATTRIBUTE);
@@ -147,6 +152,7 @@ public final class XdsAdmissionInvoker<T> extends InvokerWrapper<T> {
                     Throwable terminal = error == null && response != null ? response.getException() : error;
                     finished(terminalOutcome, terminal);
                     attempt.finished(terminal);
+                    if (business) routeSelection.counts.finishAttempt(start, terminal, response);
                     permit.close();
                     diagnostics.finish(terminal, null);
                 } else if (error != null || (response != null && response.hasException())) {
@@ -156,6 +162,7 @@ public final class XdsAdmissionInvoker<T> extends InvokerWrapper<T> {
             return result;
         } catch (RuntimeException | Error error) {
             if (streaming != null) streaming.cancel(error);
+            else if (business) routeSelection.counts.attempts.finish(start, error);
             finished(outcome, error);
             attempt.finished(error);
             permit.close();

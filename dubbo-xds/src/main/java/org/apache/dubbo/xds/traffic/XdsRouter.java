@@ -125,7 +125,8 @@ public final class XdsRouter extends AbstractRouter implements PreRoutingRouter 
         List<List<Invoker<T>>> services = new ArrayList<>(targets.values());
         List<Invoker<T>> service = services.get(ThreadLocalRandom.current().nextInt(services.size()));
         URL address = service.get(0).getUrl();
-        Snapshot snapshot = NativeTlsAdapter.endpoint(address).getSnapshot();
+        XdsEndpoint source = NativeTlsAdapter.endpoint(address);
+        Snapshot snapshot = source.getSnapshot();
         if (snapshot == null
                 || snapshot.getListener() == null
                 || snapshot.getRoutes().isEmpty()) {
@@ -165,6 +166,7 @@ public final class XdsRouter extends AbstractRouter implements PreRoutingRouter 
                         invocation.get(XdsHashPolicy.REFERENCE_ID_ATTRIBUTE) == null
                                 ? referenceId
                                 : (Long) invocation.get(XdsHashPolicy.REFERENCE_ID_ATTRIBUTE)));
+        selected.counts = source.counters(route[0].getRoute().getName(), selected.getCluster());
         invocation.put(XdsRouteSelection.ATTRIBUTE, selected);
         XdsDiagnostics.route(invocation, selected);
         List<Invoker<T>> candidates = candidates(service, selected);

@@ -25,7 +25,7 @@ see the [operations guide](OPERATIONS.md) for deployment and diagnosis.
 
 The module currently provides bootstrap loading, a process-wide shared ADS
 runtime, LDS/RDS/CDS/EDS subscriptions and resource graphs, and application-level
-ServiceDiscovery with per-instance MetadataService V1 lookup. The client TLS
+ServiceDiscovery with MetadataService V1 and optional managed revision lookup. The client TLS
 adapter reads bootstrap file providers, validates PKIX chains and xDS SANs,
 and isolates connections by target, policy and certificate generation.
 Provider LDS activation and transport-entry RBAC protect MetadataService
@@ -67,7 +67,119 @@ and discovery handoffs complete. Slow consumers can delay other targets on
 that stream. Repeated connection errors may be coalesced per watcher while a
 notification is queued. A queued resource delivery separates error batches.
 
-## Discovery configuration
+## Managed applications on Kubernetes
+
+For a namespace enrolled by Dubbo Admin, add `org.apache.dubbo:dubbo-xds` to
+your existing Dubbo application at the same version as the rest of Dubbo.
+For a modular Java runtime also include `dubbo-config-api` and `dubbo-rpc-dubbo`. Package the runtime dependencies
+including `grpc-netty-shaded` and its Linux epoll transport. Use one Dubbo
+application per Deployment. If your application does not specify a name,
+the SDK uses the injected `DUBBO_XDS_MANAGED_APPLICATION` default from the
+Pod template annotation `dubbo.apache.org/application` or the logical Service
+name. The latter comes from the first available label among `dubbo.apache.org/service`,
+`app.kubernetes.io/name` and `app`, falling back to the Deployment name. The [managed example](../dubbo-test/xds/src/main/java/org/apache/dubbo/xds/test/ManagedApplication.java)
+uses ordinary exports and references. No registry, bootstrap path, discovery
+target or gateway JVM properties are needed in the application.
+
+The controller injects the local workload agent and selects Istio's
+`grpc-agent` template. An injected `DUBBO_XDS_MANAGED_SOCKET` activates
+the application listener. It defaults to Triple on port 50051, instance
+registration and MetadataService V1 on the same port. You may set a fixed
+`dubbo.protocol.port`. The managed path requires a single Triple protocol.
+It leaves manually configured registries alone. For traditional applications
+set the Pod template label `dubbo.apache.org/managed: "false"` before
+deployment so the Pod does not depend on managed registration for readiness.
+
+The SDK declares its exports and references over the local socket using
+[Workload v2](src/main/proto/workload.proto). Only `UNIMPLEMENTED` triggers
+fallback to the old v1 RPC. A complete empty snapshot removes bindings.
+ADS and certificate delivery continue to use Istio's pilot-agent. Discovery
+matches interface, group, version and protocol. An empty or ambiguous mapping
+stays unresolved until the provider becomes available or an operator binds the
+reference in Admin. An explicit `provided-by` retains manual target selection.
+In the managed path startup checks default to disabled so a consumer may start
+before its provider. Gate readiness on local serving state for applications
+with reciprocal dependencies.
+
+### Interface mapping and application metadata
+
+The default managed path only needs the local `dubbo-agent`. The controller
+resolves the Dubbo application separately from its Service name. For example,
+a provider named `trade-orders` can use the Pod template label
+`dubbo.apache.org/service: inventory` and annotation
+`dubbo.apache.org/application: trade-orders`. Set both on the Deployment's
+Pod template when using different names with Nacos, ZooKeeper or dual
+registration. Consumers can subscribe to `tri://inventory.apps.svc.cluster.local:50051`
+automatically in namespace `apps`. Use the Service port for the subscription.
+EDS supplies the workload port.
+
+A ready provider reports the revision that Dubbo calculated for its complete
+application metadata. For a local binding with compatible replicas, each
+EDS endpoint confirms its current revision through MetadataService V1.
+Matching endpoints on the same target and transport security context can
+share a verified payload. The SDK validates the application and revision
+before filtering by protocol and port. Old deployments, missing hints,
+gateways and separate metadata listeners retain per-endpoint V1 discovery.
+
+Select runtime dependencies by metadata center, independently of the
+instance source used by the agent. Use the same Dubbo version on both sides.
+
+| Metadata source | Additional dependency |
+| --- | --- |
+| Direct MetadataService V1 | None |
+| Nacos | `org.apache.dubbo:dubbo-metadata-report-nacos` and its transitive dependencies |
+| ZooKeeper | `org.apache.dubbo:dubbo-metadata-report-zookeeper` and its transitive dependencies |
+
+The SDK reuses Dubbo's existing MetadataReport and service mapping APIs.
+With the default Admin installation the webhook
+sets `DUBBO_XDS_MANAGED_REPORT_ADDRESS` and, when configured, the Nacos
+`NAMESPACE` and Secret-backed `USERNAME` and `PASSWORD` under the same
+`DUBBO_XDS_MANAGED_REPORT_` prefix. Leave both the registry and metadata
+report address unset. An explicit registry disables managed discovery.
+An explicit report keeps its own credentials and settings. Set
+`dubbo.xds.managed.metadata-center=false` to opt out of managed reporting.
+
+Without a matching adapter and client, automatic selection keeps direct V1
+discovery. Explicitly requiring an unavailable adapter fails startup with
+the required dependency name.
+For manual configuration, include the matching metadata report adapter
+and opt in on both sides with a single explicit report.
+
+```properties
+dubbo.xds.managed.metadata-center=true
+dubbo.metadata-report.address=nacos://nacos.dubbo-system.svc:8848
+```
+
+For ZooKeeper use `zookeeper://zookeeper.dubbo-system.svc:2181` with the
+appropriate ZooKeeper client. Substitute the actual service name, port and
+credentials for your installation. Leave the Dubbo registry unset.
+The flag enables standard interface mapping publication and application
+metadata reporting by default. Providers can explicitly disable metadata
+publication with `dubbo.metadata-report.report-metadata=false`.
+Consumers share a watch for each referenced interface, apply deletion and
+recreation events, reconcile every 15 seconds and expire stale candidates
+after 30 seconds. Application
+names only break ties between otherwise eligible local providers in Auto
+mode. Inconsistent replica observations, multiple matches or no match
+leave such ties unresolved. A pin or disabled reference takes precedence.
+A failed or slow center read falls back to a direct lookup by revision
+after at most one second of waiting on the center. Providers retain their
+local revision during asynchronous publication and retry failed writes.
+On scale-out, matching Pod and process identities keep their existing TTL.
+Changed endpoints must confirm their revision again, even on a reused IP.
+A payload with a mismatched application or revision is rejected.
+
+### Application lifecycle and diagnostics
+
+The SDK reports configuration acceptance, effective destinations and unary
+call counters. The transport attachment `dubbo-xds-receipt` is reserved for
+matching successful unary responses to a provider process and is consumed by
+the SDK. It is not an authentication mechanism. On shutdown the managed
+provider stops admitting new unary work, requests withdrawal and waits for
+in-flight calls within Dubbo's shutdown budget. Allow adequate Pod termination
+grace time for withdrawal and the ordinary Dubbo shutdown sequence.
+
+## Manual discovery configuration
 
 Configure the registry address as `xds://localhost`, registry type `service`,
 and provider register mode `instance`. Remote workload registration is owned
@@ -411,7 +523,7 @@ it is a test-only dependency of this optional module.
 | Diagnostics | Resource/graph state, metadata status and cause types, load counts and certificate-provider validity; no credential or payload dumps |
 | JWT/CUSTOM and outlier detection | Not part of the declared end-to-end Istio support contract in this guide |
 | Per-try timeout, hedging and proxy-only retry | Ignored where accepted by the selected gRPC baseline; no proxy execution semantics |
-| Revision / interface-application mapping | Excluded; configure explicit Services and use direct MetadataService lookup |
+| Revision / interface-application mapping | Managed applications use agent bindings and verified revisions with optional MetadataReport. Manual targets use direct lookup. |
 
 SDK support requires the corresponding resources to be generated by the control
 plane. A captured resource or successful ACK alone does not prove usable business

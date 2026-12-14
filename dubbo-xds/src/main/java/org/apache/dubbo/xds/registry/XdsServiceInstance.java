@@ -23,6 +23,8 @@ import org.apache.dubbo.rpc.model.ApplicationModel;
 
 import java.util.Objects;
 
+import static org.apache.dubbo.registry.client.metadata.ServiceInstanceMetadataUtils.EXPORTED_SERVICES_REVISION_PROPERTY_NAME;
+
 public final class XdsServiceInstance extends DefaultServiceInstance {
     private final XdsEndpoint endpoint;
 
@@ -30,6 +32,9 @@ public final class XdsServiceInstance extends DefaultServiceInstance {
         super(metadata.getApp(), endpoint.getHost(), endpoint.getPort(), applicationModel);
         this.endpoint = endpoint;
         setServiceMetadata(metadata);
+        if (metadata.getRevision() != null) {
+            getMetadata().put(EXPORTED_SERVICES_REVISION_PROPERTY_NAME, metadata.getRevision());
+        }
         getMetadata().put("xds.target", endpoint.getTarget().toString());
         getMetadata().put("xds.cluster", endpoint.getCluster().getName());
     }
@@ -54,11 +59,14 @@ public final class XdsServiceInstance extends DefaultServiceInstance {
     public boolean equals(Object value) {
         return value instanceof XdsServiceInstance
                 && endpoint.equals(((XdsServiceInstance) value).endpoint)
+                && Objects.equals(
+                        getServiceMetadata().getRevision(),
+                        ((XdsServiceInstance) value).getServiceMetadata().getRevision())
                 && getServiceMetadata().equals(((XdsServiceInstance) value).getServiceMetadata());
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(endpoint, getServiceMetadata());
+        return Objects.hash(endpoint, getServiceMetadata(), getServiceMetadata().getRevision());
     }
 }

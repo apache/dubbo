@@ -34,6 +34,22 @@ import static com.alibaba.nacos.client.constant.Constants.HealthCheck.UP;
 import static org.mockito.ArgumentMatchers.any;
 
 class RetryTest {
+    @Test
+    void usesCredentialsFromUrlAuthorityAndTenantFromParameters() {
+        try (MockedStatic<NacosFactory> factory = Mockito.mockStatic(NacosFactory.class)) {
+            factory.when(() -> NacosFactory.createConfigService((Properties) any()))
+                    .thenAnswer(call -> {
+                        Properties props = call.getArgument(0);
+                        Assertions.assertEquals("app", props.getProperty("username"));
+                        Assertions.assertEquals("test-password", props.getProperty("password"));
+                        Assertions.assertEquals("tenant", props.getProperty("namespace"));
+                        return new MockConfigService();
+                    });
+            URL url = URL.valueOf("nacos://app:test-password@127.0.0.1:8848?namespace=tenant&nacos.check=false");
+            new NacosMetadataReport(url).destroy();
+            factory.verify(() -> NacosFactory.createConfigService((Properties) any()));
+        }
+    }
 
     @Test
     void testRetryCreate() {

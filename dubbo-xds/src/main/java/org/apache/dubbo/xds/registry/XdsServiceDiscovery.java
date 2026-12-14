@@ -18,6 +18,7 @@ package org.apache.dubbo.xds.registry;
 
 import org.apache.dubbo.common.URL;
 import org.apache.dubbo.metadata.MetadataInfo;
+import org.apache.dubbo.metadata.RevisionResolver;
 import org.apache.dubbo.registry.NotifyListener;
 import org.apache.dubbo.registry.client.AbstractServiceDiscovery;
 import org.apache.dubbo.registry.client.ServiceInstance;
@@ -31,9 +32,13 @@ import org.apache.dubbo.xds.client.XdsClient;
 import org.apache.dubbo.xds.client.XdsResourceGraph;
 import org.apache.dubbo.xds.client.XdsResourceGraph.Snapshot;
 import org.apache.dubbo.xds.client.XdsRuntimePool;
+import org.apache.dubbo.xds.managed.ManagedWorkload;
+import org.apache.dubbo.xds.managed.MetadataRevisions;
+import org.apache.dubbo.xds.managed.WorkloadReport;
 import org.apache.dubbo.xds.security.CertificateFiles;
 import org.apache.dubbo.xds.traffic.XdsLoadBalance;
 import org.apache.dubbo.xds.traffic.XdsLoadStats;
+import org.apache.dubbo.xds.workload.v2.Report;
 
 import java.io.IOException;
 import java.util.ArrayDeque;
@@ -44,6 +49,7 @@ import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.CompletableFuture;
@@ -71,7 +77,7 @@ import static org.apache.dubbo.common.constants.CommonConstants.REGISTRY_LOCAL_F
 import static org.apache.dubbo.common.constants.RegistryConstants.PROVIDED_BY;
 import static org.apache.dubbo.common.constants.RegistryConstants.PROVIDER_PORT;
 
-/** Workload addresses come from xDS; each instance supplies its own revision-free metadata. */
+/** Workload addresses come from xDS. Managed revision hints only optimize metadata retrieval. */
 public final class XdsServiceDiscovery extends AbstractServiceDiscovery {
     private final BootstrapInfo bootstrap;
     private final XdsRuntimePool.Lease runtime;
@@ -80,6 +86,7 @@ public final class XdsServiceDiscovery extends AbstractServiceDiscovery {
     private final ScheduledThreadPoolExecutor state;
     private final ThreadPoolExecutor workers;
     private final MetadataFetcher metadataFetcher;
+    private final ManagedMetadataStore revisionReport;
     private final Map<String, Binding> bindings = new ConcurrentHashMap<>();
     private final long ttlMillis;
     private final long refreshMillis;
@@ -113,16 +120,24 @@ public final class XdsServiceDiscovery extends AbstractServiceDiscovery {
             BootstrapInfo bootstrap) {
         super(applicationModel, checkedRegistryURL(registryURL));
         this.bootstrap = bootstrap;
+        ManagedWorkload workload = ManagedWorkload.get(applicationModel);
+
         ttlMillis = registryURL.getParameter("xds.metadata.ttl", 60_000L);
         refreshMillis = registryURL.getParameter("xds.metadata.refresh", 30_000L);
         maxEndpoints = registryURL.getParameter("xds.metadata.max-endpoints", 2048);
         concurrency = registryURL.getParameter("xds.metadata.concurrency", 4);
         XdsRuntimePool.Lease acquiredRuntime = null;
+        XdsLoadStats.ScopeLease acquiredStats = null;
         try {
             acquiredRuntime = XdsRuntimePool.acquire(bootstrap);
-            loadStatsLease = acquiredRuntime.getClient().getLoadStats().acquireScope(applicationModel);
+            acquiredStats = acquiredRuntime.getClient().getLoadStats().acquireScope(applicationModel);
+            loadStatsLease = acquiredStats;
             runtime = acquiredRuntime;
+            revisionReport = workload != null && workload.attachMetadataReport(metadataReport)
+                    ? new ManagedMetadataStore(metadataReport)
+                    : null;
         } catch (RuntimeException error) {
+            if (acquiredStats != null) acquiredStats.close();
             if (acquiredRuntime != null) acquiredRuntime.close();
             refreshCacheFuture.cancel(true);
             metaCacheManager.destroy();
@@ -139,6 +154,7 @@ public final class XdsServiceDiscovery extends AbstractServiceDiscovery {
                 task -> daemon(task, "dubbo-xds-metadata"));
         this.metadataFetcher =
                 metadataFetcher == null ? new PointToPointMetadataFetcher(applicationModel) : metadataFetcher;
+        if (workload != null) workload.diagnostics(this::reports);
         certificateWatch = runtime.getSecurity()
                 .watchCertificates(() -> execute(() -> {
                     for (Binding binding : bindings.values()) {
@@ -147,6 +163,25 @@ public final class XdsServiceDiscovery extends AbstractServiceDiscovery {
                         }
                     }
                 }));
+    }
+
+    private List<Report> reports() {
+        List<Report> result = new ArrayList<>();
+        for (Binding binding : bindings.values()) {
+            Snapshot graph = binding.snapshot;
+            Report report = WorkloadReport.capture(
+                    runtime.getClient(),
+                    binding.target,
+                    bootstrap.clientListenerName(binding.target.authority()),
+                    graph,
+                    binding.instances.size(),
+                    binding.counts);
+            RevisionCache cache = binding.revisions;
+            if (cache != null)
+                report = report.toBuilder().setMetadataReads(cache.statistics()).build();
+            result.add(report);
+        }
+        return result;
     }
 
     private static URL checkedRegistryURL(URL url) {
@@ -222,7 +257,8 @@ public final class XdsServiceDiscovery extends AbstractServiceDiscovery {
         Map<String, DiscoveryTarget> targets = new LinkedHashMap<>();
         for (String key : transformed.getParameter(PROVIDED_BY).split(",")) {
             DiscoveryTarget target = DiscoveryTarget.parse(key);
-            new MetadataEntryOptions(config, target);
+            MetadataEntryOptions options = new MetadataEntryOptions(config, target);
+            if (config.gateway != null) config.gateway.validate(target, options.target);
             Binding existing = bindings.get(key);
             if (existing != null && !existing.config.equals(config)) {
                 throw new IllegalArgumentException(
@@ -253,9 +289,11 @@ public final class XdsServiceDiscovery extends AbstractServiceDiscovery {
             String key = item.getKey();
             boolean used = instanceListeners.stream()
                     .anyMatch(other -> other.getServiceNames().contains(key));
-            if (!used && item.getValue().owners.isEmpty()) {
-                close(bindings.remove(key));
+            Binding binding = item.getValue();
+            synchronized (this) {
+                if (used || !binding.owners.isEmpty() || !bindings.remove(key, binding)) continue;
             }
+            close(binding);
         }
         requestDispatch();
     }
@@ -309,7 +347,20 @@ public final class XdsServiceDiscovery extends AbstractServiceDiscovery {
             return;
         }
         binding.snapshot = snapshot;
-        Map<String, XdsEndpoint> desired = addresses(snapshot, () -> binding.snapshot);
+        ManagedWorkload workload = ManagedWorkload.get(applicationModel);
+        if (workload != null) binding.counts.update(snapshot);
+        MetadataRevisions hints = workload == null ? null : workload.revisions(binding.target);
+        MetadataRevisions previous = binding.hints;
+        boolean changed = !Objects.equals(previous, hints);
+        if (changed) {
+            binding.hints = hints;
+            binding.revisions = hints == null
+                    ? null
+                    : binding.revisions == null
+                            ? new RevisionCache(hints, refreshMillis, revisionReport)
+                            : binding.revisions.advance(hints);
+        }
+        Map<String, XdsEndpoint> desired = addresses(snapshot, () -> binding.snapshot, binding);
         Map<String, XdsEndpoint> metadata = new LinkedHashMap<>();
         Map<String, MetadataEntryOptions> options = new LinkedHashMap<>();
         Set<DiscoveryTarget> requiredMetadata = new LinkedHashSet<>();
@@ -322,7 +373,7 @@ public final class XdsServiceDiscovery extends AbstractServiceDiscovery {
                 MetadataContext context = metadataContext(binding, entry.target);
                 Map<String, List<XdsEndpoint>> byHost = new LinkedHashMap<>();
                 if (context.snapshot != null && context.snapshot.isReady()) {
-                    addresses(context.snapshot, () -> context.snapshot)
+                    addresses(context.snapshot, () -> context.snapshot, binding)
                             .values()
                             .forEach(
                                     endpoint -> byHost.computeIfAbsent(endpoint.getHost(), ignored -> new ArrayList<>())
@@ -361,6 +412,18 @@ public final class XdsServiceDiscovery extends AbstractServiceDiscovery {
                             : !old.metadataEndpoint.hasSameMetadataContext(metadata.get(identity)))) {
                 cancel(old);
                 binding.entries.remove(identity);
+            } else if (changed && old.endpoint == old.metadataEndpoint && old.endpoint.gateway() == null) {
+                // IP reuse and a process restart both change the stamp, even if the old
+                // revision is still advertised by another replica. Never carry that entry over.
+                if (hints != null
+                        && hints.sameAuthority(previous)
+                        && hints.sameMember(
+                                previous, XdsEndpoint.endpointKey(old.endpoint.getHost(), old.endpoint.getPort()))
+                        && (old.metadata == null || hints.matches(old.metadata.getApp(), old.metadata.getRevision())))
+                    continue;
+                cancel(old);
+                binding.entries.put(
+                        identity, new Entry(desired.get(identity), metadata.get(identity), options.get(identity)));
             }
         }
         for (Map.Entry<String, XdsEndpoint> item : desired.entrySet()) {
@@ -379,7 +442,8 @@ public final class XdsServiceDiscovery extends AbstractServiceDiscovery {
         requestDispatch();
     }
 
-    private Map<String, XdsEndpoint> addresses(Snapshot snapshot, Supplier<Snapshot> current) {
+    private Map<String, XdsEndpoint> addresses(Snapshot snapshot, Supplier<Snapshot> current, Binding binding) {
+        GatewayRoute gateway = binding.config.gateway;
         Map<String, XdsEndpoint> desired = new LinkedHashMap<>();
         for (Cluster cluster : snapshot.getClusters().values()) {
             String eds = cluster.getEdsClusterConfig().getServiceName();
@@ -401,8 +465,20 @@ public final class XdsServiceDiscovery extends AbstractServiceDiscovery {
                                     && endpoint.getLoadBalancingWeight().getValue() == 0)) {
                         continue;
                     }
-                    XdsEndpoint address =
-                            new XdsEndpoint(snapshot, cluster, locality, endpoint, runtime.getSecurity(), current);
+                    XdsEndpoint address = new XdsEndpoint(
+                            snapshot, cluster, locality, endpoint, runtime.getSecurity(), current, gateway);
+                    if (gateway != null) {
+                        try {
+                            gateway.validate(snapshot.getTarget(), snapshot.getTarget());
+                            GatewayRoute.workloadPort(address);
+                        } catch (IllegalStateException | IllegalArgumentException invalidGateway) {
+                            // A non-gateway EDS address must never retain the previous endpoint or its metadata.
+                            continue;
+                        }
+                    }
+                    if (ManagedWorkload.get(applicationModel) != null) {
+                        address.counts(binding.counts);
+                    }
                     desired.put(address.identity(), address);
                 }
             }
@@ -487,6 +563,15 @@ public final class XdsServiceDiscovery extends AbstractServiceDiscovery {
             }
         } else {
             binding.metadataFailures++;
+            if (failure != null && binding.hints != null) {
+                TriRpcStatus.Code code = TriRpcStatus.getStatus(failure).code;
+                if (code == TriRpcStatus.Code.PERMISSION_DENIED
+                        || code == TriRpcStatus.Code.UNAUTHENTICATED
+                        || failure instanceof SecurityException
+                        || failure instanceof RevisionCache.InvalidMetadata) {
+                    entry.metadata = null;
+                }
+            }
             entry.lastFailure = failure == null
                     ? "EMPTY_METADATA"
                     : TriRpcStatus.getStatus(failure).code.name();
@@ -497,14 +582,33 @@ public final class XdsServiceDiscovery extends AbstractServiceDiscovery {
             binding.lastError =
                     failure == null ? "EmptyMetadata" : failure.getClass().getSimpleName();
         }
-        publish(binding);
+        // A burst of successful probes should not rebuild all N instances N times.
+        // Failures, withdrawals and the first available address remain visible immediately.
+        if (failure != null || binding.instances.isEmpty()) publish(binding);
+        else if (!binding.publishPending) {
+            binding.publishPending = true;
+            state.schedule(
+                    () -> {
+                        binding.publishPending = false;
+                        if (!isDestroy() && bindings.get(binding.target.toString()) == binding) publish(binding);
+                    },
+                    10,
+                    TimeUnit.MILLISECONDS);
+        }
     }
 
     private void refresh() {
         if (isDestroy()) return;
         if (wakeup != null) wakeup.cancel(false);
         long now = System.currentTimeMillis();
+        ManagedWorkload workload = ManagedWorkload.get(applicationModel);
         for (Binding binding : schedulingTargets) {
+            if (binding.snapshot != null
+                    && !Objects.equals(binding.hints, workload == null ? null : workload.revisions(binding.target))) {
+                // A new workload declaration can arrive without a corresponding ADS update.
+                update(binding, binding.snapshot);
+                continue;
+            }
             boolean expired = false;
             for (Entry entry : binding.entries.values()) {
                 if (entry.metadata != null && now >= entry.expires) {
@@ -540,7 +644,8 @@ public final class XdsServiceDiscovery extends AbstractServiceDiscovery {
                 fetch(binding, ready);
             }
         }
-        long next = Long.MAX_VALUE;
+        // The agent can update revision hints independently of ADS and the metadata TTL.
+        long next = workload != null && !schedulingTargets.isEmpty() ? now + 500 : Long.MAX_VALUE;
         for (Binding binding : schedulingTargets) {
             for (Entry entry : binding.entries.values()) {
                 if (entry.metadata != null) next = Math.min(next, entry.expires);
@@ -837,13 +942,43 @@ public final class XdsServiceDiscovery extends AbstractServiceDiscovery {
     }
 
     @Override
+    protected void reportMetadata(MetadataInfo info) {
+        if (revisionReport == null) {
+            super.reportMetadata(info);
+            return;
+        }
+        if (info == null) return;
+        cacheLocalMetadata(info);
+        revisionReport.publish(info);
+    }
+
+    @Override
     protected void doRegister(ServiceInstance instance) {
-        /* Kubernetes owns remote workload registration. */
+        ManagedWorkload managed = ManagedWorkload.get(applicationModel);
+        if (managed != null) managed.publish(instance.getServiceMetadata());
+    }
+
+    @Override
+    protected void doUpdate(ServiceInstance previous, ServiceInstance next) {
+        if (ManagedWorkload.get(applicationModel) == null) {
+            super.doUpdate(previous, next);
+            return;
+        }
+        // Publish the replacement in one Sync. A metadata change is not a provider shutdown.
+        MetadataInfo info = next.getServiceMetadata();
+        if (RevisionResolver.EMPTY_REVISION.equals(info.getRevision())) {
+            doUnregister(previous);
+        } else {
+            reportMetadata(info);
+            doRegister(next);
+        }
     }
 
     @Override
     protected void doUnregister(ServiceInstance instance) {
-        /* Preserve the local metadata lifecycle in the superclass. */
+        if (revisionReport != null) revisionReport.withdraw();
+        ManagedWorkload managed = ManagedWorkload.get(applicationModel);
+        if (managed != null) managed.withdraw();
     }
 
     private void closeGraph(XdsResourceGraph graph) {
@@ -879,6 +1014,7 @@ public final class XdsServiceDiscovery extends AbstractServiceDiscovery {
             bindings.clear();
             instanceListeners.clear();
             workers.shutdownNow();
+            if (revisionReport != null) revisionReport.close();
             inspectionClosers.values().forEach(Runnable::run);
             try {
                 loadStatsLease.close();
@@ -927,15 +1063,28 @@ public final class XdsServiceDiscovery extends AbstractServiceDiscovery {
         boolean released;
 
         MetadataTask(Binding binding, Entry entry) {
-            this(binding, entry, entry.endpoint, entry.metadataEndpoint, new FetchResult());
+            this(
+                    binding,
+                    entry,
+                    entry.endpoint,
+                    entry.metadataEndpoint,
+                    entry.endpoint == entry.metadataEndpoint && entry.endpoint.gateway() == null
+                            ? binding.revisions
+                            : null,
+                    new FetchResult());
         }
 
         private MetadataTask(
-                Binding binding, Entry entry, XdsEndpoint endpoint, XdsEndpoint metadataEndpoint, FetchResult result) {
+                Binding binding,
+                Entry entry,
+                XdsEndpoint endpoint,
+                XdsEndpoint metadataEndpoint,
+                RevisionCache revisions,
+                FetchResult result) {
             super(() -> {
                 result.invoked = true;
                 try {
-                    result.metadata = metadataFetcher.fetch(endpoint, metadataEndpoint, entry.options);
+                    result.metadata = metadataFetcher.fetch(endpoint, metadataEndpoint, entry.options, revisions);
                 } catch (Exception error) {
                     result.failure = error;
                 }
@@ -969,12 +1118,16 @@ public final class XdsServiceDiscovery extends AbstractServiceDiscovery {
     private static final class Binding {
         final DiscoveryTarget target;
         final MetadataEntryConfig config;
+        final WorkloadReport.Window counts = new WorkloadReport.Window();
         final Map<DiscoveryTarget, MetadataContext> metadataContexts = new LinkedHashMap<>();
         final Map<String, Entry> entries = new LinkedHashMap<>();
+        MetadataRevisions hints;
+        volatile RevisionCache revisions;
         final Set<NotifyListener> owners = ConcurrentHashMap.newKeySet();
         XdsResourceGraph graph;
         volatile Snapshot snapshot;
         volatile String lastError;
+        boolean publishPending;
         long metadataSuccesses;
         long metadataFailures;
         volatile List<ServiceInstance> instances = Collections.emptyList();
