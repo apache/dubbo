@@ -212,7 +212,7 @@ public class ServiceConfig<T> extends ServiceConfigBase<T> {
 
     @Override
     public synchronized void unexport() {
-        if (!exported) {
+        if (!exported && exporters.isEmpty()) {
             return;
         }
         if (unexported) {
@@ -233,7 +233,9 @@ public class ServiceConfig<T> extends ServiceConfigBase<T> {
                     }
                 }
             }
-            waitForIdle();
+            if (providerModel != null) {
+                waitForIdle();
+            }
             for (List<Exporter<?>> es : exporters.values()) {
                 for (Exporter<?> exporter : es) {
                     try {
@@ -252,8 +254,44 @@ public class ServiceConfig<T> extends ServiceConfigBase<T> {
         }
         unexported = true;
         onUnExported();
-        ModuleServiceRepository repository = getScopeModel().getServiceRepository();
-        repository.unregisterProvider(providerModel);
+        if (providerModel != null) {
+            ModuleServiceRepository repository = getScopeModel().getServiceRepository();
+            repository.unregisterProvider(providerModel);
+        }
+    }
+
+    /**
+     * Roll back a partially completed export: unregister and unexport every
+     * exporter created before the failure, so that no live exporter is left
+     * behind for a service that was never marked as exported.
+     */
+    private void rollbackExporters() {
+        for (List<Exporter<?>> es : exporters.values()) {
+            for (Exporter<?> exporter : es) {
+                try {
+                    exporter.unregister();
+                } catch (Throwable t) {
+                    logger.warn(
+                            CONFIG_UNEXPORT_ERROR, "", "", "Unexpected error occurred when unexport " + exporter, t);
+                }
+            }
+        }
+        for (List<Exporter<?>> es : exporters.values()) {
+            for (Exporter<?> exporter : es) {
+                try {
+                    exporter.unexport();
+                } catch (Throwable t) {
+                    logger.warn(
+                            CONFIG_UNEXPORT_ERROR, "", "", "Unexpected error occurred when unexport " + exporter, t);
+                }
+            }
+        }
+        exporters.clear();
+        urls.clear();
+        if (providerModel != null) {
+            ModuleServiceRepository repository = getScopeModel().getServiceRepository();
+            repository.unregisterProvider(providerModel);
+        }
     }
 
     private void waitForIdle() {
@@ -574,7 +612,16 @@ public class ServiceConfig<T> extends ServiceConfigBase<T> {
         if (StringUtils.isEmpty(path)) {
             path = interfaceName;
         }
-        doExportUrls(registerType);
+        try {
+            doExportUrls(registerType);
+        } catch (RuntimeException | Error e) {
+            // Exporting one protocol/registry may already have succeeded before
+            // a later one failed. Roll those exporters back instead of leaving
+            // them live for a service that is not marked as exported (and whose
+            // unexport() would therefore not clean them up).
+            rollbackExporters();
+            throw e;
+        }
         exported();
     }
 
