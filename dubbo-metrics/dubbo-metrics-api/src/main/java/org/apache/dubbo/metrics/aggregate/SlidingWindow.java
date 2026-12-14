@@ -109,12 +109,20 @@ public abstract class SlidingWindow<T> {
             else if (paneStartInMs == oldPane.getStartInMs()) {
                 return oldPane;
             }
-            // The pane has deprecated. To avoid the overhead of creating a new instance, reset the original pane
-            // directly.
+            // Reset or replace the deprecated pane under the update lock.
             else if (paneStartInMs > oldPane.getStartInMs()) {
                 if (updateLock.tryLock()) {
                     try {
-                        return resetPaneTo(oldPane, paneStartInMs);
+                        // Another writer may have advanced this slot since the expired-pane check.
+                        oldPane = referenceArray.get(paneIdx);
+                        if (oldPane == null || paneStartInMs <= oldPane.getStartInMs()) {
+                            continue;
+                        }
+                        Pane<T> pane = resetPaneTo(oldPane, paneStartInMs);
+                        if (pane != oldPane) {
+                            referenceArray.set(paneIdx, pane);
+                        }
+                        return pane;
                     } finally {
                         updateLock.unlock();
                     }
@@ -161,11 +169,13 @@ public abstract class SlidingWindow<T> {
     public abstract T newEmptyValue(long timeMillis);
 
     /**
-     * Reset given pane to the specified start time and reset the value.
+     * Reset or replace the deprecated pane with an empty pane at the specified start time.
+     * Called under the update lock after rechecking the slot. A replacement must be fully
+     * initialized before returning; the caller publishes it to the reference array.
      *
      * @param pane      the given pane.
      * @param startInMs the start timestamp of the pane in milliseconds.
-     * @return reset pane.
+     * @return the reset pane or a fully initialized replacement pane.
      */
     protected abstract Pane<T> resetPaneTo(final Pane<T> pane, long startInMs);
 
