@@ -26,6 +26,7 @@ import org.apache.dubbo.rpc.Protocol;
 import org.apache.dubbo.rpc.ProtocolServer;
 import org.apache.dubbo.xds.bootstrap.Bootstrapper;
 import org.apache.dubbo.xds.bootstrap.Bootstrapper.BootstrapInfo;
+import org.apache.dubbo.xds.managed.ManagedWorkload;
 import org.apache.dubbo.xds.registry.XdsEndpoint;
 import org.apache.dubbo.xds.security.XdsServerBindings.ServerLease;
 import org.apache.dubbo.xds.traffic.XdsAdmissionInvoker;
@@ -135,6 +136,8 @@ public final class NativeSecurityProtocol implements Protocol {
             host = ANYHOST_VALUE;
         }
         String address = (host.contains(":") ? "[" + host + "]" : host) + ":" + port;
+        ManagedWorkload managed = ManagedWorkload.get(provider.getOrDefaultApplicationModel());
+        if (managed != null) managed.declare(provider, port);
         ServerLease lease =
                 XdsServerBindings.acquire(bootstrap, address, port, provider.getOrDefaultApplicationModel());
         OwnedExporter<T> exported = null;

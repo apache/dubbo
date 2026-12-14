@@ -45,6 +45,9 @@ import org.apache.dubbo.rpc.model.ServiceMetadata;
 import org.apache.dubbo.xds.client.XdsResourceGraph.Snapshot;
 import org.apache.dubbo.xds.client.XdsResourceType;
 import org.apache.dubbo.xds.client.XdsRuntimePool;
+import org.apache.dubbo.xds.managed.ManagedDeployment;
+import org.apache.dubbo.xds.managed.ManagedWorkload;
+import org.apache.dubbo.xds.managed.TestWorkloadAgent;
 import org.apache.dubbo.xds.tools.XdsMetricsCollector;
 import org.apache.dubbo.xds.traffic.XdsLoadStats;
 
@@ -76,11 +79,15 @@ import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 
 import com.google.protobuf.Any;
 import com.google.protobuf.Duration;
+import com.google.protobuf.ListValue;
+import com.google.protobuf.Struct;
 import com.google.protobuf.UInt32Value;
+import com.google.protobuf.Value;
 import io.grpc.BindableService;
 import io.grpc.Server;
 import io.grpc.netty.shaded.io.grpc.netty.NettyServerBuilder;
@@ -870,6 +877,121 @@ class XdsServiceDiscoveryTest {
 
     public interface Business {
         String hello(String value);
+    }
+
+    private static Struct membership(String target, String revision, String first, String second) {
+        Struct.Builder members = Struct.newBuilder();
+        if (first != null) members.putFields(XdsEndpoint.endpointKey("127.0.0.1", 17070), string(first));
+        if (second != null) members.putFields(XdsEndpoint.endpointKey("127.0.0.2", 17070), string(second));
+        Struct hints = Struct.newBuilder()
+                .putFields("authority", string(revision + revision))
+                .putFields(
+                        "generation", string((first == null ? revision : first) + (second == null ? revision : second)))
+                .putFields("members", Value.newBuilder().setStructValue(members).build())
+                .putFields("application", string("provider-app"))
+                .putFields(
+                        "revisions",
+                        Value.newBuilder()
+                                .setListValue(ListValue.newBuilder().addValues(string(revision)))
+                                .build())
+                .build();
+        Struct binding = Struct.newBuilder()
+                .putFields("application", string("provider-app"))
+                .putFields("target", string(target))
+                .putFields(
+                        "contract",
+                        Value.newBuilder()
+                                .setStructValue(Struct.newBuilder()
+                                        .putFields("interface", string("First"))
+                                        .putFields("protocol", string("tri")))
+                                .build())
+                .build();
+        return Struct.newBuilder()
+                .putFields(
+                        "bindings",
+                        Value.newBuilder()
+                                .setListValue(ListValue.newBuilder()
+                                        .addValues(Value.newBuilder().setStructValue(binding)))
+                                .build())
+                .putFields(
+                        "revisionSupport", Value.newBuilder().setBoolValue(true).build())
+                .putFields(
+                        "metadataRevisions",
+                        Value.newBuilder()
+                                .setStructValue(Struct.newBuilder()
+                                        .putFields(
+                                                target,
+                                                Value.newBuilder()
+                                                        .setStructValue(hints)
+                                                        .build()))
+                                .build())
+                .build();
+    }
+
+    private static Value string(String s) {
+        return Value.newBuilder().setStringValue(s).build();
+    }
+
+    @Test
+    void scaleRollAndReuseReconfirmOnlyChangedReplicasEvenWithoutAdsUpdates() throws Exception {
+        FrameworkModel framework = new FrameworkModel();
+        ApplicationModel app = framework.newApplication();
+        app.getApplicationConfigManager().setApplication(new ApplicationConfig(app, "order"));
+        String target = "tri://echo.test.svc.cluster.local:7070";
+        MetadataInfo info = metadata("First");
+        String rev = info.calAndGetRevision();
+        String a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        String b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        AtomicReference<Struct> response = new AtomicReference<>(membership(target, rev, a, null));
+        TestWorkloadAgent.install(app, "unused", ignored -> response.get());
+        new ManagedDeployment().onInitialize(app);
+        ManagedWorkload workload = ManagedWorkload.get(app);
+        URL reference = reference(app, "First");
+        AtomicInteger first = new AtomicInteger(), second = new AtomicInteger();
+        AtomicBoolean denied = new AtomicBoolean();
+        try (Ads ads = new Ads()) {
+            workload.watch(reference, ignored -> {});
+            await(() -> workload.revisions(DiscoveryTarget.parse(target)) != null);
+            XdsServiceDiscovery discovery =
+                    new XdsServiceDiscovery(app, ads.registry(app), (endpoint, metadataEndpoint, options) -> {
+                        if (endpoint.getHost().endsWith("1")) {
+                            first.incrementAndGet();
+                            if (denied.get()) throw new SecurityException();
+                        } else second.incrementAndGet();
+                        return info;
+                    });
+            try {
+                discovery.bindReference(reference);
+                ads.endpoints("127.0.0.1");
+                await(() -> status(discovery, target).getAvailableInstances() == 1);
+                response.set(membership(target, rev, a, b));
+                workload.watch(reference, ignored -> {});
+                await(() -> workload.revisions(DiscoveryTarget.parse(target))
+                        .sameMember(
+                                workload.revisions(DiscoveryTarget.parse(target)),
+                                XdsEndpoint.endpointKey("127.0.0.2", 17070)));
+                ads.endpoints("127.0.0.1", "127.0.0.2");
+                await(() -> status(discovery, target).getAvailableInstances() == 2);
+                assertEquals(1, first.get());
+                denied.set(true);
+                response.set(membership(target, rev, b, b));
+                workload.watch(reference, ignored -> {});
+                await(() -> status(discovery, target).getAvailableInstances() == 1 && first.get() >= 2);
+                assertEquals("127.0.0.2", discovery.getInstances(target).get(0).getHost());
+                assertEquals(1, second.get());
+                denied.set(false);
+                response.set(membership(target, rev, a, b));
+                workload.watch(reference, ignored -> {});
+                await(() -> status(discovery, target).getAvailableInstances() == 2);
+                ads.endpoints("127.0.0.2");
+                await(() -> status(discovery, target).getAvailableInstances() == 1);
+                assertEquals(1, second.get());
+            } finally {
+                discovery.destroy();
+            }
+        } finally {
+            framework.destroy();
+        }
     }
 
     @Test

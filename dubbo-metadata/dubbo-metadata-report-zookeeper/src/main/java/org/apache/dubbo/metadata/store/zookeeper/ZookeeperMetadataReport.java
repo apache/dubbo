@@ -39,7 +39,6 @@ import org.apache.dubbo.remoting.zookeeper.curator5.ZookeeperClientManager;
 
 import java.util.ArrayList;
 import java.util.Collections;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -218,6 +217,7 @@ public class ZookeeperMetadataReport extends AbstractMetadataReport {
 
     private void removeCasServiceMappingListener(String path, MappingListener listener) {
         MappingDataListener mappingDataListener = casListenerMap.get(path);
+        if (mappingDataListener == null) return;
         mappingDataListener.removeListener(listener);
         if (mappingDataListener.isEmpty()) {
             zkClient.removeDataListener(path, mappingDataListener);
@@ -234,7 +234,7 @@ public class ZookeeperMetadataReport extends AbstractMetadataReport {
         public MappingDataListener(String serviceKey, String path) {
             this.serviceKey = serviceKey;
             this.path = path;
-            this.listeners = new HashSet<>();
+            this.listeners = ConcurrentHashMap.newKeySet();
         }
 
         public void addListener(MappingListener listener) {
@@ -252,6 +252,10 @@ public class ZookeeperMetadataReport extends AbstractMetadataReport {
         @Override
         public void dataChanged(String path, Object value, EventType eventType) {
             if (!this.path.equals(path)) {
+                return;
+            }
+            if (EventType.NodeDeleted == eventType) {
+                listeners.forEach(listener -> listener.onMappingDeleted(serviceKey));
                 return;
             }
             if (EventType.NodeCreated != eventType && EventType.NodeDataChanged != eventType) {
