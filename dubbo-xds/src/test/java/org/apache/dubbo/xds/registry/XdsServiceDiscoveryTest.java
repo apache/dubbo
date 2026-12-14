@@ -81,6 +81,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
+import java.util.function.Supplier;
 
 import com.google.protobuf.Any;
 import com.google.protobuf.Duration;
@@ -1750,10 +1751,13 @@ class XdsServiceDiscoveryTest {
                 locality.setLbEndpoints(
                         0, locality.getLbEndpoints(0).toBuilder().setLoadBalancingWeight(UInt32Value.of(0)));
                 assignment.setEndpoints(0, locality);
-                Method addresses = XdsServiceDiscovery.class.getDeclaredMethod(
-                        "addresses", Snapshot.class, java.util.function.Supplier.class);
-                addresses.setAccessible(true);
                 for (String protocol : Arrays.asList("tri", "dubbo")) {
+                    URL consumer = reference(application, "First").addParameter("protocol", protocol);
+                    String target = discovery.bindReference(consumer).getParameter("provided-by");
+                    Object binding = ((Map<?, ?>) field(discovery, "bindings")).get(target);
+                    Method addresses = XdsServiceDiscovery.class.getDeclaredMethod(
+                            "addresses", Snapshot.class, Supplier.class, binding.getClass());
+                    addresses.setAccessible(true);
                     for (Cluster.LbPolicy policy : Arrays.asList(
                             Cluster.LbPolicy.ROUND_ROBIN, Cluster.LbPolicy.LEAST_REQUEST, Cluster.LbPolicy.RING_HASH)) {
                         Cluster cluster = Cluster.newBuilder()
@@ -1764,8 +1768,8 @@ class XdsServiceDiscoveryTest {
                                 new DiscoveryTarget("echo.test.svc.cluster.local", 7070, protocol),
                                 cluster,
                                 assignment.build());
-                        Map<?, ?> found = (Map<?, ?>) addresses.invoke(
-                                discovery, snapshot, (java.util.function.Supplier<Snapshot>) () -> snapshot);
+                        Map<?, ?> found = (Map<?, ?>)
+                                addresses.invoke(discovery, snapshot, (Supplier<Snapshot>) () -> snapshot, binding);
                         assertEquals(
                                 "tri".equals(protocol) && policy != Cluster.LbPolicy.RING_HASH ? 1 : 0,
                                 found.size(),
