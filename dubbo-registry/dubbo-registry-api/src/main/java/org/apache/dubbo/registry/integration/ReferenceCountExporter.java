@@ -45,9 +45,12 @@ public class ReferenceCountExporter<T> implements Exporter<T> {
     @Override
     public void unexport() {
         if (count.decrementAndGet() == 0) {
-            exporter.unexport();
+            try {
+                exporter.unexport();
+            } finally {
+                exporterFactory.remove(providerKey, this);
+            }
         }
-        exporterFactory.remove(providerKey, this);
     }
 
     @Override
