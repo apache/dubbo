@@ -204,6 +204,9 @@ final class TestRunnerImpl implements TestRunner {
                 listener.onData(END);
             }
         }
+        // The stream channel is closed once the exchange is over in production, which is also where
+        // the request resources are released.
+        listener.close();
         return new TestResponse(channel.getHttpMetadata().headers(), channel.getBodies(), decoder);
     }
 

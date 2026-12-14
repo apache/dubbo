@@ -17,6 +17,7 @@
 
 package org.apache.dubbo.rpc.protocol.tri.rest.support.basic
 
+import org.apache.dubbo.remoting.http12.HttpUtils
 import org.apache.dubbo.remoting.http12.message.MediaType
 import org.apache.dubbo.rpc.protocol.tri.rest.service.Book
 import org.apache.dubbo.rpc.protocol.tri.rest.service.DemoServiceImpl
@@ -25,6 +26,7 @@ import org.apache.dubbo.rpc.protocol.tri.test.TestRequest
 import org.apache.dubbo.rpc.protocol.tri.test.TestRunnerBuilder
 
 import io.netty.buffer.AbstractByteBuf
+import io.netty.handler.codec.http.multipart.DefaultHttpDataFactory
 import io.netty.util.ResourceLeakDetector
 
 class RestProtocolTest extends BaseServiceTest {
@@ -210,6 +212,30 @@ class RestProtocolTest extends BaseServiceTest {
             path       | body             | output
             '/argTest' | 'name=Sam&age=8' | 'Sam is 8 years old'
             '/argTest' | '' | 'null is 0 years old'
+    }
+
+    @SuppressWarnings('GroovyAccessibility')
+    def "completed form requests should not accumulate in the post data factory"() {
+        given:
+            def request = new TestRequest(
+                path: '/argTest',
+                contentType: MediaType.APPLICATION_FROM_URLENCODED,
+                body: 'name=Sam&age=8'
+            )
+            // the data factory is shared process-wide, so assert the delta instead of an absolute size
+            def baseline = trackedPostRequests()
+        when:
+            def results = (1..20).collect { runner.post(request) }
+        then:
+            results.every { it == 'Sam is 8 years old' }
+        and:
+            trackedPostRequests() == baseline
+    }
+
+    private static int trackedPostRequests() {
+        def field = DefaultHttpDataFactory.getDeclaredField('requestFileDeleteMap')
+        field.accessible = true
+        return ((Map) field.get(HttpUtils.DATA_FACTORY)).size()
     }
 
     def "override mapping test"() {
