@@ -16,12 +16,16 @@
  */
 package org.apache.dubbo.rpc.cluster.loadbalance;
 
+import org.apache.dubbo.common.URL;
 import org.apache.dubbo.common.utils.ReflectUtils;
 import org.apache.dubbo.rpc.Invoker;
+import org.apache.dubbo.rpc.RpcInvocation;
 import org.apache.dubbo.rpc.RpcStatus;
 import org.apache.dubbo.rpc.model.ApplicationModel;
 
 import java.lang.reflect.Field;
+import java.util.Arrays;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
@@ -32,6 +36,10 @@ import org.junit.jupiter.api.MethodOrderer;
 import org.junit.jupiter.api.Order;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestMethodOrder;
+import org.mockito.Mockito;
+
+import static org.mockito.BDDMockito.given;
+import static org.mockito.Mockito.mock;
 
 @TestMethodOrder(MethodOrderer.OrderAnnotation.class)
 class ShortestResponseLoadBalanceTest extends LoadBalanceBaseTest {
@@ -114,5 +122,50 @@ class ShortestResponseLoadBalanceTest extends LoadBalanceBaseTest {
         Assertions.assertTrue(
                 Math.abs(sumInvoker5 / weightMap.get(weightInvoker5) - expectWeightValue) < maxDeviation,
                 "select failed!");
+    }
+
+    @Test
+    @Order(2)
+    public void testInvokerWithOnlyFailuresIsNotPreferredOverHealthyInvoker() {
+        String methodName = "testZeroSuccess";
+        URL healthyUrl = URL.valueOf("test6://127.0.0.1:16/DemoService");
+        URL failingUrl = URL.valueOf("test7://127.0.0.1:17/DemoService");
+
+        Invoker<LoadBalanceBaseTest> healthyInvoker =
+                mock(Invoker.class, Mockito.withSettings().stubOnly());
+        given(healthyInvoker.isAvailable()).willReturn(true);
+        given(healthyInvoker.getInterface()).willReturn(LoadBalanceBaseTest.class);
+        given(healthyInvoker.getUrl()).willReturn(healthyUrl);
+
+        Invoker<LoadBalanceBaseTest> failingInvoker =
+                mock(Invoker.class, Mockito.withSettings().stubOnly());
+        given(failingInvoker.isAvailable()).willReturn(true);
+        given(failingInvoker.getInterface()).willReturn(LoadBalanceBaseTest.class);
+        given(failingInvoker.getUrl()).willReturn(failingUrl);
+
+        // healthy invoker: succeeded calls averaging 10ms in the current window
+        for (int i = 0; i < 10; i++) {
+            RpcStatus.beginCount(healthyUrl, methodName);
+            RpcStatus.endCount(healthyUrl, methodName, 10L, true);
+        }
+        // failing invoker: every call failed, so it has no succeeded call in the window
+        for (int i = 0; i < 10; i++) {
+            RpcStatus.beginCount(failingUrl, methodName);
+            RpcStatus.endCount(failingUrl, methodName, 10L, false);
+        }
+
+        RpcInvocation invocation = new RpcInvocation();
+        invocation.setMethodName(methodName);
+        List<Invoker<LoadBalanceBaseTest>> invokers = Arrays.asList(healthyInvoker, failingInvoker);
+
+        ShortestResponseLoadBalance lb = new ShortestResponseLoadBalance();
+        lb.setApplicationModel(ApplicationModel.defaultModel());
+        for (int i = 0; i < 100; i++) {
+            Invoker<LoadBalanceBaseTest> selected = lb.select(invokers, null, invocation);
+            Assertions.assertSame(
+                    healthyInvoker,
+                    selected,
+                    "invoker with only failures must not be preferred over a healthy invoker");
+        }
     }
 }
