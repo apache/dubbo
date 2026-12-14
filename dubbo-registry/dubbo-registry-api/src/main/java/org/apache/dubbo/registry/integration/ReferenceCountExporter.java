@@ -45,9 +45,15 @@ public class ReferenceCountExporter<T> implements Exporter<T> {
     @Override
     public void unexport() {
         if (count.decrementAndGet() == 0) {
-            exporter.unexport();
+            try {
+                exporter.unexport();
+            } finally {
+                // Only drop the cached exporter once the last reference is gone,
+                // otherwise a later export would create a duplicate local exporter
+                // while other registries still hold this one.
+                exporterFactory.remove(providerKey, this);
+            }
         }
-        exporterFactory.remove(providerKey, this);
     }
 
     @Override

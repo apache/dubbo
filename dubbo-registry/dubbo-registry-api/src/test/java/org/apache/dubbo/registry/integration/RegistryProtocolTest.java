@@ -18,6 +18,7 @@ package org.apache.dubbo.registry.integration;
 
 import org.apache.dubbo.common.URL;
 import org.apache.dubbo.common.config.CompositeConfiguration;
+import org.apache.dubbo.common.deploy.ApplicationDeployer;
 import org.apache.dubbo.common.extension.ExtensionLoader;
 import org.apache.dubbo.common.url.component.ServiceConfigURL;
 import org.apache.dubbo.config.ApplicationConfig;
@@ -26,13 +27,17 @@ import org.apache.dubbo.registry.Registry;
 import org.apache.dubbo.registry.RegistryFactory;
 import org.apache.dubbo.registry.client.migration.MigrationInvoker;
 import org.apache.dubbo.registry.client.migration.MigrationRuleListener;
+import org.apache.dubbo.rpc.Exporter;
 import org.apache.dubbo.rpc.Invoker;
+import org.apache.dubbo.rpc.Protocol;
+import org.apache.dubbo.rpc.RpcException;
 import org.apache.dubbo.rpc.cluster.Cluster;
 import org.apache.dubbo.rpc.cluster.support.FailoverCluster;
 import org.apache.dubbo.rpc.cluster.support.wrapper.MockClusterWrapper;
 import org.apache.dubbo.rpc.cluster.support.wrapper.ScopeClusterWrapper;
 import org.apache.dubbo.rpc.model.ApplicationModel;
 import org.apache.dubbo.rpc.model.ModuleModel;
+import org.apache.dubbo.rpc.model.ProviderModel;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -57,6 +62,7 @@ import static org.apache.dubbo.registry.Constants.ENABLE_CONFIGURATION_LISTEN;
 import static org.apache.dubbo.registry.Constants.REGISTER_IP_KEY;
 import static org.apache.dubbo.remoting.Constants.CHECK_KEY;
 import static org.apache.dubbo.rpc.cluster.Constants.CONSUMER_URL_KEY;
+import static org.apache.dubbo.rpc.cluster.Constants.EXPORT_KEY;
 import static org.apache.dubbo.rpc.cluster.Constants.REFER_KEY;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.times;
@@ -543,5 +549,91 @@ class RegistryProtocolTest {
                 .setScopeModel(moduleModel);
 
         verify(registry, times(1)).register(registeredConsumerUrl);
+    }
+
+    /**
+     * Two registries share one local exporter. When registration with the second
+     * registry fails, the reference acquired for it must be released again: the
+     * local exporter stays live only for the first registry and is unexported
+     * once that one is unexported too.
+     */
+    @Test
+    void testFailedRegistrationReleasesLocalExporterReference() {
+        ApplicationModel applicationModel = ApplicationModel.defaultModel();
+        applicationModel.getApplicationConfigManager().setApplication(new ApplicationConfig("application1"));
+        applicationModel.setDeployer(mock(ApplicationDeployer.class));
+        ModuleModel moduleModel = applicationModel.getDefaultModule();
+
+        ProviderModel providerModel = mock(ProviderModel.class);
+        when(providerModel.getServiceKey()).thenReturn(DemoService.class.getName());
+        List<ProviderModel.RegisterStatedURL> statedUrls = new ArrayList<>();
+        when(providerModel.getStatedUrl()).thenReturn(statedUrls);
+        Mockito.doAnswer(invocation -> {
+                    statedUrls.add(invocation.getArgument(0));
+                    return null;
+                })
+                .when(providerModel)
+                .addStatedUrl(Mockito.any());
+        moduleModel.getServiceRepository().registerProvider(providerModel);
+
+        URL providerUrl = URL.valueOf("dubbo://127.0.0.1:20880/" + DemoService.class.getName() + "?interface="
+                        + DemoService.class.getName())
+                .setScopeModel(moduleModel)
+                .setServiceModel(providerModel);
+        URL registryUrlA = URL.valueOf(
+                        "registry://127.0.0.1:2181/org.apache.dubbo.registry.RegistryService?registry=zookeeper")
+                .setScopeModel(moduleModel);
+        URL registryUrlB = URL.valueOf(
+                        "registry://127.0.0.1:2182/org.apache.dubbo.registry.RegistryService?registry=zookeeper")
+                .setScopeModel(moduleModel);
+
+        Registry registryA = mock(Registry.class);
+        when(registryA.getUrl()).thenReturn(registryUrlA);
+        Registry registryB = mock(Registry.class);
+        when(registryB.getUrl()).thenReturn(registryUrlB);
+        Mockito.doThrow(new RpcException("registry B unavailable"))
+                .when(registryB)
+                .register(Mockito.any());
+
+        Protocol protocol = mock(Protocol.class);
+        Exporter<?> localExporter = mock(Exporter.class);
+        Mockito.doReturn(localExporter).when(protocol).export(Mockito.any());
+
+        RegistryProtocol registryProtocol = new RegistryProtocol() {
+            @Override
+            protected Registry getRegistry(URL registryUrl) {
+                return registryUrl.getPort() == 2181 ? registryA : registryB;
+            }
+        };
+        registryProtocol.setFrameworkModel(applicationModel.getFrameworkModel());
+        registryProtocol.setProtocol(protocol);
+
+        Invoker<?> invokerA = mock(Invoker.class);
+        when(invokerA.getUrl()).thenReturn(registryUrlA.putAttribute(EXPORT_KEY, providerUrl));
+        when(invokerA.getInterface()).thenReturn((Class) DemoService.class);
+        Invoker<?> invokerB = mock(Invoker.class);
+        when(invokerB.getUrl()).thenReturn(registryUrlB.putAttribute(EXPORT_KEY, providerUrl));
+        when(invokerB.getInterface()).thenReturn((Class) DemoService.class);
+
+        Exporter<?> exporterA = registryProtocol.export(invokerA);
+        Assertions.assertThrows(RpcException.class, () -> registryProtocol.export(invokerB));
+
+        // the failed second export must not unexport the local exporter that
+        // the first registry still holds, but its reference must be released
+        verify(localExporter, Mockito.never()).unexport();
+
+        // re-exporting to the same registry reuses the live exporter: a failed
+        // re-registration must not unexport or unregister it either
+        Mockito.doThrow(new RpcException("registry A unavailable"))
+                .when(registryA)
+                .register(Mockito.any());
+        Assertions.assertThrows(RpcException.class, () -> registryProtocol.export(invokerA));
+        verify(localExporter, Mockito.never()).unexport();
+        verify(registryA, Mockito.never()).unregister(Mockito.any());
+
+        exporterA.unexport();
+        verify(localExporter, times(1)).unexport();
+        verify(registryA, times(1)).unregister(Mockito.any());
+        moduleModel.getServiceRepository().unregisterProvider(providerModel);
     }
 }
