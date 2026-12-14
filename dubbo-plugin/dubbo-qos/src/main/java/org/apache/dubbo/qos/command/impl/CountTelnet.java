@@ -108,7 +108,7 @@ public class CountTelnet implements BaseCommand {
                                     try {
                                         Thread.sleep(1000);
                                     } catch (InterruptedException ignored) {
-                                    Thread.currentThread().interrupt();
+                                        Thread.currentThread().interrupt();
                                     }
                                 }
                             }
