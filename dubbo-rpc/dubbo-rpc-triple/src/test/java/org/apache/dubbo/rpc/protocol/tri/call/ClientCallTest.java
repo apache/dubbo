@@ -23,6 +23,8 @@ import org.apache.dubbo.rpc.CancellationContext;
 import org.apache.dubbo.rpc.TriRpcStatus;
 import org.apache.dubbo.rpc.model.FrameworkModel;
 import org.apache.dubbo.rpc.protocol.tri.RequestMetadata;
+import org.apache.dubbo.rpc.protocol.tri.command.CancelQueueCommand;
+import org.apache.dubbo.rpc.protocol.tri.h12.http2.Http2TripleClientStream;
 import org.apache.dubbo.rpc.protocol.tri.stream.ClientStream;
 import org.apache.dubbo.rpc.protocol.tri.stream.ClientStreamFactory;
 import org.apache.dubbo.rpc.protocol.tri.transport.TripleWriteQueue;
@@ -34,6 +36,7 @@ import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import io.netty.channel.embedded.EmbeddedChannel;
 import org.junit.jupiter.api.Test;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -290,5 +293,34 @@ class ClientCallTest {
         verify(connection, never()).destroy();
         connection.release();
         verify(connection).destroy();
+    }
+
+    @Test
+    void startPreservesOriginalExceptionWhenInitStreamFailsBeforeStreamChannelAllocated() {
+        FrameworkModel framework = mock(FrameworkModel.class);
+        ClientStreamFactory factory = mock(ClientStreamFactory.class);
+        when(framework.getActivateExtensions(ClientStreamFactory.class)).thenReturn(Collections.singletonList(factory));
+        TripleWriteQueue writeQueue = mock(TripleWriteQueue.class);
+        RuntimeException expected = new IllegalStateException("initStream failed");
+        doThrow(expected).when(writeQueue).enqueue(any());
+
+        EmbeddedChannel parentChannel = new EmbeddedChannel();
+        try {
+            when(factory.createClientStream(any(), any(), any(), any(), any()))
+                    .thenAnswer(invocation -> new Http2TripleClientStream(
+                            framework, Runnable::run, parentChannel, invocation.getArgument(3), writeQueue));
+
+            TripleClientCall call =
+                    new TripleClientCall(mock(AbstractConnectionClient.class), Runnable::run, framework, writeQueue);
+            ClientCall.Listener responseListener = mock(ClientCall.Listener.class);
+
+            RuntimeException actual =
+                    assertThrows(RuntimeException.class, () -> call.start(new RequestMetadata(), responseListener));
+            assertSame(expected, actual);
+            assertFalse(call.isReady());
+            verify(writeQueue, never()).enqueue(any(CancelQueueCommand.class));
+        } finally {
+            parentChannel.finishAndReleaseAll();
+        }
     }
 }

@@ -436,7 +436,9 @@ public abstract class AbstractTripleClientStream extends AbstractStream implemen
 
         void handleH2TransportError(TriRpcStatus status) {
             disposeDeframer();
-            writeQueue.enqueue(CancelQueueCommand.createCommand(streamChannelFuture, Http2Error.NO_ERROR));
+            if (streamChannelFuture != null) {
+                writeQueue.enqueue(CancelQueueCommand.createCommand(streamChannelFuture, Http2Error.NO_ERROR));
+            }
             rst = true;
             finishProcess(status, null, false);
         }
