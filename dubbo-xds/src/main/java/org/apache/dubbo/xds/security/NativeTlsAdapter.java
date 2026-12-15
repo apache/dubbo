@@ -20,6 +20,7 @@ import org.apache.dubbo.common.URL;
 import org.apache.dubbo.registry.client.InstanceAddressURL;
 import org.apache.dubbo.remoting.api.connection.ConnectionStateProvider;
 import org.apache.dubbo.rpc.protocol.tri.Http3Exchanger;
+import org.apache.dubbo.xds.registry.GatewayRoute;
 import org.apache.dubbo.xds.registry.XdsEndpoint;
 import org.apache.dubbo.xds.registry.XdsServiceInstance;
 
@@ -56,6 +57,7 @@ public final class NativeTlsAdapter {
             }
         }
         if (endpoint.getSecurity() == null) {
+            GatewayRoute.serverName(endpoint, null);
             if (endpoint.getCluster().hasTransportSocket()
                     || endpoint.getCluster().getTransportSocketMatchesCount() > 0) {
                 throw new IllegalStateException("xDS transport security has no runtime");
@@ -65,7 +67,7 @@ public final class NativeTlsAdapter {
         NativeCertificate certificate = endpoint.getCertificate();
         url = url.putAttribute(SSL_ENABLED_KEY, certificate.isTlsEnabled());
         url = url.putAttribute(CERTIFICATE_ATTRIBUTE, certificate);
-        url = url.putAttribute("ssl.server-name", certificate.getServerName());
+        url = url.putAttribute("ssl.server-name", GatewayRoute.serverName(endpoint, certificate.getServerName()));
         try {
             String policy = CertificateFiles.hex(MessageDigest.getInstance("SHA-256")
                     .digest(endpoint.getCluster().toByteArray()));

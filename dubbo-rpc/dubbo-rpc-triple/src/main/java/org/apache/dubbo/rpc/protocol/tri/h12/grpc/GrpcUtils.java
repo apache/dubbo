@@ -18,6 +18,7 @@ package org.apache.dubbo.rpc.protocol.tri.h12.grpc;
 
 import org.apache.dubbo.common.utils.StringUtils;
 import org.apache.dubbo.remoting.http12.message.MediaType;
+import org.apache.dubbo.rpc.protocol.tri.TripleContentType;
 
 import java.util.concurrent.TimeUnit;
 
@@ -88,6 +89,10 @@ public class GrpcUtils {
     }
 
     public static boolean isGrpcRequest(String contentType) {
-        return contentType != null && contentType.startsWith(MediaType.APPLICATION_GRPC.getName());
+        // Preserve the historical prefix match for custom codecs, and recognize case variants
+        // of the standard types without widening the prefix match to more subtypes.
+        return contentType != null
+                && (contentType.startsWith(MediaType.APPLICATION_GRPC.getName())
+                        || TripleContentType.parseGrpc(contentType) != null);
     }
 }

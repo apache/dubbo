@@ -34,6 +34,7 @@ public final class MediaType {
 
     public static final MediaType ALL = new MediaType(WILDCARD, WILDCARD);
 
+    public static final MediaType APPLICATION_PROTO = new MediaType(APPLICATION, "proto");
     public static final MediaType APPLICATION_JSON = new MediaType(APPLICATION, JSON);
 
     public static final MediaType APPLICATION_XML = new MediaType(APPLICATION, XML);

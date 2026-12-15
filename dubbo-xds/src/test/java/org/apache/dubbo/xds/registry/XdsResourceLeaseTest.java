@@ -29,6 +29,7 @@ import org.apache.dubbo.xds.client.XdsResourceGraph.Snapshot;
 import org.apache.dubbo.xds.client.XdsResourceType;
 import org.apache.dubbo.xds.client.XdsRuntimePool;
 import org.apache.dubbo.xds.registry.XdsServiceDiscoveryTest.Ads;
+import org.apache.dubbo.xds.traffic.XdsLoadStats;
 
 import java.util.Arrays;
 import java.util.Collections;
@@ -64,6 +65,7 @@ class XdsResourceLeaseTest {
     void callbacksAlreadyEnteringAReleasedWatchCannotReviveOrDeleteItsReplacement() throws Exception {
         Map<String, ResourceWatcher<?>> watchers = new LinkedHashMap<>();
         XdsClient client = mock(XdsClient.class);
+        when(client.getLoadStats()).thenReturn(new XdsLoadStats());
         when(client.watch(any(), anyString(), any(), any())).thenAnswer(call -> {
             XdsResourceType<?> type = call.getArgument(0);
             watchers.put(type.getTypeUrl() + "#" + call.getArgument(1), call.getArgument(2));
@@ -89,6 +91,12 @@ class XdsResourceLeaseTest {
             ClusterLease call = graph.getSnapshot().retainCluster(current -> BLUE);
             lds.onChanged(listener(GREEN));
             call.close();
+            // The published route owns BLUE independently of the call until GREEN has a complete result.
+            assertTrue(graph.getSnapshot().getClusters().containsKey(BLUE));
+            watcher(watchers, XdsResourceType.CDS, GREEN)
+                    .onChanged(blue.toBuilder().setName(GREEN).build());
+            watcher(watchers, XdsResourceType.EDS, GREEN)
+                    .onChanged(assignment.toBuilder().setClusterName(GREEN).build());
             oldCds.onChanged(blue);
             oldEds.onChanged(assignment);
             assertFalse(graph.getSnapshot().getClusters().containsKey(BLUE));

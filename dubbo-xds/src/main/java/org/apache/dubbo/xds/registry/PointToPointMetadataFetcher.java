@@ -28,11 +28,12 @@ import org.apache.dubbo.xds.security.NativeTlsAdapter;
 import org.apache.dubbo.xds.traffic.XdsAdmissionInvoker;
 import org.apache.dubbo.xds.traffic.XdsMetadataFaultInvoker;
 
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
-/** Direct invocation never enters a Registry/Directory or consults a revision cache. */
+/** All probes and full metadata lookups use the selected endpoint directly. */
 final class PointToPointMetadataFetcher implements MetadataFetcher {
     private final ApplicationModel application;
 
@@ -41,7 +42,16 @@ final class PointToPointMetadataFetcher implements MetadataFetcher {
     }
 
     @Override
-    public MetadataInfo fetch(XdsEndpoint business, XdsEndpoint endpoint, MetadataEntryOptions options) {
+    public MetadataInfo fetch(XdsEndpoint business, XdsEndpoint endpoint, MetadataEntryOptions options)
+            throws Exception {
+        return fetch(business, endpoint, options, null);
+    }
+
+    @Override
+    public MetadataInfo fetch(
+            XdsEndpoint business, XdsEndpoint endpoint, MetadataEntryOptions options, RevisionCache revisions)
+            throws Exception {
+        int workloadPort = GatewayRoute.workloadPort(business);
         Map<String, String> parameters = new HashMap<>();
         parameters.put("interface", MetadataService.class.getName());
         parameters.put("group", options.group);
@@ -80,7 +90,9 @@ final class PointToPointMetadataFetcher implements MetadataFetcher {
                     .getAdaptiveExtension()
                     .getProxy(invoker);
             MetadataInfo result = new MetadataInfo(options.application);
-            List<MetadataInfo> infos = service.getMetadataInfos();
+            MetadataInfo shared = revisions == null ? null : revisions.lookup(service, options, endpoint);
+            List<MetadataInfo> infos = shared == null ? service.getMetadataInfos() : Collections.singletonList(shared);
+            if (shared != null) result.setRevision(shared.getRevision());
             if (infos == null) {
                 throw new IllegalStateException("MetadataService V1 returned no metadata response");
             }
@@ -90,8 +102,20 @@ final class PointToPointMetadataFetcher implements MetadataFetcher {
                 }
                 for (MetadataInfo.ServiceInfo exported : info.getServices().values()) {
                     if (business.getTarget().getProtocol().equals(exported.getProtocol())
-                            && business.getPort() == exported.getPort()) {
-                        result.getServices().put(exported.getMatchKey(), exported);
+                            && workloadPort == exported.getPort()) {
+                        // The directory matches ServiceInfo against the dial address, not the remote port.
+                        MetadataInfo.ServiceInfo routed = exported;
+                        if (shared != null || workloadPort != business.getPort()) {
+                            routed = new MetadataInfo.ServiceInfo(
+                                    exported.getName(),
+                                    exported.getGroup(),
+                                    exported.getVersion(),
+                                    exported.getProtocol(),
+                                    business.getPort(),
+                                    exported.getPath(),
+                                    new HashMap<>(exported.getParams()));
+                        }
+                        result.getServices().put(exported.getMatchKey(), routed);
                     }
                 }
             }
@@ -99,8 +123,8 @@ final class PointToPointMetadataFetcher implements MetadataFetcher {
                 for (String exported : service.getExportedURLs()) {
                     URL provider = URL.valueOf(exported).setScopeModel(application);
                     if (business.getTarget().getProtocol().equals(provider.getProtocol())
-                            && business.getPort() == provider.getPort()) {
-                        result.addService(provider);
+                            && workloadPort == provider.getPort()) {
+                        result.addService(provider.setPort(business.getPort()));
                     }
                 }
             }

@@ -17,6 +17,7 @@
 package org.apache.dubbo.metadata.store.zookeeper;
 
 import org.apache.dubbo.common.URL;
+import org.apache.dubbo.common.extension.Activate;
 import org.apache.dubbo.common.extension.DisableInject;
 import org.apache.dubbo.metadata.report.MetadataReport;
 import org.apache.dubbo.metadata.report.support.AbstractMetadataReportFactory;
@@ -26,6 +27,7 @@ import org.apache.dubbo.rpc.model.ApplicationModel;
 /**
  * ZookeeperRegistryFactory.
  */
+@Activate(onClass = {"org.apache.curator.framework.CuratorFramework", "org.apache.zookeeper.ZooKeeper"})
 public class ZookeeperMetadataReportFactory extends AbstractMetadataReportFactory {
 
     private ZookeeperClientManager zookeeperClientManager;

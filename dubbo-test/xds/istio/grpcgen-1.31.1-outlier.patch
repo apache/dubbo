@@ -1,0 +1,756 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements. See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership. The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License. You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied. See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+diff --git a/pilot/pkg/networking/grpcgen/cds.go b/pilot/pkg/networking/grpcgen/cds.go
+index 4163c23..ca512e2 100644
+--- a/pilot/pkg/networking/grpcgen/cds.go
++++ b/pilot/pkg/networking/grpcgen/cds.go
+@@ -15,12 +15,17 @@
+ package grpcgen
+ 
+ import (
++	"encoding/json"
+ 	"fmt"
++	"io"
++	"strings"
+ 
+ 	cluster "github.com/envoyproxy/go-control-plane/envoy/config/cluster/v3"
+ 	core "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
+ 	tls "github.com/envoyproxy/go-control-plane/envoy/extensions/transport_sockets/tls/v3"
+ 	discovery "github.com/envoyproxy/go-control-plane/envoy/service/discovery/v3"
++	"google.golang.org/protobuf/proto"
++	"google.golang.org/protobuf/types/known/durationpb"
+ 	"google.golang.org/protobuf/types/known/wrapperspb"
+ 
+ 	networking "istio.io/api/networking/v1alpha3"
+@@ -28,6 +33,7 @@ import (
+ 	corexds "istio.io/istio/pilot/pkg/networking/core"
+ 	"istio.io/istio/pilot/pkg/networking/util"
+ 	"istio.io/istio/pilot/pkg/util/protoconv"
++	"istio.io/istio/pkg/config"
+ 	"istio.io/istio/pkg/config/host"
+ 	"istio.io/istio/pkg/util/sets"
+ )
+@@ -35,6 +41,13 @@ import (
+ // BuildClusters handles a gRPC CDS request, used with the 'ApiListener' style of requests.
+ // The main difference is that the request includes Resources to filter.
+ func (g *GrpcConfigGenerator) BuildClusters(node *model.Proxy, push *model.PushContext, names []string) model.Resources {
++	resources, _ := g.buildClusters(node, push, names)
++	return resources
++}
++
++// buildClusters preserves the public BuildClusters API while allowing Generate to reject
++// an invalid experimental policy atomically, rather than send a permissive replacement.
++func (g *GrpcConfigGenerator) buildClusters(node *model.Proxy, push *model.PushContext, names []string) (model.Resources, error) {
+ 	filter := newClusterFilter(names)
+ 	clusters := make([]*cluster.Cluster, 0, len(names))
+ 	for defaultClusterName, subsetFilter := range filter {
+@@ -43,7 +56,13 @@ func (g *GrpcConfigGenerator) BuildClusters(node *model.Proxy, push *model.PushC
+ 			log.Warn(err)
+ 			continue
+ 		}
+-		clusters = append(clusters, builder.build()...)
++		built, err := builder.build()
++		if err != nil {
++			err = fmt.Errorf("grpcgen rejected CDS for proxy %s, cluster %s: %w", node.ID, defaultClusterName, err)
++			log.Error(err)
++			return nil, err
++		}
++		clusters = append(clusters, built...)
+ 	}
+ 
+ 	resp := make(model.Resources, 0, len(clusters))
+@@ -56,7 +75,7 @@ func (g *GrpcConfigGenerator) BuildClusters(node *model.Proxy, push *model.PushC
+ 	if len(resp) == 0 && len(names) == 0 {
+ 		log.Warnf("did not generate any cds for %s; no names provided", node.ID)
+ 	}
+-	return resp
++	return resp, nil
+ }
+ 
+ // newClusterFilter maps a non-subset cluster name to the list of actual cluster names (default or subset) actually
+@@ -126,7 +145,7 @@ func newClusterBuilder(node *model.Proxy, push *model.PushContext, defaultCluste
+ 	}, nil
+ }
+ 
+-func (b *clusterBuilder) build() []*cluster.Cluster {
++func (b *clusterBuilder) build() ([]*cluster.Cluster, error) {
+ 	var defaultCluster *cluster.Cluster
+ 	if b.filter.Contains(b.defaultClusterName) {
+ 		defaultCluster = b.edsCluster(b.defaultClusterName)
+@@ -141,12 +160,15 @@ func (b *clusterBuilder) build() []*cluster.Cluster {
+ 		}
+ 	}
+ 
+-	subsetClusters := b.applyDestinationRule(defaultCluster)
++	subsetClusters, err := b.applyDestinationRule(defaultCluster)
++	if err != nil {
++		return nil, err
++	}
+ 	out := make([]*cluster.Cluster, 0, 1+len(subsetClusters))
+ 	if defaultCluster != nil {
+ 		out = append(out, defaultCluster)
+ 	}
+-	return append(out, subsetClusters...)
++	return append(out, subsetClusters...), nil
+ }
+ 
+ // edsCluster creates a simple cluster to read endpoints from ads/eds.
+@@ -168,18 +190,32 @@ func (b *clusterBuilder) edsCluster(name string) *cluster.Cluster {
+ 
+ // applyDestinationRule mutates the default cluster to reflect traffic policies, and returns a set of additional
+ // subset clusters if specified by a destination rule
+-func (b *clusterBuilder) applyDestinationRule(defaultCluster *cluster.Cluster) (subsetClusters []*cluster.Cluster) {
++func (b *clusterBuilder) applyDestinationRule(defaultCluster *cluster.Cluster) (subsetClusters []*cluster.Cluster, err error) {
+ 	if b.svc == nil || b.port == nil {
+-		return nil
++		return nil, nil
+ 	}
+ 
+-	// resolve policy from context
+-	destinationRule := corexds.CastDestinationRule(b.node.SidecarScope.DestinationRule(
+-		model.TrafficDirectionOutbound, b.node, b.svc.Hostname).GetRule())
++	// Keep the selected consolidated rule's metadata for the experimental opt-in.
++	ruleConfig := b.node.SidecarScope.DestinationRule(model.TrafficDirectionOutbound, b.node, b.svc.Hostname).GetRule()
++	failurePercentage, err := grpcFailurePercentageFromRule(ruleConfig)
++	if err != nil {
++		return nil, err
++	}
++	// Qualify validation failures with the actual DestinationRule, not just its host.
++	defer func() {
++		if err != nil && ruleConfig != nil {
++			err = fmt.Errorf("DestinationRule %s/%s annotation %s: %w",
++				ruleConfig.Namespace, ruleConfig.Name, grpcOutlierFailurePercentageAnnotation, err)
++		}
++	}()
++	destinationRule := corexds.CastDestinationRule(ruleConfig)
+ 	trafficPolicy, _ := util.GetPortLevelTrafficPolicy(destinationRule.GetTrafficPolicy(), b.port)
+ 
+ 	// setup default cluster
+ 	b.applyTrafficPolicy(defaultCluster, trafficPolicy)
++	if err := applyGrpcOutlierDetection(defaultCluster, trafficPolicy.GetOutlierDetection(), failurePercentage); err != nil {
++		return nil, err
++	}
+ 
+ 	// subset clusters
+ 	if len(destinationRule.GetSubsets()) > 0 {
+@@ -192,11 +228,148 @@ func (b *clusterBuilder) applyDestinationRule(defaultCluster *cluster.Cluster) (
+ 			c := b.edsCluster(subsetKey)
+ 			trafficPolicy := util.MergeSubsetTrafficPolicy(trafficPolicy, subset.TrafficPolicy, b.port)
+ 			b.applyTrafficPolicy(c, trafficPolicy)
++			if err := applyGrpcOutlierDetection(c, trafficPolicy.GetOutlierDetection(), failurePercentage); err != nil {
++				return nil, fmt.Errorf("subset %s: %w", subset.Name, err)
++			}
+ 			subsetClusters = append(subsetClusters, c)
+ 		}
+ 	}
+ 
+-	return subsetClusters
++	return subsetClusters, nil
++}
++
++// grpcOutlierFailurePercentageAnnotation is deliberately experimental and gRPC-only.
++// The selected consolidated DestinationRule supplies one annotation for all its clusters;
++// annotations from other rules are not merged here. Exactly four case-sensitive integer
++// keys are required: threshold/enforcing in [0,100], minimumHosts/requestVolume in
++// [1,2^32-1]. Unknown, duplicate, missing, null, fractional and trailing values are rejected.
++const grpcOutlierFailurePercentageAnnotation = "experimental.dubbo.apache.org/grpc-outlier-failure-percentage"
++
++type grpcFailurePercentage struct {
++	threshold     uint32
++	minimumHosts  uint32
++	requestVolume uint32
++	enforcing     uint32
++}
++
++func grpcFailurePercentageFromRule(rule *config.Config) (*grpcFailurePercentage, error) {
++	if rule == nil {
++		return nil, nil
++	}
++	raw, optedIn := rule.Annotations[grpcOutlierFailurePercentageAnnotation]
++	if !optedIn {
++		return nil, nil
++	}
++	policy, err := parseGrpcFailurePercentage(raw)
++	if err != nil {
++		return nil, fmt.Errorf("DestinationRule %s/%s annotation %s: %w",
++			rule.Namespace, rule.Name, grpcOutlierFailurePercentageAnnotation, err)
++	}
++	return policy, nil
++}
++
++func parseGrpcFailurePercentage(raw string) (*grpcFailurePercentage, error) {
++	d := json.NewDecoder(strings.NewReader(raw))
++	token, err := d.Token()
++	if err != nil || token != json.Delim('{') {
++		return nil, fmt.Errorf("expected a JSON object")
++	}
++	values := make(map[string]uint32, 4)
++	for d.More() {
++		token, err := d.Token()
++		if err != nil {
++			return nil, fmt.Errorf("invalid JSON key: %w", err)
++		}
++		key, ok := token.(string)
++		if !ok {
++			return nil, fmt.Errorf("expected a JSON key")
++		}
++		switch key {
++		case "threshold", "minimumHosts", "requestVolume", "enforcing":
++		default:
++			return nil, fmt.Errorf("unknown field %q", key)
++		}
++		if _, exists := values[key]; exists {
++			return nil, fmt.Errorf("duplicate field %q", key)
++		}
++		var value *uint32
++		if err := d.Decode(&value); err != nil || value == nil {
++			return nil, fmt.Errorf("field %q must be an unsigned 32-bit integer", key)
++		}
++		values[key] = *value
++	}
++	if _, err := d.Token(); err != nil {
++		return nil, fmt.Errorf("invalid JSON object: %w", err)
++	}
++	if _, err := d.Token(); err != io.EOF {
++		return nil, fmt.Errorf("unexpected trailing JSON")
++	}
++	for _, key := range []string{"threshold", "minimumHosts", "requestVolume", "enforcing"} {
++		value, exists := values[key]
++		if !exists {
++			return nil, fmt.Errorf("missing field %q", key)
++		}
++		if (key == "threshold" || key == "enforcing") && value > 100 {
++			return nil, fmt.Errorf("field %q must be in [0,100]", key)
++		}
++		if (key == "minimumHosts" || key == "requestVolume") && value == 0 {
++			return nil, fmt.Errorf("field %q must be in [1,4294967295]", key)
++		}
++	}
++	return &grpcFailurePercentage{
++		threshold: values["threshold"], minimumHosts: values["minimumHosts"],
++		requestVolume: values["requestVolume"], enforcing: values["enforcing"],
++	}, nil
++}
++
++// applyGrpcOutlierDetection emits only A50's failure-percentage algorithm, never
++// translates consecutive5xx/gateway/local-origin errors into success-rate support.
++// No annotation leaves upstream behavior untouched. No effective standard outlier
++// policy (including a port-level override that omits it) withdraws the experiment.
++// Standard zero maxEjectionPercent retains Istio's unspecified/default-10 semantics;
++// enforcing:0 explicitly disables the algorithm. Unset durations retain A50 defaults.
++func applyGrpcOutlierDetection(c *cluster.Cluster, outlier *networking.OutlierDetection, policy *grpcFailurePercentage) error {
++	if c == nil || policy == nil || outlier == nil {
++		return nil
++	}
++	for _, field := range []struct {
++		name  string
++		value *durationpb.Duration
++	}{
++		{"interval", outlier.Interval},
++		{"baseEjectionTime", outlier.BaseEjectionTime},
++	} {
++		if field.value != nil {
++			if err := field.value.CheckValid(); err != nil {
++				return fmt.Errorf("outlierDetection.%s: %w", field.name, err)
++			}
++			if field.value.Seconds < 0 || field.value.Nanos < 0 {
++				return fmt.Errorf("outlierDetection.%s must be non-negative", field.name)
++			}
++		}
++	}
++	if outlier.MaxEjectionPercent < 0 || outlier.MaxEjectionPercent > 100 {
++		return fmt.Errorf("outlierDetection.maxEjectionPercent must be in [0,100]")
++	}
++	out := &cluster.OutlierDetection{
++		// A50 defaults success-rate enforcement to 100 if this wrapper is absent.
++		EnforcingSuccessRate:           wrapperspb.UInt32(0),
++		FailurePercentageThreshold:     wrapperspb.UInt32(policy.threshold),
++		FailurePercentageMinimumHosts:  wrapperspb.UInt32(policy.minimumHosts),
++		FailurePercentageRequestVolume: wrapperspb.UInt32(policy.requestVolume),
++		EnforcingFailurePercentage:     wrapperspb.UInt32(policy.enforcing),
++	}
++	if outlier.Interval != nil {
++		out.Interval = proto.Clone(outlier.Interval).(*durationpb.Duration)
++	}
++	if outlier.BaseEjectionTime != nil {
++		out.BaseEjectionTime = proto.Clone(outlier.BaseEjectionTime).(*durationpb.Duration)
++	}
++	if outlier.MaxEjectionPercent > 0 {
++		out.MaxEjectionPercent = wrapperspb.UInt32(uint32(outlier.MaxEjectionPercent))
++	}
++	c.OutlierDetection = out
++	return nil
+ }
+ 
+ // applyTrafficPolicy mutates the given cluster (if not-nil) so that the given merged traffic policy applies.
+diff --git a/pilot/pkg/networking/grpcgen/cds_test.go b/pilot/pkg/networking/grpcgen/cds_test.go
+index 021d66a..fc9cdf4 100644
+--- a/pilot/pkg/networking/grpcgen/cds_test.go
++++ b/pilot/pkg/networking/grpcgen/cds_test.go
+@@ -15,12 +15,26 @@
+ package grpcgen
+ 
+ import (
++	"fmt"
++	"strings"
+ 	"testing"
+ 
+ 	cluster "github.com/envoyproxy/go-control-plane/envoy/config/cluster/v3"
++	"google.golang.org/protobuf/encoding/protojson"
++	"google.golang.org/protobuf/proto"
++	"google.golang.org/protobuf/types/known/durationpb"
++	"google.golang.org/protobuf/types/known/wrapperspb"
+ 
+ 	networking "istio.io/api/networking/v1alpha3"
+ 	"istio.io/istio/pilot/pkg/model"
++	corexds "istio.io/istio/pilot/pkg/networking/core"
++	v3 "istio.io/istio/pilot/pkg/xds/v3"
++	"istio.io/istio/pkg/config"
++	"istio.io/istio/pkg/config/host"
++	"istio.io/istio/pkg/config/protocol"
++	"istio.io/istio/pkg/config/schema/gvk"
++	"istio.io/istio/pkg/config/schema/kind"
++	"istio.io/istio/pkg/util/sets"
+ )
+ 
+ func TestApplyCircuitBreakers(t *testing.T) {
+@@ -235,3 +249,410 @@ func TestApplyTrafficPolicy(t *testing.T) {
+ 		}
+ 	})
+ }
++
++const grpcOutlierTestHost = "echo.test.svc.cluster.local"
++const grpcOutlierTestJSON = `{"threshold":40,"minimumHosts":2,"requestVolume":10,"enforcing":100}`
++
++// This fixture parses a real DestinationRule into the memory ConfigStore and runs
++// PushContext/SidecarScope selection. It starts no ADS, RPC or HTTP server.
++func newGrpcOutlierConfigTest(t *testing.T) (*corexds.ConfigGenTest, *model.Proxy) {
++	t.Helper()
++	cg := corexds.NewConfigGenTest(t, corexds.TestOptions{
++		ConfigString: fmt.Sprintf(`
++apiVersion: networking.istio.io/v1
++kind: DestinationRule
++metadata:
++  name: grpc-outlier
++  namespace: test
++  annotations:
++    %s: '%s'
++spec:
++  host: %s
++  trafficPolicy:
++    connectionPool:
++      http:
++        http2MaxRequests: 17
++    loadBalancer:
++      simple: LEAST_REQUEST
++    tls:
++      mode: ISTIO_MUTUAL
++    outlierDetection:
++      consecutive5xxErrors: 9
++      interval: 13s
++      baseEjectionTime: 31s
++      maxEjectionPercent: 60
++    portLevelSettings:
++    - port:
++        number: 9090
++      outlierDetection:
++        interval: 2s
++        baseEjectionTime: 7s
++        maxEjectionPercent: 80
++    - port:
++        number: 7070
++      connectionPool:
++        http:
++          http2MaxRequests: 19
++  subsets:
++  - name: inherit
++    labels:
++      version: v1
++  - name: override
++    labels:
++      version: v2
++    trafficPolicy:
++      outlierDetection:
++        interval: 3s
++        baseEjectionTime: 11s
++        maxEjectionPercent: 90
++  - name: port
++    labels:
++      version: v3
++    trafficPolicy:
++      portLevelSettings:
++      - port:
++          number: 9090
++        outlierDetection:
++          interval: 4s
++          baseEjectionTime: 12s
++          maxEjectionPercent: 100
++  - name: clear
++    labels:
++      version: v4
++    trafficPolicy:
++      portLevelSettings:
++      - port:
++          number: 9090
++        connectionPool:
++          http:
++            http2MaxRequests: 23
++`, grpcOutlierFailurePercentageAnnotation, grpcOutlierTestJSON, grpcOutlierTestHost),
++		Services: []*model.Service{{
++			Hostname: host.Name(grpcOutlierTestHost),
++			Attributes: model.ServiceAttributes{
++				Name: "echo", Namespace: "test",
++			},
++			Ports: model.PortList{
++				{Name: "grpc", Port: 8080, Protocol: protocol.GRPC},
++				{Name: "grpc-override", Port: 9090, Protocol: protocol.GRPC},
++				{Name: "grpc-clear", Port: 7070, Protocol: protocol.GRPC},
++			},
++		}},
++	})
++	proxy := cg.SetupProxy(&model.Proxy{
++		ID: "grpc-outlier.test", ConfigNamespace: "test",
++		Metadata: &model.NodeMetadata{Generator: "grpc", Namespace: "test"},
++	})
++	return cg, proxy
++}
++
++func updateGrpcOutlierRule(t *testing.T, cg *corexds.ConfigGenTest, proxy *model.Proxy, cfg config.Config) {
++	t.Helper()
++	// A test may reuse a spec template; honor the store's current optimistic-lock version.
++	cfg.ResourceVersion = cg.Store().Get(gvk.DestinationRule, cfg.Name, cfg.Namespace).ResourceVersion
++	if _, err := cg.Store().Update(cfg); err != nil {
++		t.Fatal(err)
++	}
++	refreshGrpcOutlierPush(cg, proxy, cfg)
++}
++
++func refreshGrpcOutlierPush(cg *corexds.ConfigGenTest, proxy *model.Proxy, cfg config.Config) {
++	// Exercise the DestinationRule incremental push path, including annotation-only changes.
++	push := model.NewPushContext()
++	push.InitContext(cg.Env(), cg.PushContext(), &model.PushRequest{
++		ConfigsUpdated: sets.New(model.ConfigKey{
++			Kind: kind.DestinationRule, Name: cfg.Name, Namespace: cfg.Namespace,
++		}),
++	})
++	cg.Env().SetPushContext(push)
++	proxy.SetSidecarScope(push)
++}
++
++func grpcOutlierClusters(t *testing.T, cg *corexds.ConfigGenTest, proxy *model.Proxy, names []string) map[string]*cluster.Cluster {
++	t.Helper()
++	resources := (&GrpcConfigGenerator{}).BuildClusters(proxy, cg.PushContext(), names)
++	if len(resources) != len(names) {
++		t.Fatalf("got %d resources for %d requested clusters", len(resources), len(names))
++	}
++	out := make(map[string]*cluster.Cluster, len(resources))
++	for _, resource := range resources {
++		c := &cluster.Cluster{}
++		if err := resource.Resource.UnmarshalTo(c); err != nil {
++			t.Fatal(err)
++		}
++		if c.Name != resource.Name || out[c.Name] != nil {
++			t.Fatalf("invalid or duplicate resource name: %s", resource.Name)
++		}
++		out[c.Name] = c
++	}
++	return out
++}
++
++func wantGrpcOutlier(interval, base int64, maxPercent uint32) *cluster.OutlierDetection {
++	return &cluster.OutlierDetection{
++		Interval:                       &durationpb.Duration{Seconds: interval},
++		BaseEjectionTime:               &durationpb.Duration{Seconds: base},
++		MaxEjectionPercent:             wrapperspb.UInt32(maxPercent),
++		EnforcingSuccessRate:           wrapperspb.UInt32(0),
++		FailurePercentageThreshold:     wrapperspb.UInt32(40),
++		FailurePercentageMinimumHosts:  wrapperspb.UInt32(2),
++		FailurePercentageRequestVolume: wrapperspb.UInt32(10),
++		EnforcingFailurePercentage:     wrapperspb.UInt32(100),
++	}
++}
++
++func TestGrpcOutlierBuildClusters(t *testing.T) {
++	cg, proxy := newGrpcOutlierConfigTest(t)
++	cases := []struct {
++		port           int
++		subset         string
++		interval, base int64
++		maxPercent     uint32
++	}{
++		{8080, "", 13, 31, 60},
++		{8080, "inherit", 13, 31, 60},
++		{8080, "override", 3, 11, 90},
++		{8080, "port", 13, 31, 60},
++		{8080, "clear", 13, 31, 60},
++		{9090, "", 2, 7, 80},
++		{9090, "inherit", 2, 7, 80},
++		{9090, "override", 3, 11, 90},
++		{9090, "port", 4, 12, 100},
++		{9090, "clear", 0, 0, 0},
++		{7070, "", 0, 0, 0},
++		{7070, "inherit", 0, 0, 0},
++		{7070, "override", 3, 11, 90},
++		{7070, "port", 0, 0, 0},
++		{7070, "clear", 0, 0, 0},
++	}
++	names := make([]string, 0, len(cases))
++	for _, tc := range cases {
++		names = append(names, subsetClusterKey(tc.subset, grpcOutlierTestHost, tc.port))
++	}
++	before := cg.Store().Get(gvk.DestinationRule, "grpc-outlier", "test").DeepCopy()
++	clusters := grpcOutlierClusters(t, cg, proxy, names)
++	if len(clusters) != len(names) {
++		t.Fatalf("got %d clusters, want %d", len(clusters), len(names))
++	}
++	for i, tc := range cases {
++		c := clusters[names[i]]
++		var want *cluster.OutlierDetection
++		if tc.maxPercent > 0 {
++			want = wantGrpcOutlier(tc.interval, tc.base, tc.maxPercent)
++		}
++		if !proto.Equal(c.OutlierDetection, want) {
++			t.Errorf("%s: outlier got %v, want %v", c.Name, c.OutlierDetection, want)
++		}
++		// This is an actual serialized BuildClusters resource, not synthetic ADS.
++		data, err := (protojson.MarshalOptions{UseProtoNames: true}).Marshal(c)
++		if err != nil {
++			t.Fatal(err)
++		}
++		t.Logf("BuildClusters sample: %s", data)
++	}
++	if !proto.Equal(before.Spec.(*networking.DestinationRule), cg.Store().Get(gvk.DestinationRule, "grpc-outlier", "test").Spec.(*networking.DestinationRule)) {
++		t.Fatal("BuildClusters mutated the stored DestinationRule")
++	}
++	// A subset-only CDS subscription must still resolve the annotation and policy.
++	one := grpcOutlierClusters(t, cg, proxy, []string{names[7]})
++	if len(one) != 1 || !proto.Equal(one[names[7]], clusters[names[7]]) {
++		t.Fatal("subset-only subscription changed output or included the default cluster")
++	}
++}
++
++func TestGrpcOutlierHotWithdrawal(t *testing.T) {
++	cg, proxy := newGrpcOutlierConfigTest(t)
++	names := []string{clusterKey(grpcOutlierTestHost, 8080), subsetClusterKey("inherit", grpcOutlierTestHost, 8080)}
++	original := grpcOutlierClusters(t, cg, proxy, names)
++	cfg := cg.Store().Get(gvk.DestinationRule, "grpc-outlier", "test").DeepCopy()
++	cfg.Annotations[grpcOutlierFailurePercentageAnnotation] = `{"threshold":0,"minimumHosts":1,"requestVolume":4294967295,"enforcing":0}`
++	updateGrpcOutlierRule(t, cg, proxy, cfg)
++	for _, c := range grpcOutlierClusters(t, cg, proxy, names) {
++		out := c.OutlierDetection
++		if out == nil || out.EnforcingSuccessRate == nil || out.EnforcingSuccessRate.Value != 0 ||
++			out.EnforcingFailurePercentage == nil || out.EnforcingFailurePercentage.Value != 0 ||
++			out.FailurePercentageThreshold == nil || out.FailurePercentageThreshold.Value != 0 ||
++			out.FailurePercentageMinimumHosts.Value != 1 || out.FailurePercentageRequestVolume.Value != 4294967295 {
++			t.Fatalf("annotation-only update did not disable algorithms explicitly: %v", out)
++		}
++	}
++	cfg = cg.Store().Get(gvk.DestinationRule, "grpc-outlier", "test").DeepCopy()
++	delete(cfg.Annotations, grpcOutlierFailurePercentageAnnotation)
++	updateGrpcOutlierRule(t, cg, proxy, cfg)
++	for name, c := range grpcOutlierClusters(t, cg, proxy, names) {
++		want := proto.Clone(original[name]).(*cluster.Cluster)
++		want.OutlierDetection = nil
++		if !proto.Equal(c, want) {
++			t.Fatalf("annotation withdrawal must only remove outlierDetection: %v", c)
++		}
++	}
++	cfg = cg.Store().Get(gvk.DestinationRule, "grpc-outlier", "test").DeepCopy()
++	cfg.Annotations[grpcOutlierFailurePercentageAnnotation] = grpcOutlierTestJSON
++	updateGrpcOutlierRule(t, cg, proxy, cfg)
++	for name, c := range grpcOutlierClusters(t, cg, proxy, names) {
++		if !proto.Equal(c, original[name]) {
++			t.Fatal("annotation re-enable failed")
++		}
++	}
++	cfg = cg.Store().Get(gvk.DestinationRule, "grpc-outlier", "test").DeepCopy()
++	cfg.Spec.(*networking.DestinationRule).TrafficPolicy.OutlierDetection = nil
++	updateGrpcOutlierRule(t, cg, proxy, cfg)
++	for _, c := range grpcOutlierClusters(t, cg, proxy, names) {
++		if c.OutlierDetection != nil {
++			t.Fatal("standard outlier withdrawal retained experimental policy")
++		}
++	}
++	if err := cg.Store().Delete(gvk.DestinationRule, cfg.Name, cfg.Namespace, nil); err != nil {
++		t.Fatal(err)
++	}
++	refreshGrpcOutlierPush(cg, proxy, cfg)
++	for _, c := range grpcOutlierClusters(t, cg, proxy, names[:1]) {
++		if c.OutlierDetection != nil || c.CircuitBreakers != nil || c.TransportSocket != nil || c.LbPolicy != cluster.Cluster_ROUND_ROBIN {
++			t.Fatalf("DestinationRule deletion failed to restore upstream default: %v", c)
++		}
++	}
++}
++
++func TestGrpcOutlierRejectJSON(t *testing.T) {
++	cg, proxy := newGrpcOutlierConfigTest(t)
++	tests := []struct{ raw, diagnostic string }{
++		{"", "JSON object"},
++		{"null", "JSON object"},
++		{"[]", "JSON object"},
++		{`"text"`, "JSON object"},
++		{"{", "JSON object"},
++		{"{}", "missing field"},
++		{`{"threshold":40,"minimumHosts":2,"requestVolume":10}`, `missing field "enforcing"`},
++		{`{"minimumHosts":2,"requestVolume":10,"enforcing":100}`, `missing field "threshold"`},
++		{`{"threshold":40,"requestVolume":10,"enforcing":100}`, `missing field "minimumHosts"`},
++		{`{"threshold":40,"minimumHosts":2,"enforcing":100}`, `missing field "requestVolume"`},
++		{strings.Replace(grpcOutlierTestJSON, `"threshold"`, `"Threshold"`, 1), "unknown field"},
++		{strings.Replace(grpcOutlierTestJSON, "40", "101", 1), `"threshold" must be in [0,100]`},
++		{strings.Replace(grpcOutlierTestJSON, "100", "101", 1), `"enforcing" must be in [0,100]`},
++		{strings.Replace(grpcOutlierTestJSON, `"minimumHosts":2`, `"minimumHosts":0`, 1), `"minimumHosts" must be in [1,4294967295]`},
++		{strings.Replace(grpcOutlierTestJSON, `"requestVolume":10`, `"requestVolume":0`, 1), `"requestVolume" must be in [1,4294967295]`},
++		{strings.Replace(grpcOutlierTestJSON, `"minimumHosts":2`, `"minimumHosts":4294967296`, 1), "unsigned 32-bit integer"},
++		{strings.Replace(grpcOutlierTestJSON, "40", "-1", 1), "unsigned 32-bit integer"},
++		{strings.Replace(grpcOutlierTestJSON, "40", "4.5", 1), "unsigned 32-bit integer"},
++		{strings.Replace(grpcOutlierTestJSON, "40", "4e1", 1), "unsigned 32-bit integer"},
++		{strings.Replace(grpcOutlierTestJSON, "40", "null", 1), "unsigned 32-bit integer"},
++		{strings.Replace(grpcOutlierTestJSON, "40", `"40"`, 1), "unsigned 32-bit integer"},
++		{strings.Replace(grpcOutlierTestJSON, "40", "true", 1), "unsigned 32-bit integer"},
++		{strings.Replace(grpcOutlierTestJSON, "40", "{}", 1), "unsigned 32-bit integer"},
++		{strings.Replace(grpcOutlierTestJSON, "40", "[]", 1), "unsigned 32-bit integer"},
++		{strings.Replace(grpcOutlierTestJSON, "}", `,"other":1}`, 1), `unknown field "other"`},
++		{strings.Replace(grpcOutlierTestJSON, "}", `,"threshold":0}`, 1), `duplicate field "threshold"`},
++		{strings.Replace(grpcOutlierTestJSON, "}", `,"\u0074hreshold":0}`, 1), `duplicate field "threshold"`},
++		{grpcOutlierTestJSON + "{}", "trailing JSON"},
++		{grpcOutlierTestJSON + " garbage", "trailing JSON"},
++		{strings.TrimSuffix(grpcOutlierTestJSON, "}"), "invalid JSON object"},
++	}
++	for i, tc := range tests {
++		t.Run(fmt.Sprint(i), func(t *testing.T) {
++			cfg := cg.Store().Get(gvk.DestinationRule, "grpc-outlier", "test").DeepCopy()
++			cfg.Annotations[grpcOutlierFailurePercentageAnnotation] = tc.raw
++			updateGrpcOutlierRule(t, cg, proxy, cfg)
++			names := []string{clusterKey(grpcOutlierTestHost, 8080), subsetClusterKey("inherit", grpcOutlierTestHost, 9090)}
++			assertGrpcOutlierRejected(t, cg, proxy, names, tc.diagnostic)
++		})
++	}
++	// Recover after invalid input, including non-default percentages and whitespace.
++	cfg := cg.Store().Get(gvk.DestinationRule, "grpc-outlier", "test").DeepCopy()
++	cfg.Annotations[grpcOutlierFailurePercentageAnnotation] = " \n" + `{"enforcing":25,"requestVolume":7,"minimumHosts":3,"threshold":100}` + "\t"
++	updateGrpcOutlierRule(t, cg, proxy, cfg)
++	for _, c := range grpcOutlierClusters(t, cg, proxy, []string{clusterKey(grpcOutlierTestHost, 8080)}) {
++		out := c.OutlierDetection
++		if out.FailurePercentageThreshold.Value != 100 || out.FailurePercentageMinimumHosts.Value != 3 ||
++			out.FailurePercentageRequestVolume.Value != 7 || out.EnforcingFailurePercentage.Value != 25 {
++			t.Fatalf("recovery lost annotation values: %v", out)
++		}
++	}
++}
++
++func assertGrpcOutlierRejected(t *testing.T, cg *corexds.ConfigGenTest, proxy *model.Proxy, names []string, diagnostic string) {
++	t.Helper()
++	g := &GrpcConfigGenerator{}
++	resources, _, err := g.Generate(proxy, &model.WatchedResource{TypeUrl: v3.ClusterType, ResourceNames: sets.New(names...)},
++		&model.PushRequest{Push: cg.PushContext()})
++	if err == nil || resources != nil {
++		t.Fatalf("invalid input produced a successful/permissive CDS response: %v, %v", resources, err)
++	}
++	for _, text := range []string{proxy.ID, "grpc-outlier", "test/", grpcOutlierFailurePercentageAnnotation, diagnostic} {
++		if !strings.Contains(err.Error(), text) {
++			t.Fatalf("error %q lacks diagnostic %q", err, text)
++		}
++	}
++	if resources := g.BuildClusters(proxy, cg.PushContext(), names); resources != nil {
++		t.Fatalf("BuildClusters must not expose partial valid clusters: %v", resources)
++	}
++}
++
++func TestGrpcOutlierStandardValidation(t *testing.T) {
++	cg, proxy := newGrpcOutlierConfigTest(t)
++	base := cg.Store().Get(gvk.DestinationRule, "grpc-outlier", "test").DeepCopy()
++	tests := []struct {
++		name       string
++		outlier    *networking.OutlierDetection
++		diagnostic string
++	}{
++		{"negative interval", &networking.OutlierDetection{Interval: &durationpb.Duration{Seconds: -1}}, "interval"},
++		{"negative base", &networking.OutlierDetection{BaseEjectionTime: &durationpb.Duration{Nanos: -1}}, "baseEjectionTime"},
++		{"mixed signs", &networking.OutlierDetection{Interval: &durationpb.Duration{Seconds: 1, Nanos: -1}}, "interval"},
++		{"invalid nanos", &networking.OutlierDetection{Interval: &durationpb.Duration{Nanos: 1000000000}}, "interval"},
++		{"duration overflow", &networking.OutlierDetection{Interval: &durationpb.Duration{Seconds: 315576000001}}, "interval"},
++		{"negative percent", &networking.OutlierDetection{MaxEjectionPercent: -1}, "maxEjectionPercent"},
++		{"percent overflow", &networking.OutlierDetection{MaxEjectionPercent: 101}, "maxEjectionPercent"},
++	}
++	for _, tc := range tests {
++		t.Run(tc.name, func(t *testing.T) {
++			cfg := base.DeepCopy()
++			cfg.Spec.(*networking.DestinationRule).TrafficPolicy.OutlierDetection = tc.outlier
++			updateGrpcOutlierRule(t, cg, proxy, cfg)
++			assertGrpcOutlierRejected(t, cg, proxy, []string{clusterKey(grpcOutlierTestHost, 8080)}, tc.diagnostic)
++		})
++	}
++	// A bad requested subset rejects even when the requested default is valid.
++	cfg := base.DeepCopy()
++	cfg.Spec.(*networking.DestinationRule).Subsets[1].TrafficPolicy.OutlierDetection.MaxEjectionPercent = 101
++	updateGrpcOutlierRule(t, cg, proxy, cfg)
++	assertGrpcOutlierRejected(t, cg, proxy, []string{
++		clusterKey(grpcOutlierTestHost, 8080), subsetClusterKey("override", grpcOutlierTestHost, 8080),
++	}, "subset override")
++	// An unrequested invalid subset does not affect the filtered CDS response.
++	if got := grpcOutlierClusters(t, cg, proxy, []string{clusterKey(grpcOutlierTestHost, 8080)}); len(got) != 1 {
++		t.Fatal("unrequested subset poisoned default cluster")
++	}
++	cfg = base.DeepCopy()
++	cfg.Spec.(*networking.DestinationRule).TrafficPolicy.OutlierDetection = &networking.OutlierDetection{}
++	updateGrpcOutlierRule(t, cg, proxy, cfg)
++	for _, c := range grpcOutlierClusters(t, cg, proxy, []string{clusterKey(grpcOutlierTestHost, 8080)}) {
++		want := wantGrpcOutlier(0, 0, 0)
++		want.Interval, want.BaseEjectionTime, want.MaxEjectionPercent = nil, nil, nil
++		if !proto.Equal(c.OutlierDetection, want) {
++			t.Fatalf("standard unset fields must retain A50 defaults: %v", c.OutlierDetection)
++		}
++	}
++	// Subset outlier objects replace, rather than field-merge, destination outlier objects.
++	cfg = base.DeepCopy()
++	cfg.Spec.(*networking.DestinationRule).Subsets[1].TrafficPolicy.OutlierDetection = &networking.OutlierDetection{
++		Interval: &durationpb.Duration{Seconds: 6},
++	}
++	updateGrpcOutlierRule(t, cg, proxy, cfg)
++	for _, c := range grpcOutlierClusters(t, cg, proxy, []string{subsetClusterKey("override", grpcOutlierTestHost, 8080)}) {
++		want := wantGrpcOutlier(6, 0, 0)
++		want.BaseEjectionTime, want.MaxEjectionPercent = nil, nil
++		if !proto.Equal(c.OutlierDetection, want) {
++			t.Fatalf("subset outlier object incorrectly inherited destination fields: %v", c.OutlierDetection)
++		}
++	}
++	// Even invalid standard outlier fields remain ignored without the experiment.
++	cfg = base.DeepCopy()
++	delete(cfg.Annotations, grpcOutlierFailurePercentageAnnotation)
++	cfg.Spec.(*networking.DestinationRule).TrafficPolicy.OutlierDetection.MaxEjectionPercent = 101
++	updateGrpcOutlierRule(t, cg, proxy, cfg)
++	for _, c := range grpcOutlierClusters(t, cg, proxy, []string{clusterKey(grpcOutlierTestHost, 8080)}) {
++		if c.OutlierDetection != nil {
++			t.Fatal("standard-only DestinationRule changed upstream grpcgen behavior")
++		}
++	}
++}
+diff --git a/pilot/pkg/networking/grpcgen/grpcgen.go b/pilot/pkg/networking/grpcgen/grpcgen.go
+index d9d6925..3ff7cdd 100644
+--- a/pilot/pkg/networking/grpcgen/grpcgen.go
++++ b/pilot/pkg/networking/grpcgen/grpcgen.go
+@@ -58,7 +58,8 @@ func (g *GrpcConfigGenerator) Generate(proxy *model.Proxy, w *model.WatchedResou
+ 	case v3.ListenerType:
+ 		return g.BuildListeners(proxy, req.Push, w.ResourceNames.UnsortedList()), model.DefaultXdsLogDetails, nil
+ 	case v3.ClusterType:
+-		return g.BuildClusters(proxy, req.Push, w.ResourceNames.UnsortedList()), model.DefaultXdsLogDetails, nil
++		resources, err := g.buildClusters(proxy, req.Push, w.ResourceNames.UnsortedList())
++		return resources, model.DefaultXdsLogDetails, err
+ 	case v3.RouteType:
+ 		return g.BuildHTTPRoutes(proxy, req.Push, w.ResourceNames.UnsortedList()), model.DefaultXdsLogDetails, nil
+ 	}

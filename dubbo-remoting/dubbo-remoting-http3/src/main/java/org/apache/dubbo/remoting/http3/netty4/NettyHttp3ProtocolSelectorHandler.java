@@ -25,6 +25,7 @@ import org.apache.dubbo.remoting.http12.h2.command.Http2WriteQueueChannel;
 import org.apache.dubbo.remoting.http12.netty4.HttpWriteQueueHandler;
 import org.apache.dubbo.remoting.http12.netty4.h2.NettyHttp2FrameHandler;
 import org.apache.dubbo.remoting.http3.Http3ServerTransportListenerFactory;
+import org.apache.dubbo.remoting.http3.Http3TransportListener;
 import org.apache.dubbo.rpc.model.FrameworkModel;
 
 import io.netty.channel.ChannelHandler.Sharable;
@@ -59,9 +60,12 @@ public class NettyHttp3ProtocolSelectorHandler extends SimpleChannelInboundHandl
             streamChannel = new Http2WriteQueueChannel(streamChannel, writeQueue);
         }
 
+        Http3TransportListener transportListener = factory.newInstance(streamChannel, url, frameworkModel);
+        // Same as HTTP/2: closing the stream terminates the request, which also releases its resources.
+        ctx.channel().closeFuture().addListener(future -> transportListener.close());
+
         ChannelPipeline pipeline = ctx.pipeline();
-        pipeline.addLast(
-                new NettyHttp2FrameHandler(streamChannel, factory.newInstance(streamChannel, url, frameworkModel)));
+        pipeline.addLast(new NettyHttp2FrameHandler(streamChannel, transportListener));
         pipeline.remove(this);
         ctx.fireChannelRead(metadata);
     }

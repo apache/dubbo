@@ -16,16 +16,12 @@
  */
 package org.apache.dubbo.rpc.protocol.tri.transport;
 
-import io.netty.buffer.ByteBufAllocator;
-import io.netty.buffer.ByteBufUtil;
 import io.netty.channel.Channel;
 import io.netty.channel.ChannelHandlerContext;
-import io.netty.handler.codec.http2.DefaultHttp2GoAwayFrame;
 import io.netty.handler.codec.http2.DefaultHttp2Headers;
 import io.netty.handler.codec.http2.DefaultHttp2HeadersFrame;
 import io.netty.handler.codec.http2.DefaultHttp2ResetFrame;
 import io.netty.handler.codec.http2.Http2Error;
-import io.netty.handler.codec.http2.Http2GoAwayFrame;
 import io.netty.handler.codec.http2.Http2Headers;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -50,16 +46,14 @@ class TripleHttp2ClientResponseHandlerTest {
 
     @Test
     void testUserEventTriggered() throws Exception {
-        // test Http2GoAwayFrame
-        Http2GoAwayFrame goAwayFrame = new DefaultHttp2GoAwayFrame(
-                Http2Error.NO_ERROR, ByteBufUtil.writeAscii(ByteBufAllocator.DEFAULT, "app_requested"));
-        handler.userEventTriggered(ctx, goAwayFrame);
-        Mockito.verify(ctx, Mockito.times(1)).close();
-
         // test Http2ResetFrame
+        // Note: a connection-level Http2GoAwayFrame never reaches this per-stream handler in
+        // Netty 4.2 (it is propagated as channelRead on the parent pipeline and consumed by
+        // TripleGoAwayHandler), so there is no GOAWAY user event to test here.
         DefaultHttp2ResetFrame resetFrame = new DefaultHttp2ResetFrame(Http2Error.CANCEL);
         handler.userEventTriggered(ctx, resetFrame);
-        Mockito.verify(ctx, Mockito.times(2)).close();
+        Mockito.verify(ctx, Mockito.times(1)).close();
+        Mockito.verify(transportListener, Mockito.times(1)).cancelByRemote(Http2Error.CANCEL.code());
     }
 
     @Test

@@ -17,6 +17,7 @@
 package org.apache.dubbo.xds.traffic;
 
 import org.apache.dubbo.common.constants.CommonConstants;
+import org.apache.dubbo.metadata.MetadataService;
 import org.apache.dubbo.registry.client.ServiceDiscoveryRegistryDirectory;
 import org.apache.dubbo.rpc.AppResponse;
 import org.apache.dubbo.rpc.AsyncRpcResult;
@@ -61,6 +62,7 @@ public final class XdsCluster extends AbstractCluster {
         private final long referenceId = ThreadLocalRandom.current().nextLong();
         private XdsRetryExecutor retries;
         private XdsFaultExecutor faults;
+        private XdsExecutionPool.Lease executionResources;
         private final Set<CancellationContext> streams = ConcurrentHashMap.newKeySet();
         private final Set<CompletableFuture<AppResponse>> unaryCalls = ConcurrentHashMap.newKeySet();
         private boolean closing;
@@ -71,6 +73,7 @@ public final class XdsCluster extends AbstractCluster {
 
         @Override
         public Result invoke(Invocation invocation) {
+            long start = System.nanoTime();
             invocation.put(XdsHashPolicy.REFERENCE_ID_ATTRIBUTE, referenceId);
             XdsCallBudget.begin(getUrl(), invocation);
             ((RpcInvocation) invocation)
@@ -84,7 +87,13 @@ public final class XdsCluster extends AbstractCluster {
                         (CancellationContext) invocation.get(TripleInvoker.STREAM_CANCELLATION_ATTRIBUTE);
                 result.whenCompleteWithContext((response, error) -> {
                     if (stream == null) {
-                        if (selected != null) selected.close();
+                        if (selected != null) {
+                            if (selected.counts != null && getInterface() != MetadataService.class) {
+                                selected.counts.logical.finish(
+                                        start, error == null && response != null ? response.getException() : error);
+                            }
+                            selected.close();
+                        }
                     } else if (error != null || (response != null && response.hasException())) {
                         stream.cancel(error == null ? response.getException() : error);
                     }
@@ -95,7 +104,12 @@ public final class XdsCluster extends AbstractCluster {
                         (CancellationContext) invocation.get(TripleInvoker.STREAM_CANCELLATION_ATTRIBUTE);
                 if (stream != null) stream.cancel(error);
                 XdsRouteSelection selected = (XdsRouteSelection) invocation.get(XdsRouteSelection.ATTRIBUTE);
-                if (selected != null) selected.close();
+                if (selected != null) {
+                    if (stream == null && selected.counts != null && getInterface() != MetadataService.class) {
+                        selected.counts.logical.finish(start, error);
+                    }
+                    selected.close();
+                }
                 throw error;
             }
         }
@@ -132,9 +146,19 @@ public final class XdsCluster extends AbstractCluster {
         private synchronized XdsRetryExecutor retryExecutor() {
             checkWhetherDestroyed();
             if (retries == null) {
-                retries = new XdsRetryExecutor();
+                retries = new XdsRetryExecutor(executionResources());
             }
             return retries;
+        }
+
+        private synchronized XdsExecutionPool.Lease executionResources() {
+            checkWhetherDestroyed();
+            if (closing)
+                throw TriRpcStatus.CANCELLED
+                        .withDescription("Native xDS reference destroyed")
+                        .asException();
+            if (executionResources == null) executionResources = XdsExecutionPool.acquire();
+            return executionResources;
         }
 
         @Override
@@ -148,6 +172,7 @@ public final class XdsCluster extends AbstractCluster {
             streams.forEach(stream -> stream.cancel(TriRpcStatus.CANCELLED
                     .withDescription("Native xDS reference destroyed")
                     .asException()));
+            if (executionResources != null) executionResources.close();
             loadBalance.close();
             super.destroy();
         }
@@ -194,7 +219,7 @@ public final class XdsCluster extends AbstractCluster {
 
         private synchronized XdsFaultExecutor faultExecutor() {
             checkWhetherDestroyed();
-            if (faults == null) faults = new XdsFaultExecutor();
+            if (faults == null) faults = new XdsFaultExecutor(executionResources());
             return faults;
         }
 

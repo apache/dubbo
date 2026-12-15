@@ -49,6 +49,7 @@ import io.grpc.xds.shaded.io.envoyproxy.envoy.service.load_stats.v3.LoadReportin
 import io.grpc.xds.shaded.io.envoyproxy.envoy.service.load_stats.v3.LoadStatsRequest;
 import io.grpc.xds.shaded.io.envoyproxy.envoy.service.load_stats.v3.LoadStatsResponse;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.TestReporter;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -135,6 +136,46 @@ class XdsLoadReportClientTest {
     }
 
     @Test
+    void nanosIntervalIsRateLimitedAndZeroCancelsThePreviousSchedule(TestReporter reporter) throws Exception {
+        try (Controller controller = new Controller();
+                XdsClient client = new XdsClient(controller.bootstrap())) {
+            client.watch(XdsResourceType.CDS, "blue", watcher());
+            awaitQueue(controller.adsRequests, r -> r.getResourceNamesList().contains("blue"));
+            controller.cds("v1", cluster("blue", true));
+            controller.ack("v1", false);
+            awaitQueue(controller.lrsRequests, r -> r.getClusterStatsCount() == 0);
+            controller.interval(1, true);
+            await(() -> client.getLoadReportingStates().containsValue("RATE_LIMITED"));
+            awaitQueue(controller.lrsRequests, r -> r.getClusterStatsCount() == 1);
+            long start = System.nanoTime();
+            for (int i = 0; i < 16; i++) {
+                controller.cds("busy-" + i, cluster("blue", true));
+                controller.ack("busy-" + i, false);
+            }
+            long ackTime = System.nanoTime() - start;
+            Thread.sleep(125);
+            controller.interval(0, true);
+            await(() -> client.getLoadReportingStates().containsValue("PAUSED"));
+            long elapsed = System.nanoTime() - start;
+            reporter.publishEntry(
+                    "rateLimit",
+                    "reports=" + controller.lrsRequests.size()
+                            + ", elapsedMillis=" + TimeUnit.NANOSECONDS.toMillis(elapsed)
+                            + ", sixteenAdsAcksMicros=" + TimeUnit.NANOSECONDS.toMicros(ackTime));
+            long slots = elapsed / XdsLoadReportClient.MIN_INTERVAL_NANOS;
+            assertTrue(controller.lrsRequests.size() <= slots + 2, "Tiny intervals must not cause a scheduling loop");
+            controller.lrsRequests.clear();
+            assertNull(controller.lrsRequests.poll(125, TimeUnit.MILLISECONDS));
+            controller.interval(30_000_000, true);
+            awaitQueue(controller.lrsRequests, r -> r.getClusterStatsCount() == 1);
+            assertEquals(1, controller.lrsStreams.get());
+            controller.cds("v2", cluster("blue", true));
+            controller.ack("v2", false);
+            assertEquals("READY", client.getConnectionState());
+        }
+    }
+
+    @Test
     void lrsReconnectRetainsUnsentCountsAndLeavesAdsAlive() throws Exception {
         try (Controller controller = new Controller();
                 XdsClient client = new XdsClient(controller.bootstrap())) {
@@ -188,6 +229,10 @@ class XdsLoadReportClientTest {
             Cluster blue = cluster("blue", true);
             controller.cds("v1", blue);
             controller.ack("v1", false);
+            awaitQueue(controller.lrsRequests, request -> request.getClusterStatsCount() == 0);
+            controller.currentLrs().onNext(LoadStatsResponse.getDefaultInstance());
+            awaitQueue(controller.lrsRequests, request -> request.getClusterStatsCount() == 0);
+            controller.interval(-1, true);
             awaitQueue(controller.lrsRequests, request -> request.getClusterStatsCount() == 0);
             controller
                     .currentLrs()
@@ -247,7 +292,20 @@ class XdsLoadReportClientTest {
             awaitQueue(first.lrsRequests, request -> request.getClusterStatsCount() == 0);
             first.interval(0, true);
             await(() -> client.getLoadReportingStates().containsValue("PAUSED"));
+            client.watch(XdsResourceType.CDS, "pending", new XdsClient.ResourceWatcher<Cluster>() {
+                public void onChanged(Cluster value) {}
+
+                public void onAbsent() {}
+
+                public void onError(Throwable error) {}
+            });
             first.adsResponses.get(0).onError(Status.UNAVAILABLE.asRuntimeException());
+            awaitQueue(
+                    first.adsRequests,
+                    request -> request.getResourceNamesList().contains("pending")
+                            && request.getResponseNonce().isEmpty()
+                            && "v1".equals(request.getVersionInfo()));
+            first.adsResponses.get(1).onError(Status.UNAVAILABLE.asRuntimeException());
             awaitQueue(second.adsRequests, request -> request.getResourceNamesList()
                     .contains("blue"));
             second.cds("v1", resource);
@@ -292,9 +350,58 @@ class XdsLoadReportClientTest {
             assertEquals(
                     1,
                     currentReport.getClusterStats(0).getUpstreamLocalityStats(0).getTotalIssuedRequests());
-            assertEquals(1, first.adsStreams.get());
+            await(() -> first.adsStreams.get() == 3); // Initial, retry, then higher-priority recovery stream.
             assertEquals(1, second.adsStreams.get());
             assertEquals(2, client.getLoadStats().snapshot().get(0).getIssued());
+        }
+    }
+
+    @Test
+    void pausedServiceChurnDrainsDistinctWindowsOverTheOriginalStream(TestReporter reporter) throws Exception {
+        try (Controller controller = new Controller();
+                XdsClient client = new XdsClient(controller.bootstrap())) {
+            client.watch(XdsResourceType.CDS, "blue", watcher());
+            awaitQueue(controller.adsRequests, r -> r.getResourceNamesList().contains("blue"));
+            Cluster base = cluster("blue", true);
+            XdsLoadStats stats = client.getLoadStats();
+            for (int i = 0; i < 32; i++) {
+                String name = "service-" + i;
+                controller.cds(
+                        name,
+                        base.toBuilder()
+                                .setEdsClusterConfig(
+                                        base.getEdsClusterConfig().toBuilder().setServiceName(name))
+                                .build());
+                controller.ack(name, false);
+                if (i == 0) {
+                    awaitQueue(controller.lrsRequests, r -> r.getClusterStatsCount() == 0);
+                    controller.interval(0, true);
+                    await(() -> client.getLoadReportingStates().containsValue("PAUSED"));
+                }
+                Cluster accepted = client.snapshot(XdsResourceType.CDS)
+                        .get(2, TimeUnit.SECONDS)
+                        .get("blue");
+                stats.started(accepted, LOCALITY).finished(null);
+            }
+            assertEquals(31L, stats.getReports().inspectBacklog().get("idleRetiredWindows"));
+            assertEquals(32L, stats.getReports().inspectBacklog().get("pendingWindows"));
+            assertTrue(controller.lrsRequests.isEmpty());
+            reporter.publishEntry("backlog", stats.getReports().inspectBacklog().toString());
+            long resumed = System.nanoTime();
+            controller.interval(30_000_000, true);
+            LoadStatsRequest recovery = awaitQueue(controller.lrsRequests, r -> r.getClusterStatsCount() == 32);
+            for (int i = 0; i < 32; i++) {
+                ClusterStats window = recovery.getClusterStats(i);
+                assertEquals("service-" + i, window.getClusterServiceName());
+                assertEquals(1, window.getUpstreamLocalityStats(0).getTotalIssuedRequests());
+                assertEquals(1, window.getUpstreamLocalityStats(0).getTotalSuccessfulRequests());
+            }
+            await(() -> stats.getReports().inspectBacklog().get("pendingWindows") == 0);
+            reporter.publishEntry(
+                    "drainMicros", Long.toString(TimeUnit.NANOSECONDS.toMicros(System.nanoTime() - resumed)));
+            assertEquals(0L, stats.getReports().inspectBacklog().get("evictedWindows"));
+            assertEquals(1, controller.adsStreams.get());
+            assertEquals(1, controller.lrsStreams.get());
         }
     }
 

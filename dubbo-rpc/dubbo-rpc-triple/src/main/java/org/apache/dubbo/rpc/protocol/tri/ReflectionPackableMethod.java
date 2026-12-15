@@ -28,6 +28,7 @@ import org.apache.dubbo.rpc.model.Pack;
 import org.apache.dubbo.rpc.model.PackableMethod;
 import org.apache.dubbo.rpc.model.UnPack;
 import org.apache.dubbo.rpc.model.WrapperUnPack;
+import org.apache.dubbo.rpc.protocol.tri.call.SerializedRequest;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
@@ -37,9 +38,11 @@ import java.io.OutputStream;
 import java.lang.reflect.ParameterizedType;
 import java.lang.reflect.Type;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.Iterator;
 import java.util.stream.Stream;
 
+import com.google.protobuf.CodedOutputStream;
 import com.google.protobuf.Message;
 
 import static org.apache.dubbo.common.constants.CommonConstants.$ECHO;
@@ -111,10 +114,44 @@ public class ReflectionPackableMethod implements PackableMethod {
         this.allSerialize = allSerialize;
     }
 
+    // The request serializer determines the reply serializer. An HTTP/2 stream owns that
+    // decision, even when its response is produced asynchronously after another call.
+    public ReflectionPackableMethod forProviderCall() {
+        return needWrapper ? new ReflectionPackableMethod(this) : this;
+    }
+
+    private ReflectionPackableMethod(ReflectionPackableMethod template) {
+        needWrapper = true;
+        allSerialize = template.allSerialize;
+        requestPack = template.requestPack;
+        responseUnpack = template.responseUnpack;
+        WrapResponsePack pack = (WrapResponsePack) template.responsePack;
+        WrapRequestUnpack unpack = (WrapRequestUnpack) template.requestUnpack;
+        responsePack = new WrapResponsePack(
+                pack.multipleSerialization, pack.url, pack.requestSerialize, pack.actualResponseType);
+        requestUnpack =
+                new WrapRequestUnpack(unpack.serialization, unpack.url, allSerialize, unpack.actualRequestTypes);
+    }
+
     public static ReflectionPackableMethod init(MethodDescriptor methodDescriptor, URL url) {
         String serializeName = UrlUtils.serializationOrDefault(url);
         Collection<String> allSerialize = UrlUtils.allSerializations(url);
         return new ReflectionPackableMethod(methodDescriptor, url, serializeName, allSerialize);
+    }
+
+    /** Explicit Wrapper is a unary Java contract with a locally enabled Hessian2 codec. */
+    public static ReflectionPackableMethod explicitWrapper(MethodDescriptor method, URL url) {
+        if (method.getRpcType() != MethodDescriptor.RpcType.UNARY
+                || TripleContentType.unaryMessage(method)
+                || !UrlUtils.allSerializations(url).contains(TripleConstants.HESSIAN2)) {
+            throw new IllegalArgumentException("Triple Wrapper requires a unary Java method with Hessian2 enabled");
+        }
+        ReflectionPackableMethod result = new ReflectionPackableMethod(
+                method, url, TripleConstants.HESSIAN2, Collections.singleton(TripleConstants.HESSIAN2));
+        if (!result.needWrapper) throw new IllegalArgumentException("Not a Triple Wrapper contract");
+        ((WrapRequestUnpack) result.requestUnpack).explicit = true;
+        ((WrapResponseUnpack) result.responseUnpack).explicit = true;
+        return result;
     }
 
     public static boolean isStreamType(Class<?> type) {
@@ -303,7 +340,7 @@ public class ReflectionPackableMethod implements PackableMethod {
 
         private final Class<?> actualResponseType;
         // wrapper request set serialize type
-        String requestSerialize;
+        private String requestSerialize;
 
         private WrapResponsePack(
                 MultipleSerialization multipleSerialization,
@@ -346,6 +383,7 @@ public class ReflectionPackableMethod implements PackableMethod {
         private final MultipleSerialization serialization;
         private final URL url;
         private final Class<?> returnClass;
+        private boolean explicit;
 
         private final Collection<String> allSerialize;
 
@@ -380,6 +418,9 @@ public class ReflectionPackableMethod implements PackableMethod {
                 TripleCustomerProtocolWrapper.TripleResponseWrapper wrapper, boolean isReturnTriException)
                 throws IOException, ClassNotFoundException {
             final String serializeType = convertHessianFromWrapper(wrapper.getSerializeType());
+            if (explicit && !TripleConstants.HESSIAN2.equals(serializeType)) {
+                throw new IllegalArgumentException("Incompatible Triple Wrapper response serializer");
+            }
 
             CodecSupport.checkSerialization(serializeType, allSerialize);
 
@@ -422,7 +463,36 @@ public class ReflectionPackableMethod implements PackableMethod {
 
         @Override
         public void pack(Object obj, OutputStream out) throws IOException {
-            buildWrapper(obj).writeTo(out);
+            if (out instanceof SerializedRequest.Buffer) {
+                // The ordinary wrapper builder materializes every argument plus several full copies.
+                // Deferred encoding instead budgets argument staging and the final wire chunks together.
+                // JSONB and other byte-array serializers may allocate the whole object before writing.
+                // Only the streaming Hessian codec has a bounded staging path here.
+                if (!TripleConstants.HESSIAN4.equals(serialize)) {
+                    throw org.apache.dubbo.rpc.TriRpcStatus.fromCode(
+                                    org.apache.dubbo.rpc.TriRpcStatus.Code.RESOURCE_EXHAUSTED)
+                            .withDescription("Deferred Triple wrapper requires streaming hessian2 serialization")
+                            .asException();
+                }
+                SerializedRequest.Buffer output = (SerializedRequest.Buffer) out;
+                Object[] arguments = singleArgument ? new Object[] {obj} : (Object[]) obj;
+                CodedOutputStream wire = CodedOutputStream.newInstance(out, 256);
+                wire.writeString(1, serialize);
+                wire.flush();
+                for (int i = 0; i < arguments.length; i++) {
+                    try (SerializedRequest.Buffer argument = output.child()) {
+                        multipleSerialization.serialize(url, serialize, actualRequestTypes[i], arguments[i], argument);
+                        wire.writeTag(2, 2);
+                        wire.writeUInt32NoTag(argument.size());
+                        wire.flush();
+                        argument.writeTo(out);
+                    }
+                }
+                for (String type : argumentsType) wire.writeString(3, type);
+                wire.flush();
+            } else {
+                buildWrapper(obj).writeTo(out);
+            }
         }
 
         private TripleCustomerProtocolWrapper.TripleRequestWrapper buildWrapper(Object obj) throws IOException {
@@ -475,6 +545,8 @@ public class ReflectionPackableMethod implements PackableMethod {
 
         private final Collection<String> allSerialize;
 
+        private boolean explicit;
+
         private WrapRequestUnpack(
                 MultipleSerialization serialization,
                 URL url,
@@ -503,6 +575,20 @@ public class ReflectionPackableMethod implements PackableMethod {
         private Object[] deserializeFromWrapper(TripleCustomerProtocolWrapper.TripleRequestWrapper wrapper)
                 throws IOException, ClassNotFoundException {
             String wrapperSerializeType = convertHessianFromWrapper(wrapper.getSerializeType());
+            if (explicit) {
+                if (!TripleConstants.HESSIAN2.equals(wrapperSerializeType)
+                        || wrapper.getArgs().size() != actualRequestTypes.length
+                        || wrapper.getArgTypes().size() != actualRequestTypes.length) {
+                    throw new IllegalArgumentException("Incompatible Triple Wrapper serializer or argument count");
+                }
+                for (int i = 0; i < actualRequestTypes.length; i++) {
+                    if (!actualRequestTypes[i]
+                            .getName()
+                            .equals(wrapper.getArgTypes().get(i))) {
+                        throw new IllegalArgumentException("Triple Wrapper parameter type mismatch");
+                    }
+                }
+            }
             CodecSupport.checkSerialization(wrapperSerializeType, allSerialize);
 
             Object[] ret = new Object[wrapper.getArgs().size()];

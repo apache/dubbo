@@ -635,7 +635,7 @@ public class DubboProtocol extends AbstractProtocol {
             clients.forceClose();
         }
 
-        PortUnificationExchanger.close();
+        PortUnificationExchanger.close(frameworkModel);
         referenceClientMap.clear();
 
         super.destroy();

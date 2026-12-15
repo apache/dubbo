@@ -28,6 +28,7 @@ import java.util.Map;
 
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelInboundHandlerAdapter;
+import io.netty.handler.timeout.IdleStateEvent;
 
 public class NettyChannelHandler extends ChannelInboundHandlerAdapter {
     private static final Logger logger = LoggerFactory.getLogger(NettyChannelHandler.class);
@@ -41,6 +42,18 @@ public class NettyChannelHandler extends ChannelInboundHandlerAdapter {
         this.dubboChannels = dubboChannels;
         this.url = url;
         this.handler = handler;
+    }
+
+    @Override
+    public void userEventTriggered(ChannelHandlerContext ctx, Object evt) throws Exception {
+        // This server reports canHandleIdle() == true, so HeaderExchangeServer installs no CloseTimerTask
+        // fallback: an idle connection must be closed here, otherwise a socket that dies without a TCP
+        // FIN (e.g. a dropped network path) stays ESTABLISHED on the server forever.
+        if (evt instanceof IdleStateEvent) {
+            logger.info("IdleStateEvent triggered, close channel {}", ctx.channel());
+            ctx.close();
+        }
+        super.userEventTriggered(ctx, evt);
     }
 
     @Override

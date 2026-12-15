@@ -29,6 +29,7 @@ import org.apache.dubbo.rpc.model.ModuleServiceRepository;
 import org.apache.dubbo.rpc.model.ServiceDescriptor;
 import org.apache.dubbo.rpc.protocol.tri.RequestMetadata;
 import org.apache.dubbo.rpc.protocol.tri.TripleConstants;
+import org.apache.dubbo.rpc.protocol.tri.TripleContentType;
 import org.apache.dubbo.rpc.protocol.tri.TripleHeaderEnum;
 import org.apache.dubbo.rpc.protocol.tri.command.CancelQueueCommand;
 import org.apache.dubbo.rpc.protocol.tri.command.CreateStreamQueueCommand;
@@ -212,6 +213,20 @@ class TripleClientStreamTest {
         }
     }
 
+    @Test
+    void rejectsWrongResponseFormatBeforeDecodingEvenWithOkTrailers() {
+        try (ClientStreamFixture fixture = new ClientStreamFixture(ImmediateEventExecutor.INSTANCE)) {
+            fixture.expected = TripleContentType.JSON;
+            ByteBuf data = fixture.receiveBufferedMessage();
+            DefaultHttp2Headers trailers = new DefaultHttp2Headers();
+            trailers.set(TripleHeaderEnum.STATUS_KEY.getKey(), "0");
+            fixture.transport.onHeader(trailers, true);
+            Assertions.assertEquals(0, data.refCnt());
+            Assertions.assertNull(fixture.listener.message);
+            Assertions.assertEquals(TriRpcStatus.Code.INTERNAL, fixture.listener.status.code);
+        }
+    }
+
     private enum Termination {
         LOCAL_CANCEL,
         REMOTE_RESET,
@@ -220,7 +235,13 @@ class TripleClientStreamTest {
 
     private static final class ClientStreamFixture implements AutoCloseable {
         final EmbeddedChannel channel = new EmbeddedChannel();
-        final MockClientStreamListener listener = new MockClientStreamListener();
+        TripleContentType expected = TripleContentType.LEGACY;
+        final MockClientStreamListener listener = new MockClientStreamListener() {
+            @Override
+            public TripleContentType expectedContentType() {
+                return expected;
+            }
+        };
         final AbstractTripleClientStream stream;
         final H2TransportListener transport;
 
@@ -250,6 +271,52 @@ class TripleClientStreamTest {
             stream.cancelByLocal(TriRpcStatus.CANCELLED);
             channel.finishAndReleaseAll();
         }
+    }
+
+    @Test
+    void cancelByLocalBeforeStreamChannelAllocated() {
+        URL url = URL.valueOf("tri://127.0.0.1:8080/foo.bar.service");
+        TripleWriteQueue writeQueue = mock(TripleWriteQueue.class);
+        EmbeddedChannel channel = new EmbeddedChannel();
+        Http2StreamChannel http2StreamChannel = mock(Http2StreamChannel.class);
+        when(http2StreamChannel.parent()).thenReturn(channel);
+        AbstractTripleClientStream stream = new Http2TripleClientStream(
+                url.getOrDefaultFrameworkModel(),
+                ImmediateEventExecutor.INSTANCE,
+                writeQueue,
+                new MockClientStreamListener(),
+                http2StreamChannel);
+        // initStream() never ran, so streamChannelFuture is still null: cancelling
+        // must be a no-op instead of throwing and masking the original failure.
+        Assertions.assertTrue(stream.cancelByLocal(TriRpcStatus.CANCELLED).isSuccess());
+        verify(writeQueue, times(0)).enqueue(any(CancelQueueCommand.class));
+        channel.finishAndReleaseAll();
+    }
+
+    @Test
+    void handleH2TransportErrorBeforeStreamChannelAllocated() {
+        URL url = URL.valueOf("tri://127.0.0.1:8080/foo.bar.service");
+        TripleWriteQueue writeQueue = mock(TripleWriteQueue.class);
+        EmbeddedChannel channel = new EmbeddedChannel();
+        Http2StreamChannel http2StreamChannel = mock(Http2StreamChannel.class);
+        when(http2StreamChannel.parent()).thenReturn(channel);
+        MockClientStreamListener listener = new MockClientStreamListener();
+        AbstractTripleClientStream stream = new Http2TripleClientStream(
+                url.getOrDefaultFrameworkModel(),
+                ImmediateEventExecutor.INSTANCE,
+                writeQueue,
+                listener,
+                http2StreamChannel);
+
+        AbstractTripleClientStream.ClientTransportListener transportListener =
+                (AbstractTripleClientStream.ClientTransportListener) stream.createTransportListener();
+        transportListener.handleH2TransportError(TriRpcStatus.INTERNAL.withDescription("transport error"));
+
+        verify(writeQueue, times(0)).enqueue(any(CancelQueueCommand.class));
+        Assertions.assertNotNull(listener.status);
+        Assertions.assertEquals(TriRpcStatus.Code.INTERNAL, listener.status.code);
+        Assertions.assertEquals("transport error", listener.status.description);
+        channel.finishAndReleaseAll();
     }
 
     @Test

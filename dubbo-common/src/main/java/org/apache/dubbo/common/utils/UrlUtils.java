@@ -674,7 +674,9 @@ public class UrlUtils {
             url = url.substring(i + 1);
         }
         i = url.lastIndexOf(':');
-        if (i >= 0 && i < url.length() - 1) {
+        // Bracketed IPv6 host without a port, e.g. [::1]: no host:port separator.
+        boolean bracketedHostWithoutPort = url.startsWith("[") && url.endsWith("]");
+        if (!bracketedHostWithoutPort && i >= 0 && i < url.length() - 1) {
             if (url.lastIndexOf('%') > i) {
                 // ipv6 address with scope id
                 // e.g. fe80:0:0:0:894:aeec:f37d:23e1%en0
