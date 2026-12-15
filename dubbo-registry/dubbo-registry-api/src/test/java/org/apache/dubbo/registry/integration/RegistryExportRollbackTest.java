@@ -39,16 +39,21 @@ import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 
 import static org.apache.dubbo.rpc.cluster.Constants.EXPORT_KEY;
+import static org.awaitility.Awaitility.await;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertSame;
@@ -150,6 +155,29 @@ class RegistryExportRollbackTest {
     }
 
     @Test
+    void rollbackPreservesListenerInstalledWhileRegistrationWasInFlight() {
+        RpcException failure = new RpcException("registration failed");
+        AtomicReference<Exporter<?>> active = new AtomicReference<>();
+        doAnswer(call -> {
+                    active.set(registry.export(b));
+                    throw failure;
+                })
+                .when(first)
+                .register(any());
+
+        assertSame(failure, assertThrows(RpcException.class, () -> registry.export(a)));
+        ArgumentCaptor<NotifyListener> listener = ArgumentCaptor.forClass(NotifyListener.class);
+        verify(second).subscribe(any(), listener.capture());
+        URL rule = URL.valueOf("override://0.0.0.0/" + DemoService.class.getName() + "?timeout=3210")
+                .setScopeModel(module);
+        listener.getValue().notify(Collections.singletonList(rule));
+        assertEquals(1, callbacks.get());
+        verify(local, never()).unexport();
+        active.get().unexport();
+        verify(local).unexport();
+    }
+
+    @Test
     void failedRetryDoesNotUnregisterReusedWrapper() {
         Exporter<?> active = registry.export(a);
         doThrow(new RpcException("retry failed")).when(first).register(any());
@@ -197,7 +225,35 @@ class RegistryExportRollbackTest {
     }
 
     @Test
-    void lastReleaseBetweenLookupAndIncrementForcesFreshLookup() {
+    void waitingAcquisitionRetriesAfterProducerFailure() throws Exception {
+        ExporterFactory factory = new ExporterFactory();
+        RpcException failure = new RpcException("local export failed");
+        AtomicInteger attempts = new AtomicInteger();
+        FutureTask<ReferenceCountExporter<?>> retry = new FutureTask<>(() -> factory.acquire("key", () -> {
+            attempts.incrementAndGet();
+            return local;
+        }));
+        Thread waiter = new Thread(retry);
+        RuntimeException thrown = assertThrows(
+                RuntimeException.class,
+                () -> factory.acquire("key", () -> {
+                    // The waiter must have looked up the same holder before we evict it.
+                    waiter.start();
+                    await().atMost(5, TimeUnit.SECONDS).until(() -> waiter.getState() == Thread.State.BLOCKED);
+                    throw failure;
+                }));
+        assertSame(failure, thrown.getCause());
+        ReferenceCountExporter<?> live = retry.get(5, TimeUnit.SECONDS);
+        assertEquals(1, attempts.get());
+        live.unexport();
+        verify(local).unexport();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void lastReleaseBetweenLookupAndIncrementForcesFreshLookup(boolean replaceBeforeIncrement) {
+        Exporter<?> replacement = mock(Exporter.class);
+        AtomicReference<ReferenceCountExporter<?>> installed = new AtomicReference<>();
         AtomicBoolean releaseAfterLookup = new AtomicBoolean();
         ExporterFactory factory = new ExporterFactory() {
             @Override
@@ -205,15 +261,22 @@ class RegistryExportRollbackTest {
                 ReferenceCountExporter<?> found = super.createExporter(key, producer);
                 if (releaseAfterLookup.compareAndSet(true, false)) {
                     found.unexport();
+                    if (replaceBeforeIncrement) {
+                        installed.set(acquire(key, () -> replacement));
+                    }
                 }
                 return found;
             }
         };
         factory.acquire("key", () -> local);
         releaseAfterLookup.set(true);
-        Exporter<?> replacement = mock(Exporter.class);
         ReferenceCountExporter<?> live = factory.acquire("key", () -> replacement);
         verify(local).unexport();
+        if (replaceBeforeIncrement) {
+            assertSame(installed.get(), live);
+            installed.get().unexport();
+            verify(replacement, never()).unexport();
+        }
         live.unexport();
         verify(replacement).unexport();
     }
