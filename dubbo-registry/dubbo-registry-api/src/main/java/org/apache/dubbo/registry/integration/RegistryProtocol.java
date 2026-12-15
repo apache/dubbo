@@ -508,11 +508,16 @@ public class RegistryProtocol implements Protocol, ScopeModelAware {
                     acquired.set(newWrapper);
                     return newWrapper;
                 });
-        if (acquired.get() != wrapper) {
+        if (acquired.get() != null && acquired.get() != wrapper) {
             // The Java 8 ConcurrentHashMapUtils path may run the mapping
             // function and then discard its result when another thread won
-            // the race; only the wrapper actually in bounds holds the
-            // reference this attempt must roll back.
+            // the race. The discarded wrapper's constructor already
+            // incremented the shared local exporter's reference count, so
+            // release that increment here; otherwise the local exporter
+            // would never reach zero and would stay live after destroy.
+            // Only the wrapper actually in bounds holds the reference this
+            // attempt must roll back on a later failure.
+            acquired.get().unexport();
             acquired.set(null);
         }
         return wrapper;
