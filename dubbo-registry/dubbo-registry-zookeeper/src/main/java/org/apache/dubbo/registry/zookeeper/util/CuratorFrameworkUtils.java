@@ -109,21 +109,30 @@ public abstract class CuratorFrameworkUtils {
         }
         CuratorFramework curatorFramework = builder.build();
 
-        curatorFramework.start();
-        curatorFramework.blockUntilConnected(
-                BLOCK_UNTIL_CONNECTED_WAIT.getParameterValue(connectionURL),
-                BLOCK_UNTIL_CONNECTED_UNIT.getParameterValue(connectionURL));
+        try {
+            curatorFramework.start();
+            curatorFramework.blockUntilConnected(
+                    BLOCK_UNTIL_CONNECTED_WAIT.getParameterValue(connectionURL),
+                    BLOCK_UNTIL_CONNECTED_UNIT.getParameterValue(connectionURL));
 
-        if (!curatorFramework.getState().equals(CuratorFrameworkState.STARTED)) {
-            throw new IllegalStateException("zookeeper client initialization failed");
+            if (!curatorFramework.getState().equals(CuratorFrameworkState.STARTED)) {
+                throw new IllegalStateException("zookeeper client initialization failed");
+            }
+
+            boolean check = UrlUtils.isCheck(connectionURL);
+            if (check && !curatorFramework.getZookeeperClient().isConnected()) {
+                throw new IllegalStateException("failed to connect to zookeeper server");
+            }
+
+            return curatorFramework;
+        } catch (Exception e) {
+            try {
+                curatorFramework.close();
+            } catch (Exception closeException) {
+                e.addSuppressed(closeException);
+            }
+            throw e;
         }
-
-        boolean check = UrlUtils.isCheck(connectionURL);
-        if (check && !curatorFramework.getZookeeperClient().isConnected()) {
-            throw new IllegalStateException("failed to connect to zookeeper server");
-        }
-
-        return curatorFramework;
     }
 
     public static RetryPolicy buildRetryPolicy(URL connectionURL) {

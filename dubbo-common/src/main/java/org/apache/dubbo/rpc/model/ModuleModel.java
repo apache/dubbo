@@ -98,40 +98,82 @@ public class ModuleModel extends ScopeModel {
     @Override
     protected void onDestroy() {
         synchronized (instLock) {
-            // 1. remove from applicationModel
-            applicationModel.removeModule(this);
+            Throwable failure = null;
+            try {
+                // 1. remove from applicationModel
+                applicationModel.removeModule(this);
 
-            // 2. set stopping
-            if (deployer != null) {
-                deployer.preDestroy();
+                // 2. set stopping
+                if (deployer != null) {
+                    deployer.preDestroy();
+                }
+
+                // 3. release services
+                if (deployer != null) {
+                    deployer.postDestroy();
+                }
+
+                // destroy other resources
+                notifyDestroy();
+            } catch (Throwable t) {
+                failure = t;
             }
-
-            // 3. release services
-            if (deployer != null) {
-                deployer.postDestroy();
-            }
-
-            // destroy other resources
-            notifyDestroy();
 
             if (serviceRepository != null) {
-                serviceRepository.destroy();
-                serviceRepository = null;
+                try {
+                    serviceRepository.destroy();
+                } catch (Throwable t) {
+                    failure = appendFailure(failure, t);
+                } finally {
+                    serviceRepository = null;
+                }
             }
 
             if (moduleEnvironment != null) {
-                moduleEnvironment.destroy();
-                moduleEnvironment = null;
+                try {
+                    moduleEnvironment.destroy();
+                } catch (Throwable t) {
+                    failure = appendFailure(failure, t);
+                } finally {
+                    moduleEnvironment = null;
+                }
             }
 
             if (moduleConfigManager != null) {
-                moduleConfigManager.destroy();
-                moduleConfigManager = null;
+                try {
+                    moduleConfigManager.destroy();
+                } catch (Throwable t) {
+                    failure = appendFailure(failure, t);
+                } finally {
+                    moduleConfigManager = null;
+                }
             }
 
             // destroy application if none pub module
-            applicationModel.tryDestroy();
+            try {
+                applicationModel.tryDestroy();
+            } catch (Throwable t) {
+                failure = appendFailure(failure, t);
+            }
+
+            if (failure != null) {
+                if (failure instanceof RuntimeException) {
+                    throw (RuntimeException) failure;
+                }
+                if (failure instanceof Error) {
+                    throw (Error) failure;
+                }
+                throw new RuntimeException(failure);
+            }
         }
+    }
+
+    private static Throwable appendFailure(Throwable failure, Throwable t) {
+        if (failure == null) {
+            return t;
+        }
+        failure.addSuppressed(t);
+        return failure;
     }
 
     public ApplicationModel getApplicationModel() {

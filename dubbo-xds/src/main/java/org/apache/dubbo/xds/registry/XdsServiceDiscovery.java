@@ -1003,23 +1003,26 @@ public final class XdsServiceDiscovery extends AbstractServiceDiscovery {
 
     @Override
     protected void doDestroy() throws Exception {
-        certificateWatch.close();
-        state.shutdownNow();
-        graphHandoffs.forEach(accepted -> accepted.complete(null));
-        graphHandoffs.clear();
         try {
-            state.awaitTermination(5, TimeUnit.SECONDS);
+            certificateWatch.close();
         } finally {
-            bindings.values().forEach(this::close);
-            bindings.clear();
-            instanceListeners.clear();
-            workers.shutdownNow();
-            if (revisionReport != null) revisionReport.close();
-            inspectionClosers.values().forEach(Runnable::run);
+            state.shutdownNow();
+            graphHandoffs.forEach(accepted -> accepted.complete(null));
+            graphHandoffs.clear();
             try {
-                loadStatsLease.close();
+                state.awaitTermination(5, TimeUnit.SECONDS);
             } finally {
-                runtime.close();
+                bindings.values().forEach(this::close);
+                bindings.clear();
+                instanceListeners.clear();
+                workers.shutdownNow();
+                if (revisionReport != null) revisionReport.close();
+                inspectionClosers.values().forEach(Runnable::run);
+                try {
+                    loadStatsLease.close();
+                } finally {
+                    runtime.close();
+                }
             }
         }
     }
