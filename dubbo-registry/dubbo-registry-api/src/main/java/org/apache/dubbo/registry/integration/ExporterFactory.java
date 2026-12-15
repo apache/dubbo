@@ -17,25 +17,56 @@
 package org.apache.dubbo.registry.integration;
 
 import org.apache.dubbo.common.utils.ConcurrentHashMapUtils;
+import org.apache.dubbo.common.utils.Holder;
 import org.apache.dubbo.rpc.Exporter;
 
 import java.util.concurrent.Callable;
 import java.util.concurrent.ConcurrentHashMap;
 
 public class ExporterFactory {
-    private final ConcurrentHashMap<String, ReferenceCountExporter<?>> exporters = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, Holder<ReferenceCountExporter<?>>> exporters = new ConcurrentHashMap<>();
 
     protected ReferenceCountExporter<?> createExporter(String providerKey, Callable<Exporter<?>> exporterProducer) {
-        return ConcurrentHashMapUtils.computeIfAbsent(exporters, providerKey, key -> {
-            try {
-                return new ReferenceCountExporter<>(exporterProducer.call(), key, this);
-            } catch (Exception e) {
-                throw new RuntimeException(e);
+        // The Java 8 helper may create multiple candidates. Only allocate an empty
+        // holder there and run the protocol once, outside the map's bin lock.
+        for (; ; ) {
+            Holder<ReferenceCountExporter<?>> holder =
+                    ConcurrentHashMapUtils.computeIfAbsent(exporters, providerKey, key -> new Holder<>());
+            synchronized (holder) {
+                if (exporters.get(providerKey) != holder) {
+                    continue;
+                }
+                if (holder.get() == null) {
+                    try {
+                        holder.set(new ReferenceCountExporter<>(exporterProducer.call(), providerKey, this));
+                    } catch (Exception e) {
+                        throw new RuntimeException(e);
+                    } finally {
+                        if (holder.get() == null) {
+                            exporters.remove(providerKey, holder);
+                        }
+                    }
+                }
+                return holder.get();
             }
-        });
+        }
+    }
+
+    // A last release can evict the entry between lookup and increment.
+    ReferenceCountExporter<?> acquire(String providerKey, Callable<Exporter<?>> producer) {
+        for (; ; ) {
+            ReferenceCountExporter<?> exporter = createExporter(providerKey, producer);
+            synchronized (exporter) {
+                Holder<ReferenceCountExporter<?>> current = exporters.get(providerKey);
+                if (current != null && current.get() == exporter) {
+                    exporter.increaseCount();
+                    return exporter;
+                }
+            }
+        }
     }
 
     protected void remove(String key, ReferenceCountExporter<?> exporter) {
-        exporters.remove(key, exporter);
+        exporters.computeIfPresent(key, (k, holder) -> holder.get() == exporter ? null : holder);
     }
 }

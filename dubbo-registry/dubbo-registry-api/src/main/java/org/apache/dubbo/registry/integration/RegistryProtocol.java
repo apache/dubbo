@@ -400,12 +400,17 @@ public class RegistryProtocol implements Protocol, ScopeModelAware {
         if (acquired == null) {
             return;
         }
-        Map<String, ExporterChangeableWrapper<?>> registries = bounds.get(getProviderUrlKey(originInvoker));
-        if (registries != null) {
-            registries.remove(getRegistryUrlKey(originInvoker), acquired);
-        }
-        // Do not use the normal wrapper unexport here: it removes the whole provider bucket.
+        removeWrapper(originInvoker, acquired);
         acquired.exporter.unexport();
+    }
+
+    private void removeWrapper(Invoker<?> invoker, ExporterChangeableWrapper<?> wrapper) {
+        String providerKey = getProviderUrlKey(invoker);
+        String registryKey = getRegistryUrlKey(invoker);
+        bounds.computeIfPresent(providerKey, (key, registries) -> {
+            registries.remove(registryKey, wrapper);
+            return registries.isEmpty() ? null : registries;
+        });
     }
 
     @SuppressWarnings("unchecked")
@@ -416,16 +421,29 @@ public class RegistryProtocol implements Protocol, ScopeModelAware {
         Invoker<?> invokerDelegate = new InvokerDelegate<>(originInvoker, providerUrl);
 
         ReferenceCountExporter<?> exporter =
-                exporterFactory.createExporter(providerUrlKey, () -> protocol.export(invokerDelegate));
-        return (ExporterChangeableWrapper<T>) ConcurrentHashMapUtils.computeIfAbsent(
-                ConcurrentHashMapUtils.computeIfAbsent(bounds, providerUrlKey, k -> new ConcurrentHashMap<>()),
-                registryUrlKey,
-                s -> {
-                    ExporterChangeableWrapper<T> created =
+                exporterFactory.acquire(providerUrlKey, () -> protocol.export(invokerDelegate));
+        // Only the wrapper installed in bounds owns a reference. Keep the
+        // protocol call outside the map update and release a redundant acquisition.
+        AtomicReference<ExporterChangeableWrapper<T>> result = new AtomicReference<>();
+        try {
+            bounds.compute(providerUrlKey, (key, registries) -> {
+                if (registries == null) {
+                    registries = new ConcurrentHashMap<>();
+                }
+                result.set((ExporterChangeableWrapper<T>) registries.computeIfAbsent(registryUrlKey, ignored -> {
+                    ExporterChangeableWrapper<T> wrapper =
                             new ExporterChangeableWrapper<>((ReferenceCountExporter<T>) exporter, originInvoker);
-                    acquired.set(created);
-                    return created;
-                });
+                    acquired.set(wrapper);
+                    return wrapper;
+                }));
+                return registries;
+            });
+            return result.get();
+        } finally {
+            if (acquired.get() == null) {
+                exporter.unexport();
+            }
+        }
     }
 
     public <T> void reExport(Exporter<T> exporter, URL newInvokerUrl) {
@@ -1115,7 +1133,6 @@ public class RegistryProtocol implements Protocol, ScopeModelAware {
 
         public ExporterChangeableWrapper(ReferenceCountExporter<T> exporter, Invoker<T> originInvoker) {
             this.exporter = exporter;
-            exporter.increaseCount();
             this.originInvoker = originInvoker;
             FrameworkExecutorRepository frameworkExecutorRepository = originInvoker
                     .getUrl()
@@ -1237,13 +1254,7 @@ public class RegistryProtocol implements Protocol, ScopeModelAware {
 
         @Override
         public synchronized void unexport() {
-            String providerUrlKey = getProviderUrlKey(this.originInvoker);
-            String registryUrlKey = getRegistryUrlKey(this.originInvoker);
-            Map<String, ExporterChangeableWrapper<?>> exporterMap = bounds.remove(providerUrlKey);
-            if (exporterMap != null) {
-                exporterMap.remove(registryUrlKey);
-            }
-
+            removeWrapper(originInvoker, this);
             unregister();
             doUnExport();
         }

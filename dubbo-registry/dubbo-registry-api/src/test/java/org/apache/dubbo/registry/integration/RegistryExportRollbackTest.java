@@ -1,0 +1,294 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one or more
+ * contributor license agreements.  See the NOTICE file distributed with
+ * this work for additional information regarding copyright ownership.
+ * The ASF licenses this file to You under the Apache License, Version 2.0
+ * (the "License"); you may not use this file except in compliance with
+ * the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package org.apache.dubbo.registry.integration;
+
+import org.apache.dubbo.common.URL;
+import org.apache.dubbo.common.deploy.ApplicationDeployer;
+import org.apache.dubbo.config.ApplicationConfig;
+import org.apache.dubbo.registry.NotifyListener;
+import org.apache.dubbo.registry.Registry;
+import org.apache.dubbo.rpc.Exporter;
+import org.apache.dubbo.rpc.Invoker;
+import org.apache.dubbo.rpc.Protocol;
+import org.apache.dubbo.rpc.RpcException;
+import org.apache.dubbo.rpc.model.ApplicationModel;
+import org.apache.dubbo.rpc.model.ModuleModel;
+import org.apache.dubbo.rpc.model.ProviderModel;
+
+import java.lang.reflect.Field;
+import java.util.Collections;
+import java.util.Map;
+import java.util.concurrent.Callable;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
+
+import static org.apache.dubbo.rpc.cluster.Constants.EXPORT_KEY;
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
+
+/**
+ * Registry attempts share a local exporter until the last registry releases it.
+ *
+ * @date 2026-12-15
+ */
+class RegistryExportRollbackTest {
+    private final ApplicationModel application = ApplicationModel.defaultModel();
+    private final ModuleModel module = application.getDefaultModule();
+    private final ProviderModel provider = mock(ProviderModel.class);
+    private final Registry first = mock(Registry.class);
+    private final Registry second = mock(Registry.class);
+    private final Protocol protocol = mock(Protocol.class);
+    private final Exporter<?> local = mock(Exporter.class);
+    private final AtomicInteger callbacks = new AtomicInteger();
+    private final RegistryProtocol registry = new RegistryProtocol() {
+        @Override
+        protected Registry getRegistry(URL url) {
+            return url.getPort() == 2181 ? first : second;
+        }
+
+        @Override
+        public <T> void reExport(Invoker<T> invoker, URL url) {
+            callbacks.incrementAndGet();
+        }
+    };
+    private Invoker<?> a;
+    private Invoker<?> b;
+
+    @BeforeEach
+    void setUp() {
+        application.getApplicationConfigManager().setApplication(new ApplicationConfig("export-test"));
+        application.setDeployer(mock(ApplicationDeployer.class));
+        String service = DemoService.class.getName();
+        when(provider.getServiceKey()).thenReturn(service);
+        module.getServiceRepository().registerProvider(provider);
+        URL url = URL.valueOf("dubbo://127.0.0.1:20880/" + service + "?interface=" + service)
+                .setScopeModel(module)
+                .setServiceModel(provider);
+        a = invoker(first, 2181, url);
+        b = invoker(second, 2182, url);
+        doReturn(local).when(protocol).export(any());
+        registry.setFrameworkModel(application.getFrameworkModel());
+        registry.setProtocol(protocol);
+    }
+
+    private Invoker<?> invoker(Registry target, int port, URL providerUrl) {
+        URL url = URL.valueOf("registry://127.0.0.1:" + port
+                        + "/org.apache.dubbo.registry.RegistryService?registry=zookeeper")
+                .setScopeModel(module);
+        when(target.getUrl()).thenReturn(url);
+        Invoker<?> invoker = mock(Invoker.class);
+        when(invoker.getUrl()).thenReturn(url.putAttribute(EXPORT_KEY, providerUrl));
+        doReturn(DemoService.class).when(invoker).getInterface();
+        return invoker;
+    }
+
+    @AfterEach
+    void tearDown() {
+        try {
+            registry.destroy();
+        } finally {
+            module.getServiceRepository().unregisterProvider(provider);
+            application.destroy();
+        }
+    }
+
+    @Test
+    void failedRegistrationPreservesLiveCallback() {
+        Exporter<?> active = registry.export(a);
+        ArgumentCaptor<NotifyListener> listener = ArgumentCaptor.forClass(NotifyListener.class);
+        verify(first).subscribe(any(), listener.capture());
+        URL rule = URL.valueOf("override://0.0.0.0/" + DemoService.class.getName() + "?timeout=3210")
+                .setScopeModel(module);
+        listener.getValue().notify(Collections.singletonList(rule));
+        assertEquals(1, callbacks.get());
+
+        doThrow(new RpcException("registration failed")).when(second).register(any());
+        assertThrows(RpcException.class, () -> registry.export(b));
+        listener.getValue().notify(Collections.singletonList(rule));
+        assertEquals(2, callbacks.get());
+        verify(local, never()).unexport();
+        active.unexport();
+        verify(local).unexport();
+    }
+
+    @Test
+    void failedRetryDoesNotUnregisterReusedWrapper() {
+        Exporter<?> active = registry.export(a);
+        doThrow(new RpcException("retry failed")).when(first).register(any());
+        assertThrows(RpcException.class, () -> registry.export(a));
+        verify(first, never()).unregister(any());
+        verify(local, never()).unexport();
+        active.unexport();
+        verify(first).unregister(any());
+        verify(local).unexport();
+    }
+
+    @Test
+    void cleanupFailureIsSuppressedAndRemainingCleanupStillRuns() {
+        RpcException failure = new RpcException("registration failed");
+        RpcException cleanup = new RpcException("cleanup failed");
+        doThrow(failure).when(second).register(any());
+        doThrow(cleanup).when(second).unregister(any());
+        assertSame(failure, assertThrows(RpcException.class, () -> registry.export(b)));
+        assertArrayEquals(new Throwable[] {cleanup}, failure.getSuppressed());
+        verify(local).unexport();
+    }
+
+    @Test
+    void cleanupRethrowingOriginalFailureDoesNotCauseSelfSuppression() {
+        RpcException failure = new RpcException("registry unavailable");
+        doThrow(failure).when(second).register(any());
+        doThrow(failure).when(second).unregister(any());
+        assertSame(failure, assertThrows(RpcException.class, () -> registry.export(b)));
+        assertEquals(0, failure.getSuppressed().length);
+        verify(local).unexport();
+    }
+
+    @Test
+    void failedLocalExportCanBeRetried() {
+        ExporterFactory factory = new ExporterFactory();
+        RpcException failure = new RpcException("local export failed");
+        RuntimeException thrown = assertThrows(
+                RuntimeException.class,
+                () -> factory.acquire("key", () -> {
+                    throw failure;
+                }));
+        assertSame(failure, thrown.getCause());
+        factory.acquire("key", () -> local).unexport();
+        verify(local).unexport();
+    }
+
+    @Test
+    void lastReleaseBetweenLookupAndIncrementForcesFreshLookup() {
+        AtomicBoolean releaseAfterLookup = new AtomicBoolean();
+        ExporterFactory factory = new ExporterFactory() {
+            @Override
+            protected ReferenceCountExporter<?> createExporter(String key, Callable<Exporter<?>> producer) {
+                ReferenceCountExporter<?> found = super.createExporter(key, producer);
+                if (releaseAfterLookup.compareAndSet(true, false)) {
+                    found.unexport();
+                }
+                return found;
+            }
+        };
+        factory.acquire("key", () -> local);
+        releaseAfterLookup.set(true);
+        Exporter<?> replacement = mock(Exporter.class);
+        ReferenceCountExporter<?> live = factory.acquire("key", () -> replacement);
+        verify(local).unexport();
+        live.unexport();
+        verify(replacement).unexport();
+    }
+
+    @Test
+    void newRegistrationCannotAcquireRetiringExporter() throws Exception {
+        Exporter<?> replacement = mock(Exporter.class);
+        doReturn(local, replacement).when(protocol).export(any());
+        Exporter<?> active = registry.export(a);
+        CountDownLatch retiring = new CountDownLatch(1);
+        CountDownLatch finish = new CountDownLatch(1);
+        AtomicBoolean completed = new AtomicBoolean();
+        doAnswer(call -> {
+                    retiring.countDown();
+                    completed.set(finish.await(10, TimeUnit.SECONDS));
+                    return null;
+                })
+                .when(local)
+                .unexport();
+        ExecutorService worker = Executors.newSingleThreadExecutor();
+        try {
+            Future<?> release = worker.submit(active::unexport);
+            try {
+                assertTrue(retiring.await(5, TimeUnit.SECONDS));
+                Exporter<?> next = registry.export(b);
+                verify(protocol, times(2)).export(any());
+                next.unexport();
+                verify(replacement).unexport();
+            } finally {
+                finish.countDown();
+                release.get(5, TimeUnit.SECONDS);
+            }
+            assertTrue(completed.get());
+            verify(local).unexport();
+        } finally {
+            worker.shutdownNow();
+        }
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void concurrentRegistryMissesLeaveOnlyOneReference() throws Exception {
+        registry.export(a);
+        // JDK 8's ConcurrentHashMapUtils calls get before computing a candidate.
+        // Hold both misses until the threads have observed the same empty slot.
+        Field field = RegistryProtocol.class.getDeclaredField("bounds");
+        field.setAccessible(true);
+        Map<String, ConcurrentHashMap<String, Object>> bounds =
+                (Map<String, ConcurrentHashMap<String, Object>>) field.get(registry);
+        CyclicBarrier misses = new CyclicBarrier(2);
+        bounds.replaceAll((key, entries) -> new ConcurrentHashMap<String, Object>(entries) {
+            @Override
+            public Object get(Object key) {
+                Object value = super.get(key);
+                if (value == null) {
+                    try {
+                        misses.await(5, TimeUnit.SECONDS);
+                    } catch (Exception e) {
+                        throw new AssertionError(e);
+                    }
+                }
+                return value;
+            }
+        });
+        ExecutorService workers = Executors.newFixedThreadPool(2);
+        try {
+            Future<?> one = workers.submit(() -> registry.export(b));
+            Future<?> two = workers.submit(() -> registry.export(b));
+            one.get(10, TimeUnit.SECONDS);
+            two.get(10, TimeUnit.SECONDS);
+        } finally {
+            workers.shutdownNow();
+        }
+        verify(protocol).export(any());
+        registry.destroy();
+        verify(local).unexport();
+    }
+}
