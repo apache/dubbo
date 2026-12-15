@@ -23,10 +23,15 @@ import org.apache.dubbo.rpc.model.ServiceDescriptor;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 
 import io.modelcontextprotocol.server.McpAsyncServer;
+import io.modelcontextprotocol.server.McpServerFeatures;
+import io.modelcontextprotocol.server.McpServerFeatures.AsyncToolSpecification;
+import io.modelcontextprotocol.spec.McpSchema;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.MockitoAnnotations;
 import reactor.core.publisher.Mono;
@@ -112,6 +117,50 @@ class DubboServiceToolRegistryTest {
 
         assertTrue(result > 0);
         verify(mcpServer, atLeastOnce()).addTool(any());
+    }
+
+    @Test
+    void testToolCall_SuccessResult_IsErrorFalse() {
+        setupValidProviderModel();
+        when(mcpServiceFilter.shouldExposeMethodAsMcpTool(any(), any())).thenReturn(true);
+        when(mcpServiceFilter.getMcpToolConfig(any(), any())).thenReturn(createMockToolConfig());
+        when(mcpServer.addTool(any())).thenReturn(Mono.empty());
+        when(genericCaller.execute(any(), any(), any(), any(), any(), any(), any()))
+                .thenReturn("hello");
+
+        registry.registerService(providerModel);
+
+        McpServerFeatures.AsyncToolSpecification spec = captureRegisteredToolSpec("testTool");
+        McpSchema.CallToolRequest request = new McpSchema.CallToolRequest("testTool", Map.of("param", "v"), null);
+        McpSchema.CallToolResult result =
+                spec.callHandler().apply(null, request).block();
+
+        assertNotNull(result);
+        assertFalse(result.isError());
+        assertTrue(((McpSchema.TextContent) result.content().get(0)).text().contains("hello"));
+    }
+
+    @Test
+    void testToolCall_FailureResult_IsErrorTrue() {
+        setupValidProviderModel();
+        when(mcpServiceFilter.shouldExposeMethodAsMcpTool(any(), any())).thenReturn(true);
+        when(mcpServiceFilter.getMcpToolConfig(any(), any())).thenReturn(createMockToolConfig());
+        when(mcpServer.addTool(any())).thenReturn(Mono.empty());
+        when(genericCaller.execute(any(), any(), any(), any(), any(), any(), any()))
+                .thenThrow(new RuntimeException("boom"));
+
+        registry.registerService(providerModel);
+
+        McpServerFeatures.AsyncToolSpecification spec = captureRegisteredToolSpec("testTool");
+        McpSchema.CallToolRequest request = new McpSchema.CallToolRequest("testTool", Map.of("param", "v"), null);
+        McpSchema.CallToolResult result =
+                spec.callHandler().apply(null, request).block();
+
+        assertNotNull(result);
+        assertTrue(result.isError());
+        String text = ((McpSchema.TextContent) result.content().get(0)).text();
+        assertTrue(text.contains("Tool execution failed"));
+        assertTrue(text.contains("boom"));
     }
 
     @Test
@@ -205,6 +254,16 @@ class DubboServiceToolRegistryTest {
                 new io.modelcontextprotocol.spec.McpSchema.Tool("testTool", "Test description", "{}");
         tools.put("testTool", tool);
         return tools;
+    }
+
+    private McpServerFeatures.AsyncToolSpecification captureRegisteredToolSpec(String toolName) {
+        ArgumentCaptor<AsyncToolSpecification> captor =
+                ArgumentCaptor.forClass(McpServerFeatures.AsyncToolSpecification.class);
+        verify(mcpServer, atLeastOnce()).addTool(captor.capture());
+        return captor.getAllValues().stream()
+                .filter(spec -> toolName.equals(spec.tool().name()))
+                .findFirst()
+                .orElseThrow(() -> new AssertionError("Tool " + toolName + " was not registered"));
     }
 
     public interface TestInterface {

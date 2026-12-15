@@ -296,7 +296,7 @@ public class DubboServiceToolRegistry {
                                 group,
                                 version);
                         String resultJson = (result != null) ? result.toString() : "null";
-                        return Mono.just(new McpSchema.CallToolResult(resultJson, true));
+                        return Mono.just(new McpSchema.CallToolResult(resultJson, false));
                     } catch (Exception e) {
                         logger.error(
                                 LoggerCodeConstants.COMMON_UNEXPECTED_EXCEPTION,
@@ -307,7 +307,7 @@ public class DubboServiceToolRegistry {
                                         mcpTool.name(), interfaceName, methodName, e.getMessage()),
                                 e);
                         return Mono.just(
-                                new McpSchema.CallToolResult("Tool execution failed: " + e.getMessage(), false));
+                                new McpSchema.CallToolResult("Tool execution failed: " + e.getMessage(), true));
                     }
                 };
 
