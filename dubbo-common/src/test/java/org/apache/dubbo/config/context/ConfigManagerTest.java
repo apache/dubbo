@@ -473,6 +473,24 @@ class ConfigManagerTest {
     }
 
     @Test
+    void testLoadConfigsOfTypeFromOsStyleEnvKeys() {
+        try {
+            System.setProperty("DUBBO_REGISTRIES_REGISTRY1_ADDRESS", "zookeeper://127.0.0.1:2181");
+            System.setProperty("DUBBO_REGISTRIES_REGISTRY2_ADDRESS", "nacos://127.0.0.1:8848");
+            configManager.loadConfigsOfTypeFromProps(RegistryConfig.class);
+            Collection<RegistryConfig> registries = configManager.getRegistries();
+            Assertions.assertEquals(2, registries.size());
+            Assertions.assertTrue(
+                    registries.stream().anyMatch(config -> "zookeeper://127.0.0.1:2181".equals(config.getAddress())));
+            Assertions.assertTrue(
+                    registries.stream().anyMatch(config -> "nacos://127.0.0.1:8848".equals(config.getAddress())));
+        } finally {
+            System.clearProperty("DUBBO_REGISTRIES_REGISTRY1_ADDRESS");
+            System.clearProperty("DUBBO_REGISTRIES_REGISTRY2_ADDRESS");
+        }
+    }
+
+    @Test
     void testLoadConfig() {
         configManager.loadConfigs();
         Assertions.assertTrue(configManager.getApplication().isPresent());

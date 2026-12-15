@@ -28,12 +28,14 @@ import org.apache.dubbo.rpc.model.ScopeModel;
 
 import java.io.IOException;
 import java.io.StringReader;
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
@@ -345,12 +347,21 @@ public final class ConfigurationUtils {
      * dubbo.registries.registry1.address=xxx
      * dubbo.registries.registry2.port=xxx
      *
+     * # OS-style environment variables are also recognised
+     * DUBBO_REGISTRIES_REGISTRY3_ADDRESS=xxx
+     *
      * # extract ids
      * Set configIds = getSubIds("dubbo.registries.")
      *
      * # result
-     * configIds: ["registry1", "registry2"]
+     * configIds: ["registry1", "registry2", "registry3"]
      * </pre>
+     * <p>
+     * An id defined in the dotted form takes precedence: an OS-style key that
+     * belongs to a known dotted id (including ids containing underscores or
+     * mixed case) does not create an additional id. An id that only exists in
+     * OS-style form is truncated at the first underscore, so ids containing
+     * underscores are not supported through environment variables alone.
      *
      * @param configMaps
      * @param prefix
@@ -362,33 +373,58 @@ public final class ConfigurationUtils {
         }
         String osStylePrefix = StringUtils.toOSStyleKey(prefix);
         Set<String> ids = new LinkedHashSet<>();
+        List<Map<String, V>> copies = new ArrayList<>();
         for (Map<String, V> configMap : configMaps) {
-            Map<String, V> copy;
             synchronized (configMap) {
-                copy = new HashMap<>(configMap);
+                copies.add(new HashMap<>(configMap));
             }
+        }
+        // First pass: collect ids from dotted keys, keeping their original casing.
+        for (Map<String, V> copy : copies) {
             for (Map.Entry<String, V> entry : copy.entrySet()) {
                 String key = entry.getKey();
-                V val = entry.getValue();
-                if (ConfigurationUtils.isEmptyValue(val)) {
+                if (ConfigurationUtils.isEmptyValue(entry.getValue())) {
                     continue;
                 }
                 if (StringUtils.startsWithIgnoreCase(key, prefix) && key.length() > prefix.length()) {
                     String k = key.substring(prefix.length());
                     int endIndex = k.indexOf(".");
                     if (endIndex > 0) {
-                        String id = k.substring(0, endIndex);
-                        ids.add(id);
+                        ids.add(k.substring(0, endIndex));
                     }
-                } else if (StringUtils.startsWithIgnoreCase(key, osStylePrefix)
-                        && key.length() > osStylePrefix.length()) {
-                    // OS-style environment key, e.g. DUBBO_REGISTRIES_REGISTRY1_ADDRESS
-                    String k = key.substring(osStylePrefix.length());
-                    int endIndex = k.indexOf("_");
-                    if (endIndex > 0) {
-                        String id = k.substring(0, endIndex).toLowerCase(Locale.ROOT);
-                        ids.add(id);
+                }
+            }
+        }
+        // Second pass: OS-style environment keys, e.g. DUBBO_REGISTRIES_REGISTRY1_ADDRESS.
+        // A key already covered by a dotted id must not produce a second, truncated id:
+        // dubbo.registries.my_registry.address + DUBBO_REGISTRIES_MY_REGISTRY_ADDRESS
+        // is one config, not "my_registry" plus a spurious "my".
+        List<String> dottedOsPrefixes = new ArrayList<>();
+        for (String id : ids) {
+            dottedOsPrefixes.add(StringUtils.toOSStyleKey(prefix + id + "."));
+        }
+        for (Map<String, V> copy : copies) {
+            for (Map.Entry<String, V> entry : copy.entrySet()) {
+                String key = entry.getKey();
+                if (ConfigurationUtils.isEmptyValue(entry.getValue())
+                        || !StringUtils.startsWithIgnoreCase(key, osStylePrefix)
+                        || key.length() <= osStylePrefix.length()) {
+                    continue;
+                }
+                boolean coveredByDottedId = false;
+                for (String dottedOsPrefix : dottedOsPrefixes) {
+                    if (StringUtils.startsWithIgnoreCase(key, dottedOsPrefix)) {
+                        coveredByDottedId = true;
+                        break;
                     }
+                }
+                if (coveredByDottedId) {
+                    continue;
+                }
+                String k = key.substring(osStylePrefix.length());
+                int endIndex = k.indexOf("_");
+                if (endIndex > 0) {
+                    ids.add(k.substring(0, endIndex).toLowerCase(Locale.ROOT));
                 }
             }
         }

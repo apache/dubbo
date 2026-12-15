@@ -104,6 +104,23 @@ class ConfigurationUtilsTest {
     }
 
     @Test
+    void testGetSubIdsWithUnderscoreAndCamelCaseDottedIds() {
+        Map<String, String> propsMap = new HashMap<>();
+        propsMap.put("dubbo.registries.my_registry.address", "zookeeper://127.0.0.1:2181");
+        propsMap.put("dubbo.registries.Registry1.address", "zookeeper://127.0.0.1:2182");
+
+        Map<String, String> envMap = new HashMap<>();
+        envMap.put("DUBBO_REGISTRIES_MY_REGISTRY_ADDRESS", "zookeeper://127.0.0.1:2181");
+        envMap.put("DUBBO_REGISTRIES_REGISTRY1_ADDRESS", "zookeeper://127.0.0.1:2182");
+        envMap.put("DUBBO_REGISTRIES_REGISTRY2_ADDRESS", "");
+        envMap.put("DUBBO_REGISTRIES_FOO", "bar");
+
+        Set<String> ids = ConfigurationUtils.getSubIds(Arrays.asList(envMap, propsMap), "dubbo.registries.");
+
+        Assertions.assertEquals(new HashSet<>(Arrays.asList("my_registry", "Registry1")), ids);
+    }
+
+    @Test
     void testParseSingleProperties() throws Exception {
         String p1 = "aaa=bbb";
         Map<String, String> result = ConfigurationUtils.parseProperties(p1);
