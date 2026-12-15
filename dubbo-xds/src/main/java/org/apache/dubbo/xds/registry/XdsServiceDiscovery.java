@@ -1003,28 +1003,64 @@ public final class XdsServiceDiscovery extends AbstractServiceDiscovery {
 
     @Override
     protected void doDestroy() throws Exception {
+        Throwable failure = null;
         try {
             certificateWatch.close();
-        } finally {
+        } catch (Throwable t) {
+            failure = t;
+        }
+        try {
             state.shutdownNow();
             graphHandoffs.forEach(accepted -> accepted.complete(null));
             graphHandoffs.clear();
-            try {
-                state.awaitTermination(5, TimeUnit.SECONDS);
-            } finally {
-                bindings.values().forEach(this::close);
-                bindings.clear();
-                instanceListeners.clear();
-                workers.shutdownNow();
-                if (revisionReport != null) revisionReport.close();
-                inspectionClosers.values().forEach(Runnable::run);
-                try {
-                    loadStatsLease.close();
-                } finally {
-                    runtime.close();
-                }
-            }
+            state.awaitTermination(5, TimeUnit.SECONDS);
+        } catch (Throwable t) {
+            failure = appendFailure(failure, t);
         }
+        try {
+            bindings.values().forEach(this::close);
+            bindings.clear();
+            instanceListeners.clear();
+        } catch (Throwable t) {
+            failure = appendFailure(failure, t);
+        }
+        try {
+            workers.shutdownNow();
+        } catch (Throwable t) {
+            failure = appendFailure(failure, t);
+        }
+        try {
+            if (revisionReport != null) {
+                revisionReport.close();
+            }
+            inspectionClosers.values().forEach(Runnable::run);
+        } catch (Throwable t) {
+            failure = appendFailure(failure, t);
+        }
+        try {
+            loadStatsLease.close();
+        } catch (Throwable t) {
+            failure = appendFailure(failure, t);
+        }
+        try {
+            runtime.close();
+        } catch (Throwable t) {
+            failure = appendFailure(failure, t);
+        }
+        if (failure != null) {
+            if (failure instanceof Exception) {
+                throw (Exception) failure;
+            }
+            throw (Error) failure;
+        }
+    }
+
+    private static Throwable appendFailure(Throwable failure, Throwable t) {
+        if (failure == null) {
+            return t;
+        }
+        failure.addSuppressed(t);
+        return failure;
     }
 
     @Override
