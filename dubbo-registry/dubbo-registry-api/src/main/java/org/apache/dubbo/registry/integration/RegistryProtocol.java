@@ -266,9 +266,13 @@ public class RegistryProtocol implements Protocol, ScopeModelAware {
         }
     }
 
-    private void registerStatedUrl(URL registryUrl, URL registeredProviderUrl, boolean registered) {
+    private ProviderModel.RegisterStatedURL registerStatedUrl(
+            URL registryUrl, URL registeredProviderUrl, boolean registered) {
         ProviderModel model = (ProviderModel) registeredProviderUrl.getServiceModel();
-        model.addStatedUrl(new ProviderModel.RegisterStatedURL(registeredProviderUrl, registryUrl, registered));
+        ProviderModel.RegisterStatedURL statedUrl =
+                new ProviderModel.RegisterStatedURL(registeredProviderUrl, registryUrl, registered);
+        model.addStatedUrl(statedUrl);
+        return statedUrl;
     }
 
     @Override
@@ -293,6 +297,12 @@ public class RegistryProtocol implements Protocol, ScopeModelAware {
         // registry reuses the live wrapper and acquires nothing, so a failed
         // attempt must not roll that exporter back.
         AtomicReference<ExporterChangeableWrapper<T>> acquired = new AtomicReference<>();
+        // Set when this attempt actually calls registry.register(), and to the
+        // stated URL entry it added, so rollback only undoes what this
+        // attempt really did.
+        boolean[] unregisterCleanupNeeded = {false};
+        ProviderModel.RegisterStatedURL[] statedUrl = {null};
+        URL[] statedProviderUrl = {null};
         String serviceKey = null;
         ServiceConfigurationListener serviceListener = null;
         ServiceConfigurationListener previousServiceListener = null;
@@ -345,6 +355,7 @@ public class RegistryProtocol implements Protocol, ScopeModelAware {
             }
 
             if (register) {
+                unregisterCleanupNeeded[0] = true;
                 register(registry, registeredProviderUrl);
             }
 
@@ -356,7 +367,8 @@ public class RegistryProtocol implements Protocol, ScopeModelAware {
             }
 
             // register stated url on provider model
-            registerStatedUrl(registryUrl, registeredProviderUrl, register);
+            statedUrl[0] = registerStatedUrl(registryUrl, registeredProviderUrl, register);
+            statedProviderUrl[0] = registeredProviderUrl;
 
             ApplicationModel applicationModel = getApplicationModel(providerUrl.getScopeModel());
             if (applicationModel
@@ -365,11 +377,22 @@ public class RegistryProtocol implements Protocol, ScopeModelAware {
                     .convert(Boolean.class, ENABLE_26X_CONFIGURATION_LISTEN, true)) {
                 if (!registry.isServiceDiscovery()) {
                     // Deprecated! Subscribe to override rules in 2.6.x or before.
+                    unregisterCleanupNeeded[0] = true;
                     registry.subscribe(overrideSubscribeUrl, overrideSubscribeListener);
                 }
             }
 
             notifyExport(exporter);
+            if (previousServiceListener != null && previousServiceListener != serviceListener) {
+                // This attempt's listener replaced the previous one in
+                // serviceConfigurationListeners; stop the old one instead of
+                // leaking its dynamic-configuration subscription.
+                try {
+                    previousServiceListener.stopListening();
+                } catch (Throwable t) {
+                    logger.warn(INTERNAL_ERROR, "unknown error in registry module", "", t.getMessage(), t);
+                }
+            }
             // Ensure that a new exporter instance is returned every time export
             return new DestroyableExporter<>(exporter);
         } catch (RuntimeException | Error error) {
@@ -380,6 +403,9 @@ public class RegistryProtocol implements Protocol, ScopeModelAware {
             // registry would stay live after that registry is unexported.
             rollbackFailedExport(
                     acquired.get(),
+                    unregisterCleanupNeeded[0],
+                    statedUrl[0],
+                    statedProviderUrl[0],
                     overrideListeners,
                     overrideSubscribeUrl,
                     overrideSubscribeListener,
@@ -392,6 +418,9 @@ public class RegistryProtocol implements Protocol, ScopeModelAware {
 
     private void rollbackFailedExport(
             ExporterChangeableWrapper<?> acquiredExporter,
+            boolean unregisterCleanupNeeded,
+            ProviderModel.RegisterStatedURL statedUrl,
+            URL statedProviderUrl,
             ConcurrentHashMap<URL, Set<NotifyListener>> overrideListeners,
             URL overrideSubscribeUrl,
             NotifyListener overrideSubscribeListener,
@@ -400,15 +429,26 @@ public class RegistryProtocol implements Protocol, ScopeModelAware {
             ServiceConfigurationListener previousServiceListener) {
         if (acquiredExporter != null) {
             try {
-                if (acquiredExporter.getRegisterUrl() != null) {
-                    // Run the full unregister cleanup (registry entry, override
-                    // listener and subscription) even if registration itself
-                    // was the step that failed or was delayed.
+                if (unregisterCleanupNeeded) {
+                    // This attempt registered with the registry and/or
+                    // subscribed to override rules (either may have succeeded
+                    // before a later step failed), so run the full
+                    // unregister cleanup. If neither was attempted (e.g.
+                    // register=false and the failure came first), there is
+                    // nothing to unregister.
                     acquiredExporter.setRegistered(true);
                 }
                 acquiredExporter.unexport();
             } catch (Throwable t) {
                 logger.warn(INTERNAL_ERROR, "unknown error in registry module", "", t.getMessage(), t);
+            }
+        }
+        if (statedUrl != null && statedProviderUrl != null) {
+            // Symmetric with registerStatedUrl(): do not leave this
+            // attempt's stated URL behind on the provider model.
+            ProviderModel model = (ProviderModel) statedProviderUrl.getServiceModel();
+            if (model != null) {
+                model.getStatedUrl().remove(statedUrl);
             }
         }
         Set<NotifyListener> listeners = overrideListeners.get(overrideSubscribeUrl);
@@ -419,8 +459,17 @@ public class RegistryProtocol implements Protocol, ScopeModelAware {
             }
         }
         if (serviceListener != null) {
+            // The wrapper's unregister() above may already have removed the
+            // serviceConfigurationListeners entry for this service key, so
+            // restore the previous listener when the entry is absent or
+            // still points at this attempt's listener. A newer listener
+            // installed concurrently is left untouched. Without this, a
+            // still-live registry's override callback dereferences a missing
+            // listener and NPEs.
             serviceConfigurationListeners.compute(
-                    serviceKey, (key, current) -> current == serviceListener ? previousServiceListener : current);
+                    serviceKey,
+                    (key, current) ->
+                            current == null || current == serviceListener ? previousServiceListener : current);
             try {
                 serviceListener.stopListening();
             } catch (Throwable t) {
@@ -450,15 +499,23 @@ public class RegistryProtocol implements Protocol, ScopeModelAware {
 
         ReferenceCountExporter<?> exporter =
                 exporterFactory.createExporter(providerUrlKey, () -> protocol.export(invokerDelegate));
-        return (ExporterChangeableWrapper<T>) ConcurrentHashMapUtils.computeIfAbsent(
+        ExporterChangeableWrapper<T> wrapper = (ExporterChangeableWrapper<T>) ConcurrentHashMapUtils.computeIfAbsent(
                 ConcurrentHashMapUtils.computeIfAbsent(bounds, providerUrlKey, k -> new ConcurrentHashMap<>()),
                 registryUrlKey,
                 s -> {
-                    ExporterChangeableWrapper<T> wrapper =
+                    ExporterChangeableWrapper<T> newWrapper =
                             new ExporterChangeableWrapper<>((ReferenceCountExporter<T>) exporter, originInvoker);
-                    acquired.set(wrapper);
-                    return wrapper;
+                    acquired.set(newWrapper);
+                    return newWrapper;
                 });
+        if (acquired.get() != wrapper) {
+            // The Java 8 ConcurrentHashMapUtils path may run the mapping
+            // function and then discard its result when another thread won
+            // the race; only the wrapper actually in bounds holds the
+            // reference this attempt must roll back.
+            acquired.set(null);
+        }
+        return wrapper;
     }
 
     public <T> void reExport(Exporter<T> exporter, URL newInvokerUrl) {
