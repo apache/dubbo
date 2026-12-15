@@ -326,15 +326,21 @@ class TripleClientStreamTest {
         TripleWriteQueue writeQueue = mock(TripleWriteQueue.class);
         when(writeQueue.enqueueFuture(any(QueuedCommand.class), any(Executor.class)))
                 .thenReturn(new CompletableFuture<>());
-        when(writeQueue.enqueue(any(QueuedCommand.class)))
-                .thenReturn(new CompletableFuture<>());
+        when(writeQueue.enqueue(any(QueuedCommand.class))).thenReturn(new CompletableFuture<>());
 
         TripleClientStreamListener listener = new TripleClientStreamListener();
         StreamObserver<Object> streamObserver = new StreamObserver<>() {
-            @Override public void onNext(Object data) {}
-            @Override public void onError(Throwable t) {}
-            @Override public void onCompleted() {}
-            @Override public void setCompletableFuture(CompletableFuture<Object> completableFuture) {}
+            @Override
+            public void onNext(Object data) {}
+
+            @Override
+            public void onError(Throwable t) {}
+
+            @Override
+            public void onCompleted() {}
+
+            @Override
+            public void setCompletableFuture(CompletableFuture<Object> completableFuture) {}
         };
         ClientStream stream = new Http2TripleClientStream(
                 ApplicationModel.defaultModel(),
@@ -362,7 +368,7 @@ class TripleClientStreamTest {
 
         // DATA frame with NEGATIVE gRPC length field (0x80000000 = -2147483648)
         // This makes LengthFieldStreamingDecoder.processHeader() throw RpcException
-        byte[] corruptData = new byte[] {0, (byte)0x80, 0, 0, 1};
+        byte[] corruptData = new byte[] {0, (byte) 0x80, 0, 0, 1};
         final ByteBuf buf = Unpooled.wrappedBuffer(corruptData);
         assertEquals(1, buf.refCnt());
 
