@@ -274,6 +274,29 @@ class TripleClientStreamTest {
     }
 
     @Test
+    void decodeFailureReleasesBufferAndNotifiesCaller() {
+        try (ClientStreamFixture fixture = new ClientStreamFixture(ImmediateEventExecutor.INSTANCE)) {
+            DefaultHttp2Headers headers = new DefaultHttp2Headers();
+            headers.status(HttpResponseStatus.OK.codeAsText());
+            headers.set(HttpHeaderNames.CONTENT_TYPE.getKey(), MediaType.APPLICATION_GRPC_PROTO.getName());
+            fixture.transport.onHeader(headers, false);
+            fixture.stream.request(2);
+            // compressed flag 0 and a negative length field (0x80000000). The bytes after the 5-byte frame
+            // header keep the buffer from being drained, so only the failure cleanup can release it.
+            ByteBuf bad = Unpooled.wrappedBuffer(new byte[] {0, (byte) 0x80, 0, 0, 0, 1, 2, 3});
+            fixture.transport.onData(bad, false);
+
+            Assertions.assertEquals(0, bad.refCnt());
+            Assertions.assertNotNull(fixture.listener.status);
+            Assertions.assertEquals(TriRpcStatus.Code.INTERNAL, fixture.listener.status.code);
+
+            ByteBuf late = Unpooled.buffer().writeByte(1);
+            fixture.transport.onData(late, false);
+            Assertions.assertEquals(0, late.refCnt());
+        }
+    }
+
+    @Test
     void cancelByLocalBeforeStreamChannelAllocated() {
         URL url = URL.valueOf("tri://127.0.0.1:8080/foo.bar.service");
         TripleWriteQueue writeQueue = mock(TripleWriteQueue.class);
