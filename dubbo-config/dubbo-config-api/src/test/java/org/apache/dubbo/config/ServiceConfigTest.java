@@ -330,6 +330,31 @@ class ServiceConfigTest {
     }
 
     @Test
+    void testRollbackContinuesWhenOneExporterFailsToUnexport() {
+        ProtocolConfig protocol3 = new ProtocolConfig();
+        protocol3.setName("mockprotocol2");
+        protocol3.setPort(20883);
+        useTwoProtocols();
+        service.getProtocols().add(protocol3);
+        Exporter<?> secondExporter = Mockito.mock(Exporter.class);
+        // first two protocol exports succeed, third one fails; rolling back the
+        // first exporter throws, which must not stop the second rollback
+        Mockito.when(protocolDelegate.export(Mockito.any(Invoker.class)))
+                .thenReturn(exporter)
+                .thenReturn(secondExporter)
+                .thenThrow(new RpcException("third protocol unavailable"));
+        Mockito.doThrow(new RpcException("unexport failed")).when(exporter).unexport();
+
+        Assertions.assertThrows(RpcException.class, () -> service.export());
+
+        assertFalse(service.isExported());
+        Mockito.verify(exporter, times(1)).unregister();
+        Mockito.verify(secondExporter, times(1)).unregister();
+        Mockito.verify(secondExporter, times(1)).unexport();
+        assertTrue(service.getExportedUrls().isEmpty());
+    }
+
+    @Test
     @SuppressWarnings({"unchecked", "rawtypes"})
     void testUnexportCleansUpExportersWhenNotMarkedExported() throws Exception {
         // simulate exporters left behind by a partially failed export:

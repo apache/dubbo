@@ -263,7 +263,10 @@ public class ServiceConfig<T> extends ServiceConfigBase<T> {
     /**
      * Roll back a partially completed export: unregister and unexport every
      * exporter created before the failure, so that no live exporter is left
-     * behind for a service that was never marked as exported.
+     * behind for a service that was never marked as exported. Each step is
+     * guarded individually, so one exporter failing to unregister/unexport
+     * does not stop the remaining exporters from being rolled back, and the
+     * exporter/url state is always cleared so export() can be retried.
      */
     private void rollbackExporters() {
         for (List<Exporter<?>> es : exporters.values()) {
