@@ -306,8 +306,10 @@ public class DubboServiceToolRegistry {
                                         "Error executing tool %s (interface: %s, method: %s): %s",
                                         mcpTool.name(), interfaceName, methodName, e.getMessage()),
                                 e);
-                        return Mono.just(
-                                new McpSchema.CallToolResult("Tool execution failed: " + e.getMessage(), true));
+                        String detail = e.getMessage() != null
+                                ? e.getMessage()
+                                : e.getClass().getSimpleName();
+                        return Mono.just(new McpSchema.CallToolResult("Tool execution failed: " + detail, true));
                     }
                 };
 
