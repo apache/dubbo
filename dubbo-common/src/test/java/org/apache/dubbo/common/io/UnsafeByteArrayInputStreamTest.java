@@ -16,6 +16,7 @@
  */
 package org.apache.dubbo.common.io;
 
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 
 import org.junit.jupiter.api.Assertions;
@@ -173,5 +174,23 @@ class UnsafeByteArrayInputStreamTest {
         assertThat(stream.skip(requested), is(0L));
         assertThat(stream.position(), is(1));
         assertThat(stream.read(), is(20));
+    }
+
+    @Test
+    void testWriteToCopiesRemainingBytesAndConsumesStream() throws IOException {
+        UnsafeByteArrayInputStream stream = new UnsafeByteArrayInputStream("abcde".getBytes(), 1, 3);
+        stream.read();
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        stream.writeTo(out);
+        assertThat(out.toString(), is("cd"));
+        assertThat(stream.available(), is(0));
+    }
+
+    @Test
+    void testStreamUtilsCopyUsesRemainingBytes() throws IOException {
+        UnsafeByteArrayInputStream stream = new UnsafeByteArrayInputStream("abcde".getBytes(), 2);
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        StreamUtils.copy(stream, out);
+        assertThat(out.toString(), is("cde"));
     }
 }

@@ -34,6 +34,7 @@ import org.apache.dubbo.rpc.protocol.tri.command.DataQueueCommand;
 import org.apache.dubbo.rpc.protocol.tri.command.EndStreamQueueCommand;
 import org.apache.dubbo.rpc.protocol.tri.command.HeaderQueueCommand;
 import org.apache.dubbo.rpc.protocol.tri.command.InitOnReadyQueueCommand;
+import org.apache.dubbo.rpc.protocol.tri.compressor.Compressor;
 import org.apache.dubbo.rpc.protocol.tri.compressor.DeCompressor;
 import org.apache.dubbo.rpc.protocol.tri.compressor.Identity;
 import org.apache.dubbo.rpc.protocol.tri.h12.grpc.GrpcStreamingDecoder;
@@ -46,6 +47,7 @@ import javax.net.ssl.SSLSession;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.UncheckedIOException;
 import java.net.SocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
@@ -253,29 +255,52 @@ public abstract class AbstractTripleClientStream extends AbstractStream implemen
     }
 
     @Override
-    public ChannelFuture sendMessage(byte[] message, int compressFlag) {
+    public ChannelFuture sendMessage(InputStream message, int messageSize, Compressor compressor) {
         ChannelFuture checkResult = preCheck();
         if (!checkResult.isSuccess()) {
+            closeQuietly(message);
             return checkResult;
         }
 
-        final int messageSize = message.length;
-        onSendingBytes(messageSize);
+        // Frame and compress on the calling thread, like grpc-java. The event loop only writes the finished buffer.
+        final ByteBuf frame;
+        try {
+            frame = MessageFramer.frame(parent.alloc(), message, messageSize, compressor, !isHttp());
+        } catch (IOException e) {
+            throw new UncheckedIOException("Failed to frame message", e);
+        }
+        // Flow control counts the bytes that go on the wire, as grpc-java does.
+        final int wireSize = frame.readableBytes();
+        onSendingBytes(wireSize);
 
-        final DataQueueCommand cmd = isHttp()
-                ? DataQueueCommand.httpBody(streamChannelFuture, message)
-                : DataQueueCommand.create(streamChannelFuture, message, false, compressFlag);
-        return this.writeQueue.enqueueFuture(cmd, parent.eventLoop()).addListener(future -> {
+        final DataQueueCommand cmd = DataQueueCommand.create(streamChannelFuture, frame, false);
+        final ChannelFuture enqueued;
+        try {
+            enqueued = this.writeQueue.enqueueFuture(cmd, parent.eventLoop());
+        } catch (Throwable t) {
+            cmd.cancel();
+            rollbackSendingBytes(wireSize);
+            return parent.newFailedFuture(t);
+        }
+        return enqueued.addListener(future -> {
             if (!future.isSuccess()) {
-                rollbackSendingBytes(messageSize);
+                rollbackSendingBytes(wireSize);
                 cancelByLocal(TriRpcStatus.INTERNAL
                         .withDescription("Client write message failed")
                         .withCause(future.cause()));
                 transportException(future.cause());
             } else {
-                onSentBytes(messageSize);
+                onSentBytes(wireSize);
             }
         });
+    }
+
+    private static void closeQuietly(InputStream stream) {
+        try {
+            stream.close();
+        } catch (IOException ignored) {
+            // nothing to recover from
+        }
     }
 
     /**

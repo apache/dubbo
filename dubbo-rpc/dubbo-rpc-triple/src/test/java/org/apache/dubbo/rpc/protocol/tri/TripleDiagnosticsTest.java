@@ -42,6 +42,7 @@ import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.UncheckedIOException;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
@@ -50,12 +51,14 @@ import java.util.concurrent.TimeUnit;
 import io.netty.util.AsciiString;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
+import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -64,6 +67,7 @@ import static org.mockito.Mockito.when;
 import static org.mockito.Mockito.withSettings;
 
 class TripleDiagnosticsTest {
+    private ClientStream clientStream;
     private final FrameworkModel framework = new FrameworkModel();
     private final ApplicationModel application = framework.newApplication();
     private final URL url = URL.valueOf("tri://localhost:20880/Demo").setScopeModel(application.getDefaultModule());
@@ -116,7 +120,7 @@ class TripleDiagnosticsTest {
     @Test
     void clientEncodeFailureTerminatesTheCallBeforeAnyResponseIsDecoded() throws Exception {
         PackableMethod packable = mock(PackableMethod.class);
-        when(packable.packRequest(any())).thenThrow(new IOException("request codec"));
+        doThrow(new IOException("request codec")).when(packable).packRequest(any(), any());
         ClientCall.Listener listener = mock(ClientCall.Listener.class);
         TripleClientCall call = startCall(packable, listener);
 
@@ -150,6 +154,7 @@ class TripleDiagnosticsTest {
         FrameworkModel streamFramework = mock(FrameworkModel.class);
         ClientStreamFactory factory = mock(ClientStreamFactory.class);
         ClientStream stream = mock(ClientStream.class);
+        clientStream = stream;
         when(streamFramework.getActivateExtensions(ClientStreamFactory.class))
                 .thenReturn(Collections.singletonList(factory));
         when(factory.createClientStream(any(), any(), any(), any(), any())).thenReturn(stream);
@@ -194,6 +199,21 @@ class TripleDiagnosticsTest {
         int before = ((List<?>) recorder.snapshot("", "", 0, 64).get("events")).size();
         future.cancel(false);
         assertEquals(before, ((List<?>) recorder.snapshot("", "", 0, 64).get("events")).size());
+    }
+
+    @Test
+    void clientCompressionFailureTerminatesTheCallInsteadOfLeavingItPending() throws Exception {
+        PackableMethod packable = mock(PackableMethod.class);
+        ClientCall.Listener listener = mock(ClientCall.Listener.class);
+        TripleClientCall call = startCall(packable, listener);
+        when(clientStream.sendMessage(any(), anyInt(), any()))
+                .thenThrow(new UncheckedIOException(new IOException("compressor")));
+
+        call.sendMessage("private-request");
+
+        ArgumentCaptor<TriRpcStatus> status = ArgumentCaptor.forClass(TriRpcStatus.class);
+        verify(listener).onClose(status.capture(), any(), anyBoolean());
+        assertEquals(TriRpcStatus.Code.INTERNAL, status.getValue().code);
     }
 
     private Map<String, Object> event(String phase) {

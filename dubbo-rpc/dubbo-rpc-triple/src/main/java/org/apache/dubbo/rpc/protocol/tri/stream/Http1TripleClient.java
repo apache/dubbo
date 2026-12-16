@@ -17,13 +17,20 @@
 package org.apache.dubbo.rpc.protocol.tri.stream;
 
 import org.apache.dubbo.common.URL;
+import org.apache.dubbo.common.io.StreamUtils;
 import org.apache.dubbo.remoting.transport.netty4.NettyEventLoopFactory;
 import org.apache.dubbo.remoting.transport.netty4.ssl.SslClientTlsHandler;
 import org.apache.dubbo.remoting.transport.netty4.ssl.SslContexts;
 import org.apache.dubbo.rpc.TriRpcStatus;
+import org.apache.dubbo.rpc.protocol.tri.compressor.Compressor;
 
 import javax.net.ssl.SSLSession;
 
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.io.UncheckedIOException;
 import java.net.InetSocketAddress;
 import java.net.SocketAddress;
 import java.util.HashMap;
@@ -150,8 +157,19 @@ public final class Http1TripleClient implements AutoCloseable {
         }
 
         @Override
-        public Future<?> sendMessage(byte[] message, int compressFlag) {
-            payload = message;
+        public Future<?> sendMessage(InputStream message, int messageSize, Compressor compressor) {
+            ByteArrayOutputStream body = new ByteArrayOutputStream(Math.max(messageSize, 32));
+            try (InputStream in = message) {
+                // An empty message stays an empty body: compressors would add a header and trailer.
+                if (messageSize > 0) {
+                    try (OutputStream out = compressor.decorate(body)) {
+                        StreamUtils.copy(in, out);
+                    }
+                }
+            } catch (IOException e) {
+                throw new UncheckedIOException("Failed to compress message", e);
+            }
+            payload = body.toByteArray();
             return ImmediateEventExecutor.INSTANCE.newSucceededFuture(null);
         }
 

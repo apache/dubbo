@@ -17,19 +17,20 @@
 package org.apache.dubbo.rpc.protocol.tri.call;
 
 import org.apache.dubbo.common.URL;
+import org.apache.dubbo.common.io.StreamUtils;
 import org.apache.dubbo.remoting.api.connection.AbstractConnectionClient;
 import org.apache.dubbo.rpc.TriRpcStatus;
 import org.apache.dubbo.rpc.model.FrameworkModel;
 import org.apache.dubbo.rpc.model.MethodDescriptor;
 import org.apache.dubbo.rpc.model.PackableMethod;
 import org.apache.dubbo.rpc.protocol.tri.RequestMetadata;
-import org.apache.dubbo.rpc.protocol.tri.compressor.Compressor;
 import org.apache.dubbo.rpc.protocol.tri.compressor.Identity;
 import org.apache.dubbo.rpc.protocol.tri.stream.ClientStream;
 import org.apache.dubbo.rpc.protocol.tri.stream.ClientStreamFactory;
 import org.apache.dubbo.rpc.protocol.tri.transport.TripleWriteQueue;
 
 import java.io.IOException;
+import java.io.InputStream;
 import java.util.Collections;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -286,10 +287,8 @@ class SerializedRequestTest {
         assertEquals(0, live.get());
     }
 
-    @ParameterizedTest
-    @ValueSource(booleans = {false, true})
-    void encodedRequestIsImmutableAcrossPackerAndTransportAndIsNeverReencoded(boolean mutateCompression)
-            throws Exception {
+    @Test
+    void encodedRequestIsImmutableAcrossPackerAndTransportAndIsNeverReencoded() throws Exception {
         byte[] ownedByPacker = new byte[] {1, 2, 3};
         PackableMethod packer = mock(PackableMethod.class);
         Object pojo = new Object();
@@ -314,13 +313,13 @@ class SerializedRequestTest {
         when(framework.getActivateExtensions(ClientStreamFactory.class)).thenReturn(Collections.singletonList(factory));
         when(factory.createClientStream(any(), any(), any(), any(), any())).thenReturn(stream);
         doAnswer(args -> {
-                    byte[] data = args.getArgument(0);
-                    assertArrayEquals(new byte[] {mutateCompression ? (byte) 77 : (byte) 1, 2, 3}, data);
-                    data[0] = 99; // A transport/compressor cannot mutate the retained request.
+                    InputStream raw = args.getArgument(0);
+                    assertEquals(3, (int) args.getArgument(1));
+                    assertArrayEquals(new byte[] {1, 2, 3}, StreamUtils.readBytes(raw));
                     return ImmediateEventExecutor.INSTANCE.newSucceededFuture(null);
                 })
                 .when(stream)
-                .sendMessage(any(), anyInt());
+                .sendMessage(any(), anyInt(), any());
         TripleClientCall call = new TripleClientCall(
                 mock(AbstractConnectionClient.class), Runnable::run, framework, mock(TripleWriteQueue.class));
         RequestMetadata metadata = new RequestMetadata();
@@ -331,27 +330,15 @@ class SerializedRequestTest {
         metadata.address = "localhost";
         metadata.service = "test";
         metadata.compressor = Identity.IDENTITY;
-        if (mutateCompression) {
-            Compressor compressor = mock(Compressor.class);
-            when(compressor.getMessageEncoding()).thenReturn("mutating-test");
-            when(compressor.compress(any())).thenAnswer(args -> {
-                byte[] data = args.getArgument(0);
-                assertArrayEquals(new byte[] {1, 2, 3}, data);
-                data[0] = 77;
-                return data;
-            });
-            metadata.compressor = compressor;
-        }
         call.start(metadata, mock(ClientCall.Listener.class));
         call.sendMessage(encoded);
         call.sendMessage(encoded);
-        verify(stream, times(2)).sendMessage(any(), eq(mutateCompression ? 1 : 0));
+        verify(stream, times(2)).sendMessage(any(), eq(3), same(Identity.IDENTITY));
         assertArrayEquals(new byte[] {1, 2, 3}, encoded.copyBytes());
         verify(packer, times(1)).packRequest(eq(pojo), any());
         verify(packer, never()).packRequest(eq(encoded), any());
         // Ordinary callers still use the original packRequest path.
-        when(packer.packRequest("ordinary")).thenReturn(new byte[] {1, 2, 3});
         call.sendMessage("ordinary");
-        verify(packer).packRequest("ordinary");
+        verify(packer).packRequest(eq("ordinary"), any());
     }
 }

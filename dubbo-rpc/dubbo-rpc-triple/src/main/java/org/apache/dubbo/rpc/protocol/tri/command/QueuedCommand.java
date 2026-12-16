@@ -35,8 +35,15 @@ public abstract class QueuedCommand {
     }
 
     public void cancel() {
+        discard();
         promise.tryFailure(new IllegalStateException("Canceled"));
     }
+
+    /**
+     * Release what this command still owns. Called on every path that drops the command before
+     * {@link #doSend}; it must be idempotent and a no-op once {@link #doSend} took ownership.
+     */
+    protected void discard() {}
 
     public void run(Channel channel) {
         if (channel.isActive()) {
@@ -44,10 +51,12 @@ public abstract class QueuedCommand {
                 if (future.isSuccess()) {
                     promise.setSuccess();
                 } else {
+                    discard();
                     promise.setFailure(future.cause());
                 }
             });
         } else {
+            discard();
             promise.trySuccess();
         }
     }
@@ -55,6 +64,8 @@ public abstract class QueuedCommand {
     public final void send(ChannelHandlerContext ctx, ChannelPromise promise) {
         if (ctx.channel().isActive()) {
             doSend(ctx, promise);
+        } else {
+            discard();
         }
     }
 

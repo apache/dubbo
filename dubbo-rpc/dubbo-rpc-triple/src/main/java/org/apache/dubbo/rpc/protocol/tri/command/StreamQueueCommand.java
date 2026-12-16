@@ -37,6 +37,7 @@ public abstract class StreamQueueCommand extends QueuedCommand {
             super.run(channel);
             return;
         }
+        discard();
         promise().setFailure(streamChannelFuture.cause());
     }
 

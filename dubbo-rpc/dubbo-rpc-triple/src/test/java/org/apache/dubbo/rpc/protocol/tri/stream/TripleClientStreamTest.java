@@ -44,6 +44,7 @@ import org.apache.dubbo.rpc.protocol.tri.support.IGreeter;
 import org.apache.dubbo.rpc.protocol.tri.transport.H2TransportListener;
 import org.apache.dubbo.rpc.protocol.tri.transport.TripleWriteQueue;
 
+import java.io.ByteArrayInputStream;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
@@ -64,6 +65,7 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.mockito.ArgumentCaptor;
 
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
@@ -116,8 +118,14 @@ class TripleClientStreamTest {
         verify(writeQueue).enqueueFuture(any(HeaderQueueCommand.class), any(Executor.class));
         // enqueue should have been called twice: CreateStreamQueueCommand and InitOnReadyQueueCommand
         verify(writeQueue, times(2)).enqueue(any(QueuedCommand.class));
-        stream.sendMessage(new byte[0], 0);
+        stream.sendMessage(new ByteArrayInputStream(new byte[0]), 0, Compressor.NONE);
         verify(writeQueue).enqueueFuture(any(DataQueueCommand.class), any(Executor.class));
+        ArgumentCaptor<QueuedCommand> sent = ArgumentCaptor.forClass(QueuedCommand.class);
+        verify(writeQueue, times(2)).enqueueFuture(sent.capture(), any(Executor.class));
+        // an empty identity message is still a framed message: flag 0 and length 0
+        DataQueueCommand dataCommand = (DataQueueCommand) sent.getAllValues().get(1);
+        Assertions.assertEquals(
+                MessageFramer.HEADER_LENGTH, dataCommand.getData().readableBytes());
         verify(writeQueue, times(2)).enqueueFuture(any(QueuedCommand.class), any(Executor.class));
         // After sendHeader and sendMessage, enqueue should have been called twice:
         // once for CreateStreamQueueCommand and once for InitOnReadyQueueCommand

@@ -18,6 +18,7 @@ package org.apache.dubbo.rpc.protocol.tri.compressor;
 
 import org.apache.dubbo.rpc.RpcException;
 
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.OutputStream;
 
@@ -49,7 +50,7 @@ public class Snappy implements Compressor, DeCompressor {
 
     @Override
     public OutputStream decorate(OutputStream outputStream) {
-        return outputStream;
+        return new BlockOutputStream(outputStream);
     }
 
     @Override
@@ -62,6 +63,36 @@ public class Snappy implements Compressor, DeCompressor {
             return org.xerial.snappy.Snappy.uncompress(payloadByteArr);
         } catch (IOException e) {
             throw new IllegalStateException(e);
+        }
+    }
+
+    /**
+     * Snappy has no cheap streaming form that matches {@link #decompress(byte[])}: the peer expects one raw block.
+     * Buffer the payload and write the compressed block on close, so the wire format stays the same as
+     * {@link #compress(byte[])}.
+     */
+    private static final class BlockOutputStream extends ByteArrayOutputStream {
+
+        private final OutputStream delegate;
+        private boolean closed;
+
+        private BlockOutputStream(OutputStream delegate) {
+            this.delegate = delegate;
+        }
+
+        @Override
+        public void close() throws IOException {
+            if (closed) {
+                return;
+            }
+            closed = true;
+            try {
+                if (size() > 0) {
+                    delegate.write(org.xerial.snappy.Snappy.compress(toByteArray()));
+                }
+            } finally {
+                delegate.close();
+            }
         }
     }
 }

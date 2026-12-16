@@ -18,6 +18,8 @@ package org.apache.dubbo.rpc.protocol.tri.call;
 
 import org.apache.dubbo.common.URL;
 import org.apache.dubbo.common.diagnostics.DiagnosticSpan;
+import org.apache.dubbo.common.io.UnsafeByteArrayInputStream;
+import org.apache.dubbo.common.io.UnsafeByteArrayOutputStream;
 import org.apache.dubbo.common.logger.ErrorTypeAwareLogger;
 import org.apache.dubbo.common.logger.LoggerFactory;
 import org.apache.dubbo.remoting.api.connection.AbstractConnectionClient;
@@ -29,7 +31,6 @@ import org.apache.dubbo.rpc.model.MethodDescriptor;
 import org.apache.dubbo.rpc.protocol.tri.RequestMetadata;
 import org.apache.dubbo.rpc.protocol.tri.TripleContentType;
 import org.apache.dubbo.rpc.protocol.tri.compressor.Compressor;
-import org.apache.dubbo.rpc.protocol.tri.compressor.Identity;
 import org.apache.dubbo.rpc.protocol.tri.stream.ClientStream;
 import org.apache.dubbo.rpc.protocol.tri.stream.ClientStreamFactory;
 import org.apache.dubbo.rpc.protocol.tri.stream.StreamUtils;
@@ -42,6 +43,7 @@ import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import io.netty.handler.codec.http2.Http2Exception.StreamException;
+import io.netty.util.concurrent.Future;
 
 import static io.netty.handler.codec.http2.Http2Error.FLOW_CONTROL_ERROR;
 import static org.apache.dubbo.common.constants.LoggerCodeConstants.PROTOCOL_FAILED_RESPONSE;
@@ -350,7 +352,6 @@ public class TripleClientCall implements ClientCall, ClientStream.Listener {
         } else if (canceled) {
             throw new IllegalStateException("Call already canceled");
         }
-        final byte[] data;
         boolean encoded = false;
         SerializedRequest.ByteCopy requestCopy = null;
         boolean copyHandedOff = false;
@@ -360,10 +361,25 @@ public class TripleClientCall implements ClientCall, ClientStream.Listener {
                     : requestMetadata.retryAttempt.getState().getRequest();
             if (retained == null && message instanceof SerializedRequest)
                 requestCopy = ((SerializedRequest) message).copyForSend();
-            data = retained != null
-                    ? retained
-                    : requestCopy != null ? requestCopy.bytes : requestMetadata.packableMethod.packRequest(message);
-            if (requestMetadata.contentType.isHttp() && data.length > requestMetadata.maxBodySize) {
+            byte[] data = retained != null ? retained : requestCopy != null ? requestCopy.bytes : null;
+            final InputStream raw;
+            final int size;
+            if (data != null) {
+                raw = new UnsafeByteArrayInputStream(data);
+                size = data.length;
+            } else {
+                UnsafeByteArrayOutputStream packed = new UnsafeByteArrayOutputStream();
+                requestMetadata.packableMethod.packRequest(message, packed);
+                size = packed.size();
+                if (requestMetadata.retryAttempt != null) {
+                    // A retry replays the request, so it needs bytes that outlive this send.
+                    data = packed.toByteArray();
+                    raw = new UnsafeByteArrayInputStream(data);
+                } else {
+                    raw = packed.toInputStream();
+                }
+            }
+            if (requestMetadata.contentType.isHttp() && size > requestMetadata.maxBodySize) {
                 throw TriRpcStatus.fromCode(TriRpcStatus.Code.RESOURCE_EXHAUSTED)
                         .withDescription("Triple HTTP request too large")
                         .asException();
@@ -379,12 +395,12 @@ public class TripleClientCall implements ClientCall, ClientStream.Listener {
                     "codec.client.encode",
                     "success",
                     "",
-                    RpcDiagnostics.fields("protocol", "tri", "messageLength", data.length));
-            int compressed = Identity.MESSAGE_ENCODING.equals(requestMetadata.compressor.getMessageEncoding()) ? 0 : 1;
-            final byte[] compress = requestMetadata.compressor.compress(data);
+                    RpcDiagnostics.fields("protocol", "tri", "messageLength", size));
+            // compression runs inside sendMessage and throws, so a failure there is an encode failure
+            final Future<?> written = stream.sendMessage(raw, size, requestMetadata.compressor);
             encoded = true;
             final SerializedRequest.ByteCopy writeCopy = requestCopy;
-            stream.sendMessage(compress, compressed).addListener(f -> {
+            written.addListener(f -> {
                 if (writeCopy != null) writeCopy.close();
                 diagnostic(
                         "transport.write",

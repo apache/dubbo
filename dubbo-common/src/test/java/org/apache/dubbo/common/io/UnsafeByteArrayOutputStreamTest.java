@@ -77,4 +77,13 @@ class UnsafeByteArrayOutputStreamTest {
 
         assertThat(outputStream.toString("UTF-8"), is("Hòa Bình"));
     }
+
+    @Test
+    void testToInputStreamReadsWrittenBytesOnly() throws IOException {
+        UnsafeByteArrayOutputStream out = new UnsafeByteArrayOutputStream(64);
+        out.write("hello".getBytes(), 0, 5);
+        UnsafeByteArrayInputStream in = out.toInputStream();
+        assertThat(in.available(), is(5));
+        assertThat(new String(StreamUtils.readBytes(in)), is("hello"));
+    }
 }

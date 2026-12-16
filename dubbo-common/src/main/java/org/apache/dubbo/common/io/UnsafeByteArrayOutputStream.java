@@ -86,6 +86,16 @@ public class UnsafeByteArrayOutputStream extends OutputStream {
         out.write(mBuffer, 0, mCount);
     }
 
+    /**
+     * Return an InputStream over the written bytes. It shares the internal buffer, so the caller
+     * must not write to this stream afterwards.
+     *
+     * @return an InputStream that reads the internal buffer without copying
+     */
+    public UnsafeByteArrayInputStream toInputStream() {
+        return new UnsafeByteArrayInputStream(mBuffer, 0, mCount);
+    }
+
     @Override
     public String toString() {
         return new String(mBuffer, 0, mCount);

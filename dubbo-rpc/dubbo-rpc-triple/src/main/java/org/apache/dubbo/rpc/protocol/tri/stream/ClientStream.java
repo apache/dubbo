@@ -18,7 +18,9 @@ package org.apache.dubbo.rpc.protocol.tri.stream;
 
 import org.apache.dubbo.rpc.TriRpcStatus;
 import org.apache.dubbo.rpc.protocol.tri.TripleContentType;
+import org.apache.dubbo.rpc.protocol.tri.compressor.Compressor;
 
+import java.io.InputStream;
 import java.util.Map;
 
 import io.netty.util.concurrent.Future;
@@ -83,12 +85,17 @@ public interface ClientStream extends Stream {
     void initStream();
 
     /**
-     * Send message to remote peer.
+     * Send message to remote peer. The calling thread frames the message and compresses it with
+     * {@code compressor} straight into the outbound buffer, so no compressed copy of the payload is
+     * materialized and no compression runs on the event loop.
      *
-     * @param message message to send to remote peer
+     * @param message     raw (uncompressed) message stream, closed by this call
+     * @param messageSize exact size of the raw message in bytes
+     * @param compressor  compressor to apply to the message
      * @return future to callback when send message is done
+     * @throws RuntimeException if the message cannot be framed or compressed; nothing is queued then
      */
-    Future<?> sendMessage(byte[] message, int compressFlag);
+    Future<?> sendMessage(InputStream message, int messageSize, Compressor compressor);
 
     /**
      * No more data will be sent, half close this stream to wait server response.

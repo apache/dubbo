@@ -16,67 +16,65 @@
  */
 package org.apache.dubbo.rpc.protocol.tri.command;
 
+import org.apache.dubbo.common.utils.Assert;
 import org.apache.dubbo.rpc.protocol.tri.stream.TripleStreamChannelFuture;
+
+import java.util.concurrent.atomic.AtomicReference;
 
 import io.netty.buffer.ByteBuf;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelPromise;
 import io.netty.handler.codec.http2.DefaultHttp2DataFrame;
 
+/**
+ * Writes one finished frame. The command owns the buffer until {@link #doSend} hands it to the channel;
+ * every path that drops the command before that point calls {@link #discard()}, which releases it.
+ *
+ * <p>ceiling: a command still waiting in the write queue when its event loop shuts down is not discarded.
+ * Its buffer is freed only with the allocator. Draining the queue on shutdown is the upgrade path.
+ */
 public class DataQueueCommand extends StreamQueueCommand {
 
-    private final byte[] data;
-
-    private final int compressFlag;
+    private final AtomicReference<ByteBuf> data;
 
     private final boolean endStream;
-    private final boolean framed;
 
-    private DataQueueCommand(
-            TripleStreamChannelFuture streamChannelFuture, byte[] data, int compressFlag, boolean endStream) {
-        this(streamChannelFuture, data, compressFlag, endStream, true);
-    }
-
-    private DataQueueCommand(
-            TripleStreamChannelFuture streamChannelFuture,
-            byte[] data,
-            int compressFlag,
-            boolean endStream,
-            boolean framed) {
+    private DataQueueCommand(TripleStreamChannelFuture streamChannelFuture, ByteBuf data, boolean endStream) {
         super(streamChannelFuture);
-        this.framed = framed;
-        this.data = data;
-        this.compressFlag = compressFlag;
+        Assert.notNull(data, "data cannot be null.");
+        this.data = new AtomicReference<>(data);
         this.endStream = endStream;
     }
 
+    /**
+     * @param data finished frame, ownership moves to the command
+     */
     public static DataQueueCommand create(
-            TripleStreamChannelFuture streamChannelFuture, byte[] data, boolean endStream, int compressFlag) {
-        return new DataQueueCommand(streamChannelFuture, data, compressFlag, endStream);
-    }
-
-    public static DataQueueCommand httpBody(TripleStreamChannelFuture future, byte[] data) {
-        return new DataQueueCommand(future, data, 0, false, false);
+            TripleStreamChannelFuture streamChannelFuture, ByteBuf data, boolean endStream) {
+        return new DataQueueCommand(streamChannelFuture, data, endStream);
     }
 
     @Override
     public void doSend(ChannelHandlerContext ctx, ChannelPromise promise) {
-        if (data == null) {
-            ctx.write(new DefaultHttp2DataFrame(endStream), promise);
-        } else {
-            ByteBuf buf = ctx.alloc().buffer();
-            if (framed) {
-                buf.writeByte(compressFlag);
-                buf.writeInt(data.length);
-            }
-            buf.writeBytes(data);
-            ctx.write(new DefaultHttp2DataFrame(buf, endStream), promise);
+        ByteBuf buf = data.getAndSet(null);
+        if (buf == null) {
+            promise.tryFailure(new IllegalStateException("Data frame was discarded before it was sent"));
+            return;
+        }
+        ctx.write(new DefaultHttp2DataFrame(buf, endStream), promise);
+    }
+
+    @Override
+    protected void discard() {
+        ByteBuf buf = data.getAndSet(null);
+        if (buf != null) {
+            buf.release();
         }
     }
 
     // for test
-    public byte[] getData() {
-        return data;
+    public ByteBuf getData() {
+        return data.get();
     }
 
     // for test
