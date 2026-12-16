@@ -40,11 +40,14 @@ import org.apache.dubbo.rpc.model.ModuleModel;
 import org.apache.dubbo.rpc.model.ProviderModel;
 
 import java.io.IOException;
-import java.lang.reflect.Field;
+import java.lang.reflect.Method;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.stream.Collectors;
 
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
@@ -598,6 +601,9 @@ class RegistryProtocolTest {
 
         Protocol protocol = mock(Protocol.class);
         Exporter<?> localExporter = mock(Exporter.class);
+        Invoker<?> localInvoker = mock(Invoker.class);
+        when(localInvoker.getUrl()).thenReturn(providerUrl);
+        Mockito.doReturn(localInvoker).when(localExporter).getInvoker();
         Mockito.doReturn(localExporter).when(protocol).export(Mockito.any());
 
         RegistryProtocol registryProtocol = new RegistryProtocol() {
@@ -617,17 +623,18 @@ class RegistryProtocolTest {
         when(invokerB.getInterface()).thenReturn((Class) DemoService.class);
 
         Exporter<?> exporterA = registryProtocol.export(invokerA);
-        Object listenerA = serviceConfigurationListeners(registryProtocol).get(DemoService.class.getName());
+        List<?> listenersAfterA = overrideListeners(registryProtocol, moduleModel);
+        Assertions.assertEquals(1, listenersAfterA.size());
+        Object listenerA = listenersAfterA.get(0);
         Assertions.assertNotNull(listenerA);
         Assertions.assertThrows(RpcException.class, () -> registryProtocol.export(invokerB));
 
         // the failed second export must not unexport the local exporter that
         // the first registry still holds, but its reference must be released
         verify(localExporter, Mockito.never()).unexport();
-        // registry A's service configuration listener must be restored, not
-        // dropped: A's override callback dereferences it and would NPE
-        Assertions.assertSame(
-                listenerA, serviceConfigurationListeners(registryProtocol).get(DemoService.class.getName()));
+        // registry A's override listener must be preserved, and the failed
+        // attempt's listener must be removed again
+        Assertions.assertEquals(Collections.singletonList(listenerA), overrideListeners(registryProtocol, moduleModel));
 
         // re-exporting to the same registry reuses the live exporter: a failed
         // re-registration must not unexport or unregister it either
@@ -637,6 +644,7 @@ class RegistryProtocolTest {
         Assertions.assertThrows(RpcException.class, () -> registryProtocol.export(invokerA));
         verify(localExporter, Mockito.never()).unexport();
         verify(registryA, Mockito.never()).unregister(Mockito.any());
+        Assertions.assertEquals(Collections.singletonList(listenerA), overrideListeners(registryProtocol, moduleModel));
 
         exporterA.unexport();
         verify(localExporter, times(1)).unexport();
@@ -644,11 +652,20 @@ class RegistryProtocolTest {
         moduleModel.getServiceRepository().unregisterProvider(providerModel);
     }
 
-    @SuppressWarnings("unchecked")
-    private Map<String, ?> serviceConfigurationListeners(RegistryProtocol registryProtocol) throws Exception {
-        Field field = RegistryProtocol.class.getDeclaredField("serviceConfigurationListeners");
-        field.setAccessible(true);
-        return (Map<String, ?>) field.get(registryProtocol);
+    private List<?> overrideListeners(RegistryProtocol registryProtocol, ModuleModel moduleModel) {
+        try {
+            Method providerListenerMethod =
+                    RegistryProtocol.class.getDeclaredMethod("getProviderConfigurationListener", ModuleModel.class);
+            providerListenerMethod.setAccessible(true);
+            Object providerListener = providerListenerMethod.invoke(registryProtocol, moduleModel);
+            Method overrideListenersMethod = providerListener.getClass().getDeclaredMethod("getOverrideListeners");
+            overrideListenersMethod.setAccessible(true);
+            @SuppressWarnings("unchecked")
+            Map<URL, Set<?>> overrideListeners = (Map<URL, Set<?>>) overrideListenersMethod.invoke(providerListener);
+            return overrideListeners.values().stream().flatMap(Set::stream).collect(Collectors.toList());
+        } catch (ReflectiveOperationException e) {
+            throw new AssertionError(e);
+        }
     }
 
     @Test
@@ -690,6 +707,9 @@ class RegistryProtocolTest {
 
         Protocol protocol = mock(Protocol.class);
         Exporter<?> localExporter = mock(Exporter.class);
+        Invoker<?> localInvoker = mock(Invoker.class);
+        when(localInvoker.getUrl()).thenReturn(providerUrl);
+        Mockito.doReturn(localInvoker).when(localExporter).getInvoker();
         Mockito.doReturn(localExporter).when(protocol).export(Mockito.any());
 
         RegistryProtocol registryProtocol = new RegistryProtocol() {
@@ -709,7 +729,9 @@ class RegistryProtocolTest {
         when(invokerB.getInterface()).thenReturn((Class) DemoService.class);
 
         Exporter<?> exporterA = registryProtocol.export(invokerA);
-        Object listenerA = serviceConfigurationListeners(registryProtocol).get(DemoService.class.getName());
+        List<?> listenersAfterA = overrideListeners(registryProtocol, moduleModel);
+        Assertions.assertEquals(1, listenersAfterA.size());
+        Object listenerA = listenersAfterA.get(0);
         Assertions.assertEquals(1, statedUrls.size());
 
         Assertions.assertThrows(RpcException.class, () -> registryProtocol.export(invokerB));
@@ -720,8 +742,7 @@ class RegistryProtocolTest {
         Assertions.assertEquals(1, statedUrls.size());
         Assertions.assertEquals(registryUrlA, statedUrls.get(0).getRegistryUrl());
         verify(localExporter, Mockito.never()).unexport();
-        Assertions.assertSame(
-                listenerA, serviceConfigurationListeners(registryProtocol).get(DemoService.class.getName()));
+        Assertions.assertEquals(Collections.singletonList(listenerA), overrideListeners(registryProtocol, moduleModel));
 
         exporterA.unexport();
         verify(localExporter, times(1)).unexport();
