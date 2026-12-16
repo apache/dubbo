@@ -127,10 +127,7 @@ class DubboServiceToolRegistryTest {
         ServiceConfig<?> service = mock(ServiceConfig.class, RETURNS_DEEP_STUBS);
         doReturn(new Object()).when(service).getRef();
         when(service.getUniqueServiceName()).thenReturn("testService");
-        when(service.getScopeModel()
-                        .getApplicationModel()
-                        .getBeanFactory()
-                        .getBean(DubboServiceToolRegistry.class))
+        when(service.getScopeModel().getApplicationModel().getBeanFactory().getBean(DubboServiceToolRegistry.class))
                 .thenReturn(registry);
 
         // The startup scan registers providers directly without an exported callback.
