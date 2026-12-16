@@ -54,6 +54,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BooleanSupplier;
 
@@ -717,18 +718,29 @@ class XdsRetryTest {
             directory.subscribe(reference);
             ads.endpoints("127.0.0.1");
             try {
-                await(() -> directory.getAllInvokers().size() == 2
-                        && directory.getAllInvokers().stream().allMatch(Invoker::isAvailable));
+                // Cold startup includes ADS discovery, metadata RPCs and both business connections.
+                await(
+                        15,
+                        () -> directory.getAllInvokers().size() == 2
+                                && directory.getAllInvokers().stream().allMatch(Invoker::isAvailable));
             } catch (AssertionError error) {
-                System.err.println("Retry fixture ADS rejection: " + ads.lastRejection);
-                ((XdsServiceDiscovery) registry.getServiceDiscovery())
-                        .inspectTargets()
-                        .get(1, TimeUnit.SECONDS)
-                        .forEach((key, status) -> System.err.println("Retry fixture " + key + " endpoints="
-                                + status.getDiscoveredEndpoints() + " instances=" + status.getAvailableInstances()
-                                + " graph=" + status.isGraphReady() + " error=" + status.getLastError()));
-                close();
-                throw error;
+                StringBuilder details = new StringBuilder("Timed out waiting for two available xDS invokers"
+                        + ", invokers=" + directory.getAllInvokers().size() + ", ADS rejection=" + ads.lastRejection);
+                try {
+                    ((XdsServiceDiscovery) registry.getServiceDiscovery())
+                            .inspectTargets()
+                            .get(1, TimeUnit.SECONDS)
+                            .forEach((key, status) -> details.append(", " + key + " endpoints="
+                                    + status.getDiscoveredEndpoints() + " instances=" + status.getAvailableInstances()
+                                    + " graph=" + status.isGraphReady() + " waitingFor=" + status.getWaitingFor()
+                                    + " metadataFailures=" + status.getMetadataFailures() + " error="
+                                    + status.getLastError()));
+                } catch (ExecutionException | TimeoutException inspectionFailure) {
+                    error.addSuppressed(inspectionFailure);
+                } finally {
+                    close();
+                }
+                throw new AssertionError(details.toString(), error);
             }
             consumer = application
                     .getExtensionLoader(Cluster.class)
@@ -874,7 +886,11 @@ class XdsRetryTest {
     }
 
     private static void await(BooleanSupplier condition) throws Exception {
-        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        await(5, condition);
+    }
+
+    private static void await(int seconds, BooleanSupplier condition) throws Exception {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(seconds);
         while (!condition.getAsBoolean()) {
             if (System.nanoTime() > deadline) {
                 fail("Condition did not become true");
