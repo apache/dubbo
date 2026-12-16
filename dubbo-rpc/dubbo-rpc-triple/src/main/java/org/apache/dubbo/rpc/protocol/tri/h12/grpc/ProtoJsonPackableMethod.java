@@ -24,6 +24,9 @@ import org.apache.dubbo.rpc.model.UnPack;
 
 import java.io.ByteArrayInputStream;
 import java.io.InputStream;
+import java.io.OutputStream;
+import java.io.OutputStreamWriter;
+import java.io.Writer;
 import java.nio.charset.StandardCharsets;
 
 import com.google.protobuf.Message;
@@ -72,10 +75,30 @@ public final class ProtoJsonPackableMethod implements PackableMethod {
         return PRINTER.print((Message) message).getBytes(StandardCharsets.UTF_8);
     }
 
+    // Reflection supplies an argument array. Generated stubs pass the message itself.
+    private static Message message(Object value) {
+        return (Message) (value instanceof Object[] ? ((Object[]) value)[0] : value);
+    }
+
+    // The printer can append to a writer, so a sender that gives a stream gets the JSON without the whole text
+    // and its UTF-8 array being built first. The bytes are the same as encode returns.
+    private static final Pack REQUEST_PACK = new Pack() {
+        @Override
+        public byte[] pack(Object value) throws Exception {
+            return encode(message(value));
+        }
+
+        @Override
+        public void pack(Object value, OutputStream out) throws Exception {
+            Writer writer = new OutputStreamWriter(out, StandardCharsets.UTF_8);
+            PRINTER.appendTo(message(value), writer);
+            writer.flush();
+        }
+    };
+
     @Override
     public Pack getRequestPack() {
-        // Reflection supplies an argument array. Generated stubs pass the message itself.
-        return value -> encode(value instanceof Object[] ? ((Object[]) value)[0] : value);
+        return REQUEST_PACK;
     }
 
     @Override
