@@ -118,13 +118,9 @@ class TypeSchemaUtilsTest {
 
     @Test
     void testGenericArrayAsMapValue() throws NoSuchFieldException {
-        assertEquals(
-                "boolean",
-                resolveField("flags")
-                        .getAdditionalProperties()
-                        .getItems()
-                        .getItems()
-                        .getType());
+        TypeSchemaUtils.TypeSchemaInfo flagList =
+                resolveField("flags").getAdditionalProperties().getItems();
+        assertEquals("boolean", flagList.getItems().getType());
     }
 
     @Test
