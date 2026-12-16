@@ -19,7 +19,6 @@ package org.apache.dubbo.rpc.protocol.tri.call;
 import org.apache.dubbo.common.URL;
 import org.apache.dubbo.common.diagnostics.DiagnosticSpan;
 import org.apache.dubbo.common.io.UnsafeByteArrayInputStream;
-import org.apache.dubbo.common.io.UnsafeByteArrayOutputStream;
 import org.apache.dubbo.common.logger.ErrorTypeAwareLogger;
 import org.apache.dubbo.common.logger.LoggerFactory;
 import org.apache.dubbo.remoting.api.connection.AbstractConnectionClient;
@@ -371,22 +370,16 @@ public class TripleClientCall implements ClientCall, ClientStream.Listener {
 
     /** The request bytes of one send, and what to free once they are written. */
     private static final class Payload {
-        final InputStream stream;
-        final int size;
-        /** Bytes a retry must keep, or null when there is nothing new to keep. */
-        final byte[] toRemember;
+        final byte[] bytes;
+        /** Whether a retry must keep these bytes. */
+        final boolean remember;
         /** Reserved copy of a pre-encoded request, or null. */
         final SerializedRequest.ByteCopy copy;
 
-        private Payload(InputStream stream, int size, byte[] toRemember, SerializedRequest.ByteCopy copy) {
-            this.stream = stream;
-            this.size = size;
-            this.toRemember = toRemember;
+        Payload(byte[] bytes, boolean remember, SerializedRequest.ByteCopy copy) {
+            this.bytes = bytes;
+            this.remember = remember;
             this.copy = copy;
-        }
-
-        static Payload of(byte[] bytes, byte[] toRemember, SerializedRequest.ByteCopy copy) {
-            return new Payload(new UnsafeByteArrayInputStream(bytes), bytes.length, toRemember, copy);
         }
 
         void close() {
@@ -396,25 +389,22 @@ public class TripleClientCall implements ClientCall, ClientStream.Listener {
 
     private Payload encode(Object message) throws Exception {
         UnaryRetryState.Attempt retry = requestMetadata.retryAttempt;
-        byte[] retained = retry == null ? null : retry.getState().getRequest();
-        if (retained != null) {
-            return Payload.of(retained, null, null); // a replay: already remembered
+        byte[] replay = retry == null ? null : retry.getState().getRequest();
+        if (replay != null) {
+            return new Payload(replay, false, null); // already remembered
         }
+        boolean remember = retry != null;
         if (message instanceof SerializedRequest) {
             SerializedRequest.ByteCopy copy = ((SerializedRequest) message).copyForSend();
-            return Payload.of(copy.bytes, retry == null ? null : copy.bytes, copy);
+            return new Payload(copy.bytes, remember, copy);
         }
-        UnsafeByteArrayOutputStream packed = new UnsafeByteArrayOutputStream();
-        requestMetadata.packableMethod.packRequest(message, packed);
-        if (retry == null) {
-            return new Payload(packed.toInputStream(), packed.size(), null, null);
-        }
-        byte[] bytes = packed.toByteArray(); // a retry replays the request, so it needs bytes that outlive this send
-        return Payload.of(bytes, bytes, null);
+        // The array is exactly sized and goes to the framer as is. The stream variant of packRequest would write
+        // through a growing buffer first: one more copy for every built-in packer.
+        return new Payload(requestMetadata.packableMethod.packRequest(message), remember, null);
     }
 
     private void send(Payload payload) throws Exception {
-        if (requestMetadata.contentType.isHttp() && payload.size > requestMetadata.maxBodySize) {
+        if (requestMetadata.contentType.isHttp() && payload.bytes.length > requestMetadata.maxBodySize) {
             throw TriRpcStatus.fromCode(TriRpcStatus.Code.RESOURCE_EXHAUSTED)
                     .withDescription("Triple HTTP request too large")
                     .asException();
@@ -423,16 +413,17 @@ public class TripleClientCall implements ClientCall, ClientStream.Listener {
             headerSent = true;
             stream.sendHeader(requestMetadata.toHeaders());
         }
-        if (payload.toRemember != null) {
-            requestMetadata.retryAttempt.getState().remember(payload.toRemember);
+        if (payload.remember) {
+            requestMetadata.retryAttempt.getState().remember(payload.bytes);
         }
         diagnostic(
                 "codec.client.encode",
                 "success",
                 "",
-                RpcDiagnostics.fields("protocol", "tri", "messageLength", payload.size));
+                RpcDiagnostics.fields("protocol", "tri", "messageLength", payload.bytes.length));
         // The stream frames and compresses on this thread and throws if it cannot, like any other send failure here.
-        stream.sendMessage(payload.stream, payload.size, requestMetadata.compressor)
+        stream.sendMessage(
+                        new UnsafeByteArrayInputStream(payload.bytes), payload.bytes.length, requestMetadata.compressor)
                 .addListener(f -> onWritten(f, payload));
     }
 

@@ -120,7 +120,7 @@ class TripleDiagnosticsTest {
     @Test
     void clientEncodeFailureTerminatesTheCallBeforeAnyResponseIsDecoded() throws Exception {
         PackableMethod packable = mock(PackableMethod.class);
-        doThrow(new IOException("request codec")).when(packable).packRequest(any(), any());
+        when(packable.packRequest(any())).thenThrow(new IOException("request codec"));
         ClientCall.Listener listener = mock(ClientCall.Listener.class);
         TripleClientCall call = startCall(packable, listener);
 

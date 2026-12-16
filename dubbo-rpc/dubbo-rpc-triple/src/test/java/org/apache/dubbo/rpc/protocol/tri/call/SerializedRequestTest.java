@@ -338,7 +338,8 @@ class SerializedRequestTest {
         verify(packer, times(1)).packRequest(eq(pojo), any());
         verify(packer, never()).packRequest(eq(encoded), any());
         // Ordinary callers still use the original packRequest path.
+        when(packer.packRequest("ordinary")).thenReturn(new byte[] {1, 2, 3});
         call.sendMessage("ordinary");
-        verify(packer).packRequest(eq("ordinary"), any());
+        verify(packer).packRequest("ordinary");
     }
 }
