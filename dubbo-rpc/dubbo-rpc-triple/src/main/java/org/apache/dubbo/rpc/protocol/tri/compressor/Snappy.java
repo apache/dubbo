@@ -88,8 +88,10 @@ public class Snappy implements Compressor, DeCompressor {
             }
             closed = true;
             try {
-                if (size() > 0) { // empty input stays empty, as in compress(byte[])
-                    delegate.write(org.xerial.snappy.Snappy.compress(toByteArray()));
+                if (count > 0) { // empty input stays empty, as in compress(byte[])
+                    byte[] block = new byte[org.xerial.snappy.Snappy.maxCompressedLength(count)];
+                    int length = org.xerial.snappy.Snappy.compress(buf, 0, count, block, 0);
+                    delegate.write(block, 0, length);
                 }
             } finally {
                 delegate.close();
