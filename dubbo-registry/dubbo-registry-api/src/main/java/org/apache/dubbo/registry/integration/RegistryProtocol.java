@@ -180,7 +180,6 @@ public class RegistryProtocol implements Protocol, ScopeModelAware {
 
     private static final ErrorTypeAwareLogger logger = LoggerFactory.getErrorTypeAwareLogger(RegistryProtocol.class);
 
-    private final Map<String, ServiceConfigurationListener> serviceConfigurationListeners = new ConcurrentHashMap<>();
     // To solve the problem of RMI repeated exposure port conflicts, the services that have been exposed are no longer
     // exposed.
     // provider url <--> registry url <--> exporter
@@ -282,12 +281,21 @@ public class RegistryProtocol implements Protocol, ScopeModelAware {
         //  subscription information to cover.
         final URL overrideSubscribeUrl = getSubscribedOverrideUrl(providerUrl);
         final OverrideListener overrideSubscribeListener = new OverrideListener(overrideSubscribeUrl, originInvoker);
-        ConcurrentHashMap<URL, Set<NotifyListener>> overrideListeners =
-                getProviderConfigurationListener(overrideSubscribeUrl).getOverrideListeners();
-        ConcurrentHashMapUtils.computeIfAbsent(overrideListeners, overrideSubscribeUrl, k -> new ConcurrentHashSet<>())
-                .add(overrideSubscribeListener);
 
         providerUrl = overrideUrlWithConfig(providerUrl, overrideSubscribeListener);
+        // Register the override listener only after its service configuration listener has been
+        // attached, so no provider-level notification can observe a partially initialized listener.
+        ConcurrentHashMap<URL, Set<NotifyListener>> overrideListeners =
+                getProviderConfigurationListener(overrideSubscribeUrl).getOverrideListeners();
+        overrideListeners.compute(overrideSubscribeUrl, (key, listeners) -> {
+            Set<NotifyListener> current = listeners;
+            if (current == null) {
+                current = new ConcurrentHashSet<>();
+            }
+            current.add(overrideSubscribeListener);
+            return current;
+        });
+
         // export invoker
         final ExporterChangeableWrapper<T> exporter;
         try {
@@ -327,6 +335,7 @@ public class RegistryProtocol implements Protocol, ScopeModelAware {
         exporter.setSubscribeUrl(overrideSubscribeUrl);
         exporter.setNotifyListener(overrideSubscribeListener);
         exporter.setRegistered(register);
+        overrideSubscribeListener.markServiceConfigurationListenerReady();
 
         ApplicationModel applicationModel = getApplicationModel(providerUrl.getScopeModel());
         if (applicationModel
@@ -362,7 +371,11 @@ public class RegistryProtocol implements Protocol, ScopeModelAware {
 
         ServiceConfigurationListener serviceConfigurationListener =
                 new ServiceConfigurationListener(providerUrl.getOrDefaultModuleModel(), providerUrl, listener);
-        serviceConfigurationListeners.put(providerUrl.getServiceKey(), serviceConfigurationListener);
+        // Attach the listener before subscribing to the config center. A notification which
+        // arrives while initWith() is running can therefore always reach this export instead
+        // of being dropped because a shared map entry has not been installed yet.
+        listener.setServiceConfigurationListener(serviceConfigurationListener);
+        serviceConfigurationListener.init();
         return serviceConfigurationListener.overrideUrl(providerUrl);
     }
 
@@ -838,10 +851,30 @@ public class RegistryProtocol implements Protocol, ScopeModelAware {
         private final Invoker originInvoker;
 
         private List<Configurator> configurators;
+        private volatile ServiceConfigurationListener serviceConfigurationListener;
 
         public OverrideListener(URL subscribeUrl, Invoker originalInvoker) {
             this.subscribeUrl = subscribeUrl;
             this.originInvoker = originalInvoker;
+        }
+
+        private void setServiceConfigurationListener(ServiceConfigurationListener serviceConfigurationListener) {
+            this.serviceConfigurationListener = serviceConfigurationListener;
+        }
+
+        private synchronized void stopServiceConfigurationListener() {
+            ServiceConfigurationListener listener = this.serviceConfigurationListener;
+            this.serviceConfigurationListener = null;
+            if (listener != null) {
+                listener.stop();
+            }
+        }
+
+        private void markServiceConfigurationListenerReady() {
+            ServiceConfigurationListener listener = this.serviceConfigurationListener;
+            if (listener != null) {
+                listener.markExportReady();
+            }
         }
 
         /**
@@ -916,8 +949,20 @@ public class RegistryProtocol implements Protocol, ScopeModelAware {
             URL newUrl = getConfiguredInvokerUrl(configurators, originUrl);
             newUrl = getConfiguredInvokerUrl(
                     getProviderConfigurationListener(originUrl).getConfigurators(), newUrl);
-            newUrl = getConfiguredInvokerUrl(
-                    serviceConfigurationListeners.get(originUrl.getServiceKey()).getConfigurators(), newUrl);
+            ServiceConfigurationListener listener = this.serviceConfigurationListener;
+            if (listener == null) {
+                // The listener is attached before subscribing, so this only happens after
+                // this export has already been stopped. The bounds check above normally
+                // returns before reaching this point in that case.
+                logger.warn(
+                        INTERNAL_ERROR,
+                        "service configuration listener is not initialized",
+                        "",
+                        "service configuration listener is not initialized",
+                        new IllegalStateException("service configuration listener is null"));
+                return;
+            }
+            newUrl = getConfiguredInvokerUrl(listener.getConfigurators(), newUrl);
             if (!newUrl.equals(currentUrl)) {
                 if (newUrl.getParameter(Constants.NEED_REEXPORT, true)) {
                     RegistryProtocol.this.reExport(originInvoker, newUrl);
@@ -957,21 +1002,43 @@ public class RegistryProtocol implements Protocol, ScopeModelAware {
     }
 
     private class ServiceConfigurationListener extends AbstractConfiguratorListener {
-        private URL providerUrl;
-        private OverrideListener notifyListener;
+        private final OverrideListener notifyListener;
 
         private final ModuleModel moduleModel;
+        private final String ruleKey;
+        private final boolean configListenEnabled;
+
+        private volatile boolean ready;
+        private volatile boolean stopped;
 
         public ServiceConfigurationListener(ModuleModel moduleModel, URL providerUrl, OverrideListener notifyListener) {
             super(moduleModel);
-            this.providerUrl = providerUrl;
             this.notifyListener = notifyListener;
             this.moduleModel = moduleModel;
-            if (moduleModel
+            this.ruleKey = DynamicConfiguration.getRuleKey(providerUrl) + CONFIGURATORS_SUFFIX;
+            this.configListenEnabled = moduleModel
                     .modelEnvironment()
                     .getConfiguration()
-                    .convert(Boolean.class, ENABLE_CONFIGURATION_LISTEN, true)) {
-                this.initWith(DynamicConfiguration.getRuleKey(providerUrl) + CONFIGURATORS_SUFFIX);
+                    .convert(Boolean.class, ENABLE_CONFIGURATION_LISTEN, true);
+        }
+
+        private void init() {
+            if (configListenEnabled) {
+                initWith(ruleKey);
+            }
+        }
+
+        private void markExportReady() {
+            ready = true;
+            if (configListenEnabled) {
+                notifyOverrides();
+            }
+        }
+
+        private void stop() {
+            stopped = true;
+            if (configListenEnabled) {
+                stopListen(ruleKey);
             }
         }
 
@@ -981,6 +1048,10 @@ public class RegistryProtocol implements Protocol, ScopeModelAware {
 
         @Override
         protected void notifyOverrides() {
+            if (!ready || stopped) {
+                return;
+            }
+
             ApplicationDeployer deployer =
                     this.moduleModel.getApplicationModel().getDeployer();
             try {
@@ -1108,72 +1179,71 @@ public class RegistryProtocol implements Protocol, ScopeModelAware {
         @Override
         public synchronized void unregister() {
             if (registered.compareAndSet(true, false)) {
-                URL registryUrl = getRegistryUrl(originInvoker);
-                Registry registry = RegistryProtocol.this.getRegistry(registryUrl);
+                unregisterFromRegistry();
+            }
+            // The override listener is installed even when register=false, so it must be
+            // removed independently of the registered flag.
+            removeOverrideListener();
+        }
 
-                ProviderModel providerModel = frameworkModel
-                        .getServiceRepository()
-                        .lookupExportedService(getRegisterUrl().getServiceKey());
+        private void unregisterFromRegistry() {
+            URL registryUrl = getRegistryUrl(originInvoker);
+            Registry registry = RegistryProtocol.this.getRegistry(registryUrl);
 
-                List<ProviderModel.RegisterStatedURL> statedURLs = providerModel.getStatedUrl().stream()
-                        .filter(u -> u.getRegistryUrl().equals(registryUrl)
-                                && u.getProviderUrl()
-                                        .getProtocol()
-                                        .equals(getRegisterUrl().getProtocol()))
-                        .collect(Collectors.toList());
-                if (statedURLs.isEmpty()
-                        || statedURLs.stream().anyMatch(ProviderModel.RegisterStatedURL::isRegistered)) {
+            ProviderModel providerModel = frameworkModel
+                    .getServiceRepository()
+                    .lookupExportedService(getRegisterUrl().getServiceKey());
+
+            List<ProviderModel.RegisterStatedURL> statedURLs = providerModel.getStatedUrl().stream()
+                    .filter(u -> u.getRegistryUrl().equals(registryUrl)
+                            && u.getProviderUrl()
+                                    .getProtocol()
+                                    .equals(getRegisterUrl().getProtocol()))
+                    .collect(Collectors.toList());
+            if (statedURLs.isEmpty() || statedURLs.stream().anyMatch(ProviderModel.RegisterStatedURL::isRegistered)) {
+                try {
+                    registry.unregister(registerUrl);
+                } catch (Throwable t) {
+                    logger.warn(INTERNAL_ERROR, "unknown error in registry module", "", t.getMessage(), t);
+                }
+            }
+        }
+
+        private void removeOverrideListener() {
+            try {
+                if (subscribeUrl == null) {
+                    return;
+                }
+                ConcurrentHashMap<URL, Set<NotifyListener>> overrideListeners =
+                        getProviderConfigurationListener(subscribeUrl).getOverrideListeners();
+                AtomicBoolean removed = new AtomicBoolean();
+                overrideListeners.computeIfPresent(subscribeUrl, (url, listeners) -> {
+                    if (listeners.remove(notifyListener)) {
+                        removed.set(true);
+                    }
+                    return listeners.isEmpty() ? null : listeners;
+                });
+                if (removed.get()) {
+                    ApplicationModel applicationModel = getApplicationModel(subscribeUrl.getScopeModel());
+                    if (applicationModel
+                            .modelEnvironment()
+                            .getConfiguration()
+                            .convert(Boolean.class, ENABLE_26X_CONFIGURATION_LISTEN, true)) {
+                        Registry registry = RegistryProtocol.this.getRegistry(getRegistryUrl(originInvoker));
+                        if (!registry.isServiceDiscovery()) {
+                            registry.unsubscribe(subscribeUrl, notifyListener);
+                        }
+                    }
+                }
+            } catch (Throwable t) {
+                logger.warn(INTERNAL_ERROR, "unknown error in registry module", "", t.getMessage(), t);
+            } finally {
+                if (notifyListener instanceof OverrideListener) {
                     try {
-                        registry.unregister(registerUrl);
+                        ((OverrideListener) notifyListener).stopServiceConfigurationListener();
                     } catch (Throwable t) {
                         logger.warn(INTERNAL_ERROR, "unknown error in registry module", "", t.getMessage(), t);
                     }
-                }
-
-                try {
-                    if (subscribeUrl != null) {
-                        Map<URL, Set<NotifyListener>> overrideListeners =
-                                getProviderConfigurationListener(subscribeUrl).getOverrideListeners();
-                        Set<NotifyListener> listeners = overrideListeners.get(subscribeUrl);
-                        if (listeners != null) {
-                            if (listeners.remove(notifyListener)) {
-                                ApplicationModel applicationModel = getApplicationModel(registerUrl.getScopeModel());
-                                if (applicationModel
-                                        .modelEnvironment()
-                                        .getConfiguration()
-                                        .convert(Boolean.class, ENABLE_26X_CONFIGURATION_LISTEN, true)) {
-                                    if (!registry.isServiceDiscovery()) {
-                                        registry.unsubscribe(subscribeUrl, notifyListener);
-                                    }
-                                }
-                                if (applicationModel
-                                        .modelEnvironment()
-                                        .getConfiguration()
-                                        .convert(Boolean.class, ENABLE_CONFIGURATION_LISTEN, true)) {
-                                    for (ModuleModel moduleModel : applicationModel.getPubModuleModels()) {
-                                        if (null != moduleModel.getServiceRepository()
-                                                && !moduleModel
-                                                        .getServiceRepository()
-                                                        .getExportedServices()
-                                                        .isEmpty()) {
-                                            moduleModel
-                                                    .getExtensionLoader(GovernanceRuleRepository.class)
-                                                    .getDefaultExtension()
-                                                    .removeListener(
-                                                            subscribeUrl.getServiceKey() + CONFIGURATORS_SUFFIX,
-                                                            serviceConfigurationListeners.remove(
-                                                                    subscribeUrl.getServiceKey()));
-                                        }
-                                    }
-                                }
-                            }
-                            if (listeners.isEmpty()) {
-                                overrideListeners.remove(subscribeUrl);
-                            }
-                        }
-                    }
-                } catch (Throwable t) {
-                    logger.warn(INTERNAL_ERROR, "unknown error in registry module", "", t.getMessage(), t);
                 }
             }
         }
@@ -1182,10 +1252,12 @@ public class RegistryProtocol implements Protocol, ScopeModelAware {
         public synchronized void unexport() {
             String providerUrlKey = getProviderUrlKey(this.originInvoker);
             String registryUrlKey = getRegistryUrlKey(this.originInvoker);
-            Map<String, ExporterChangeableWrapper<?>> exporterMap = bounds.remove(providerUrlKey);
-            if (exporterMap != null) {
-                exporterMap.remove(registryUrlKey);
-            }
+            // Remove only this registry's entry: other registries may share the same
+            // provider url and local exporter.
+            bounds.computeIfPresent(providerUrlKey, (key, exporterMap) -> {
+                exporterMap.remove(registryUrlKey, this);
+                return exporterMap.isEmpty() ? null : exporterMap;
+            });
 
             unregister();
             doUnExport();
