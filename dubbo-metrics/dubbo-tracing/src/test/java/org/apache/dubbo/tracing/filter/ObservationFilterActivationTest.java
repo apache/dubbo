@@ -29,8 +29,6 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
  * Verifies that tracing filters are discovered by the default SPI activation path.
- *
- * Added 2026-12-15.
  */
 class ObservationFilterActivationTest {
 
