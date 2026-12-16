@@ -17,6 +17,7 @@
 package org.apache.dubbo.rpc.cluster.support;
 
 import org.apache.dubbo.common.URL;
+import org.apache.dubbo.common.constants.CommonConstants;
 import org.apache.dubbo.common.logger.ErrorTypeAwareLogger;
 import org.apache.dubbo.common.logger.LoggerFactory;
 import org.apache.dubbo.common.timer.HashedWheelTimer;
@@ -24,18 +25,25 @@ import org.apache.dubbo.common.timer.Timeout;
 import org.apache.dubbo.common.timer.Timer;
 import org.apache.dubbo.common.timer.TimerTask;
 import org.apache.dubbo.common.utils.NamedThreadFactory;
+import org.apache.dubbo.common.utils.SystemPropertyConfigUtils;
+import org.apache.dubbo.rpc.AppResponse;
 import org.apache.dubbo.rpc.AsyncRpcResult;
 import org.apache.dubbo.rpc.Invocation;
+import org.apache.dubbo.rpc.InvokeMode;
 import org.apache.dubbo.rpc.Invoker;
 import org.apache.dubbo.rpc.Result;
 import org.apache.dubbo.rpc.RpcContext;
 import org.apache.dubbo.rpc.RpcException;
+import org.apache.dubbo.rpc.RpcInvocation;
 import org.apache.dubbo.rpc.cluster.Directory;
 import org.apache.dubbo.rpc.cluster.LoadBalance;
+import org.apache.dubbo.rpc.protocol.dubbo.FutureAdapter;
 import org.apache.dubbo.rpc.support.RpcUtils;
 
 import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.TimeUnit;
 
 import static org.apache.dubbo.common.constants.CommonConstants.DEFAULT_FAILBACK_TIMES;
@@ -57,6 +65,9 @@ public class FailbackClusterInvoker<T> extends AbstractClusterInvoker<T> {
             LoggerFactory.getErrorTypeAwareLogger(FailbackClusterInvoker.class);
 
     private static final long RETRY_FAILED_PERIOD = 5;
+
+    private static final boolean setFutureWhenSync = Boolean.parseBoolean(SystemPropertyConfigUtils.getSystemProperty(
+            CommonConstants.ThirdPartyProperty.SET_FUTURE_IN_SYNC_MODE, "true"));
 
     /**
      * Number of retries obtained from the configuration, don't contain the first invoke.
@@ -123,7 +134,8 @@ public class FailbackClusterInvoker<T> extends AbstractClusterInvoker<T> {
             invoker = select(loadbalance, invocation, invokers, null);
             // Asynchronous call method must be used here, because failback will retry in the background.
             // Then the serviceContext will be cleared after the call is completed.
-            return invokeWithContextAsync(invoker, invocation, consumerUrl);
+            Result result = invokeWithContextAsync(invoker, invocation, consumerUrl);
+            return handleAsyncFailure(result, loadbalance, invocation, invokers, invoker, consumerUrl);
         } catch (Throwable e) {
             logger.error(
                     CLUSTER_FAILED_INVOKE_SERVICE,
@@ -138,6 +150,72 @@ public class FailbackClusterInvoker<T> extends AbstractClusterInvoker<T> {
             }
             return AsyncRpcResult.newDefaultAsyncResult(null, null, invocation); // ignore
         }
+    }
+
+    /**
+     * In async mode the protocol invoker does not throw on failure: the result future completes
+     * exceptionally instead (for example on timeout or a broken connection). Without handling that
+     * completion, the caller would see the exception and no background retry would ever be scheduled,
+     * unlike the synchronous path where the failure is thrown and caught in {@link #doInvoke}.
+     * A business exception returned inside the response is passed through untouched, matching the
+     * synchronous behaviour.
+     */
+    private Result handleAsyncFailure(
+            Result result,
+            LoadBalance loadbalance,
+            Invocation invocation,
+            List<Invoker<T>> invokers,
+            Invoker<T> invoker,
+            URL consumerUrl) {
+        if (!(result instanceof AsyncRpcResult)) {
+            return result;
+        }
+        AsyncRpcResult asyncResult = (AsyncRpcResult) result;
+        CompletableFuture<AppResponse> original = asyncResult.getResponseFuture();
+        // Keep cancellation of the returned future propagating to the original future.
+        CompletableFuture<AppResponse> handled = new CompletableFuture<AppResponse>() {
+            @Override
+            public boolean cancel(boolean mayInterruptIfRunning) {
+                if (isDone()) {
+                    return false;
+                }
+                boolean cancelled = original.cancel(mayInterruptIfRunning);
+                return super.cancel(mayInterruptIfRunning) || cancelled;
+            }
+        };
+        original.whenComplete((response, error) -> {
+            if (error == null) {
+                handled.complete(response);
+                return;
+            }
+            Throwable cause = unwrap(error);
+            logger.error(
+                    CLUSTER_FAILED_INVOKE_SERVICE,
+                    "Failback to invoke method and start to retries",
+                    "",
+                    "Failback to invoke method " + RpcUtils.getMethodName(invocation)
+                            + ", wait for retry in background. Ignored exception: "
+                            + cause.getMessage() + ", ",
+                    cause);
+            if (retries > 0) {
+                addFailed(loadbalance, invocation, invokers, invoker, consumerUrl);
+            }
+            handled.complete(new AppResponse(invocation)); // ignore
+        });
+        asyncResult.setResponseFuture(handled);
+        if (setFutureWhenSync || ((RpcInvocation) invocation).getInvokeMode() != InvokeMode.SYNC) {
+            // Necessary! update future in context, see https://github.com/apache/dubbo/issues/9461
+            RpcContext.getServiceContext().setFuture(new FutureAdapter<>(handled));
+        }
+        return asyncResult;
+    }
+
+    private static Throwable unwrap(Throwable error) {
+        Throwable cause = error;
+        while (cause instanceof CompletionException && cause.getCause() != null) {
+            cause = cause.getCause();
+        }
+        return cause;
     }
 
     @Override
@@ -195,25 +273,38 @@ public class FailbackClusterInvoker<T> extends AbstractClusterInvoker<T> {
                 Invoker<T> retryInvoker =
                         select(loadbalance, invocation, invokers, Collections.singletonList(lastInvoker));
                 lastInvoker = retryInvoker;
-                invokeWithContextAsync(retryInvoker, invocation, consumerUrl);
+                Result result = invokeWithContextAsync(retryInvoker, invocation, consumerUrl);
+                if (result instanceof AsyncRpcResult) {
+                    // In async mode a failed retry completes the result future exceptionally instead of
+                    // throwing; count it and re-queue, otherwise the retry chain silently stops here.
+                    ((AsyncRpcResult) result).getResponseFuture().whenComplete((response, error) -> {
+                        if (error != null) {
+                            handleRetryFailure(timeout, unwrap(error));
+                        }
+                    });
+                }
             } catch (Throwable e) {
+                handleRetryFailure(timeout, e);
+            }
+        }
+
+        private synchronized void handleRetryFailure(Timeout timeout, Throwable e) {
+            logger.error(
+                    CLUSTER_FAILED_INVOKE_SERVICE,
+                    "Failed retry to invoke method",
+                    "",
+                    "Failed retry to invoke method " + RpcUtils.getMethodName(invocation) + ", waiting again.",
+                    e);
+            if ((++retriedTimes) >= retries) {
                 logger.error(
                         CLUSTER_FAILED_INVOKE_SERVICE,
-                        "Failed retry to invoke method",
+                        "Failed retry to invoke method and retry times exceed threshold",
                         "",
-                        "Failed retry to invoke method " + RpcUtils.getMethodName(invocation) + ", waiting again.",
+                        "Failed retry times exceed threshold (" + retries + "), We have to abandon, invocation->"
+                                + invocation,
                         e);
-                if ((++retriedTimes) >= retries) {
-                    logger.error(
-                            CLUSTER_FAILED_INVOKE_SERVICE,
-                            "Failed retry to invoke method and retry times exceed threshold",
-                            "",
-                            "Failed retry times exceed threshold (" + retries + "), We have to abandon, invocation->"
-                                    + invocation,
-                            e);
-                } else {
-                    rePut(timeout);
-                }
+            } else {
+                rePut(timeout);
             }
         }
 

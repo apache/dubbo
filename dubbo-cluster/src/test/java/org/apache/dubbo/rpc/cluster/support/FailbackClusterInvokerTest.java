@@ -22,6 +22,8 @@ import org.apache.dubbo.common.logger.Level;
 import org.apache.dubbo.common.utils.DubboAppender;
 import org.apache.dubbo.common.utils.LogUtil;
 import org.apache.dubbo.rpc.AppResponse;
+import org.apache.dubbo.rpc.AsyncRpcResult;
+import org.apache.dubbo.rpc.InvokeMode;
 import org.apache.dubbo.rpc.Invoker;
 import org.apache.dubbo.rpc.Result;
 import org.apache.dubbo.rpc.RpcContext;
@@ -32,6 +34,7 @@ import org.apache.dubbo.rpc.cluster.Directory;
 import java.lang.reflect.Field;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
@@ -48,6 +51,8 @@ import static org.apache.dubbo.common.constants.CommonConstants.RETRIES_KEY;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.mockito.BDDMockito.given;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.timeout;
+import static org.mockito.Mockito.verify;
 
 /**
  * FailbackClusterInvokerTest
@@ -311,5 +316,30 @@ class FailbackClusterInvokerTest {
                 LogUtil.findMessage(
                         Level.INFO, "Attempt to retry to invoke method " + "testInvokeRetryTimesWithIllegalValue"),
                 "Must have three error message ");
+    }
+
+    @Test
+    @Order(9)
+    void testAsyncFailureSchedulesBackgroundRetry() {
+        invocation.setMethodName("testAsyncFailureSchedulesBackgroundRetry");
+        invocation.setInvokeMode(InvokeMode.ASYNC);
+        CompletableFuture<AppResponse> failed = new CompletableFuture<>();
+        failed.completeExceptionally(new RpcException(RpcException.NETWORK_EXCEPTION, "provider unavailable"));
+        given(invoker.invoke(invocation)).willReturn(new AsyncRpcResult(failed, invocation));
+        given(invoker.getUrl()).willReturn(url);
+        given(invoker.getInterface()).willReturn(FailbackClusterInvokerTest.class);
+        given(dic.getConsumerUrl()).willReturn(url.addParameter(RETRIES_KEY, 1));
+
+        FailbackClusterInvoker<FailbackClusterInvokerTest> clusterInvoker = new FailbackClusterInvoker<>(dic);
+        try {
+            Result ret = clusterInvoker.invoke(invocation);
+            // Failback ignores the failure for the caller, like the synchronous path does.
+            Assertions.assertFalse(ret.hasException());
+            Assertions.assertNull(ret.getException());
+            // The failed invocation is retried in the background after RETRY_FAILED_PERIOD.
+            verify(invoker, timeout(10000).times(2)).invoke(invocation);
+        } finally {
+            clusterInvoker.destroy();
+        }
     }
 }
