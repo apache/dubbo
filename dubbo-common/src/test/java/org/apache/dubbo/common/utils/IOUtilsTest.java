@@ -19,6 +19,7 @@ package org.apache.dubbo.common.utils;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
+import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.io.Reader;
@@ -27,6 +28,7 @@ import java.io.StringWriter;
 import java.io.Writer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -35,6 +37,9 @@ import org.junit.jupiter.api.io.TempDir;
 
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.equalTo;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class IOUtilsTest {
 
@@ -112,6 +117,41 @@ class IOUtilsTest {
     @Test
     void testRead() throws Exception {
         assertThat(IOUtils.read(reader), equalTo(TEXT));
+    }
+
+    @Test
+    void testReadInputStreamClosesOnSuccess() throws Exception {
+        AtomicBoolean closed = new AtomicBoolean();
+        InputStream source = new ByteArrayInputStream(TEXT.getBytes(StandardCharsets.UTF_8)) {
+            @Override
+            public void close() throws IOException {
+                closed.set(true);
+                super.close();
+            }
+        };
+
+        assertThat(IOUtils.read(source, StandardCharsets.UTF_8.name()), equalTo(TEXT));
+        assertTrue(closed.get());
+    }
+
+    @Test
+    void testReadInputStreamClosesOnReadFailure() {
+        AtomicBoolean closed = new AtomicBoolean();
+        InputStream failing = new InputStream() {
+            @Override
+            public int read() throws IOException {
+                throw new IOException("read failed");
+            }
+
+            @Override
+            public void close() {
+                closed.set(true);
+            }
+        };
+
+        IOException thrown = assertThrows(IOException.class, () -> IOUtils.read(failing, "UTF-8"));
+        assertEquals("read failed", thrown.getMessage());
+        assertTrue(closed.get());
     }
 
     @Test

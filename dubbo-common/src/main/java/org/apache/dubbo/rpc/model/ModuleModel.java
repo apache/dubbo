@@ -172,7 +172,9 @@ public class ModuleModel extends ScopeModel {
         if (failure == null) {
             return t;
         }
-        failure.addSuppressed(t);
+        if (failure != t) {
+            failure.addSuppressed(t);
+        }
         return failure;
     }
 

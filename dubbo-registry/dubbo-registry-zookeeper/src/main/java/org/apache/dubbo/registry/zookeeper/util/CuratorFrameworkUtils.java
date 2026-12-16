@@ -129,7 +129,9 @@ public abstract class CuratorFrameworkUtils {
             try {
                 curatorFramework.close();
             } catch (Throwable closeException) {
-                e.addSuppressed(closeException);
+                if (closeException != e) {
+                    e.addSuppressed(closeException);
+                }
             }
             if (e instanceof Exception) {
                 throw (Exception) e;

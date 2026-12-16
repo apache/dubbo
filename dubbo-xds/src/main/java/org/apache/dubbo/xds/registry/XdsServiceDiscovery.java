@@ -1011,19 +1011,31 @@ public final class XdsServiceDiscovery extends AbstractServiceDiscovery {
         }
         try {
             state.shutdownNow();
-            graphHandoffs.forEach(accepted -> accepted.complete(null));
-            graphHandoffs.clear();
+        } catch (Throwable t) {
+            failure = appendFailure(failure, t);
+        }
+        for (CompletableFuture<Void> accepted : graphHandoffs) {
+            try {
+                accepted.complete(null);
+            } catch (Throwable t) {
+                failure = appendFailure(failure, t);
+            }
+        }
+        graphHandoffs.clear();
+        try {
             state.awaitTermination(5, TimeUnit.SECONDS);
         } catch (Throwable t) {
             failure = appendFailure(failure, t);
         }
-        try {
-            bindings.values().forEach(this::close);
-            bindings.clear();
-            instanceListeners.clear();
-        } catch (Throwable t) {
-            failure = appendFailure(failure, t);
+        for (Binding binding : bindings.values()) {
+            try {
+                close(binding);
+            } catch (Throwable t) {
+                failure = appendFailure(failure, t);
+            }
         }
+        bindings.clear();
+        instanceListeners.clear();
         try {
             workers.shutdownNow();
         } catch (Throwable t) {
@@ -1033,9 +1045,15 @@ public final class XdsServiceDiscovery extends AbstractServiceDiscovery {
             if (revisionReport != null) {
                 revisionReport.close();
             }
-            inspectionClosers.values().forEach(Runnable::run);
         } catch (Throwable t) {
             failure = appendFailure(failure, t);
+        }
+        for (Runnable closer : inspectionClosers.values()) {
+            try {
+                closer.run();
+            } catch (Throwable t) {
+                failure = appendFailure(failure, t);
+            }
         }
         try {
             loadStatsLease.close();
@@ -1059,7 +1077,9 @@ public final class XdsServiceDiscovery extends AbstractServiceDiscovery {
         if (failure == null) {
             return t;
         }
-        failure.addSuppressed(t);
+        if (failure != t) {
+            failure.addSuppressed(t);
+        }
         return failure;
     }
 
