@@ -35,6 +35,7 @@ import io.netty.handler.codec.http2.DefaultHttp2DataFrame;
  */
 public class DataQueueCommand extends StreamQueueCommand {
 
+    // discard() can run on the calling thread while doSend runs on the event loop: whoever takes the buffer owns it
     private final AtomicReference<ByteBuf> data;
 
     private final boolean endStream;

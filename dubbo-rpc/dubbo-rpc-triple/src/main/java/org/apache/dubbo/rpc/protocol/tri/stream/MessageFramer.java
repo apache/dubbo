@@ -62,7 +62,7 @@ public final class MessageFramer {
     public static ByteBuf grpcFrame(ByteBufAllocator alloc, InputStream message, int size, Compressor compressor)
             throws IOException {
         boolean compressed = isCompressing(compressor);
-        ByteBuf buf = allocate(alloc, HEADER_LENGTH, size, compressed);
+        ByteBuf buf = allocate(alloc, HEADER_LENGTH + size, compressed);
         try {
             buf.writeByte(compressed ? 1 : 0);
             buf.writeInt(0); // the length is known only after compression
@@ -82,7 +82,7 @@ public final class MessageFramer {
      */
     public static ByteBuf httpBody(ByteBufAllocator alloc, InputStream message, int size, Compressor compressor)
             throws IOException {
-        ByteBuf buf = allocate(alloc, 0, size, isCompressing(compressor));
+        ByteBuf buf = allocate(alloc, size, isCompressing(compressor));
         try {
             writePayload(buf, message, size, compressor);
             return buf;
@@ -97,8 +97,8 @@ public final class MessageFramer {
     }
 
     /** Identity output has a known size. A compressed size is not known up front, so that buffer grows. */
-    private static ByteBuf allocate(ByteBufAllocator alloc, int headerLength, int size, boolean compressed) {
-        return compressed ? alloc.buffer() : alloc.buffer(headerLength + size);
+    private static ByteBuf allocate(ByteBufAllocator alloc, int identitySize, boolean compressed) {
+        return compressed ? alloc.buffer() : alloc.buffer(identitySize);
     }
 
     private static void writePayload(ByteBuf buf, InputStream message, int size, Compressor compressor)

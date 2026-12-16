@@ -363,7 +363,8 @@ public class TripleClientCall implements ClientCall, ClientStream.Listener {
         try {
             send(payload);
         } catch (Throwable t) {
-            payload.release();
+            // onWritten was never registered, so nothing else will free the copy
+            payload.close();
             onEncodeFailure(t);
         }
     }
@@ -388,7 +389,7 @@ public class TripleClientCall implements ClientCall, ClientStream.Listener {
             return new Payload(new UnsafeByteArrayInputStream(bytes), bytes.length, toRemember, copy);
         }
 
-        void release() {
+        void close() {
             if (copy != null) copy.close();
         }
     }
@@ -430,13 +431,13 @@ public class TripleClientCall implements ClientCall, ClientStream.Listener {
                 "success",
                 "",
                 RpcDiagnostics.fields("protocol", "tri", "messageLength", payload.size));
-        // The stream compresses the payload and throws if it cannot, so a throw here is an encode failure.
+        // The stream frames and compresses on this thread and throws if it cannot, like any other send failure here.
         stream.sendMessage(payload.stream, payload.size, requestMetadata.compressor)
                 .addListener(f -> onWritten(f, payload));
     }
 
     private void onWritten(Future<?> written, Payload payload) {
-        payload.release();
+        payload.close();
         diagnostic(
                 "transport.write",
                 written.isSuccess() ? "success" : "failure",

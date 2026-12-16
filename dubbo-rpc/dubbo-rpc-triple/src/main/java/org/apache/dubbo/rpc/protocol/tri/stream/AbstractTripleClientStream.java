@@ -279,7 +279,7 @@ public abstract class AbstractTripleClientStream extends AbstractStream implemen
         try {
             enqueued = this.writeQueue.enqueueFuture(cmd, parent.eventLoop());
         } catch (Throwable t) {
-            cmd.cancel();
+            cmd.cancel(); // frees the frame and fails the command's promise
             rollbackSendingBytes(wireSize);
             return parent.newFailedFuture(t);
         }

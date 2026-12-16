@@ -74,6 +74,7 @@ public class Snappy implements Compressor, DeCompressor {
     private static final class BlockOutputStream extends ByteArrayOutputStream {
 
         private final OutputStream delegate;
+        // close() must be idempotent: a second call would write the block again
         private boolean closed;
 
         private BlockOutputStream(OutputStream delegate) {
@@ -87,7 +88,7 @@ public class Snappy implements Compressor, DeCompressor {
             }
             closed = true;
             try {
-                if (size() > 0) {
+                if (size() > 0) { // empty input stays empty, as in compress(byte[])
                     delegate.write(org.xerial.snappy.Snappy.compress(toByteArray()));
                 }
             } finally {
