@@ -17,6 +17,8 @@
 package org.apache.dubbo.mcp.tool;
 
 import org.apache.dubbo.common.URL;
+import org.apache.dubbo.config.ServiceConfig;
+import org.apache.dubbo.mcp.core.McpServiceExportListener;
 import org.apache.dubbo.mcp.core.McpServiceFilter;
 import org.apache.dubbo.rpc.model.ProviderModel;
 import org.apache.dubbo.rpc.model.ServiceDescriptor;
@@ -112,6 +114,33 @@ class DubboServiceToolRegistryTest {
 
         assertTrue(result > 0);
         verify(mcpServer, atLeastOnce()).addTool(any());
+    }
+
+    @Test
+    void unexportReleasesToolNameRegisteredAtStartup() {
+        setupValidProviderModel();
+        when(mcpServiceFilter.shouldExposeMethodAsMcpTool(any(), any())).thenReturn(true);
+        when(mcpServiceFilter.getMcpToolConfig(any(), any())).thenReturn(createMockToolConfig());
+        when(mcpServer.addTool(any())).thenReturn(Mono.empty());
+        when(mcpServer.removeTool("testTool")).thenReturn(Mono.empty());
+
+        ServiceConfig<?> service = mock(ServiceConfig.class, RETURNS_DEEP_STUBS);
+        doReturn(new Object()).when(service).getRef();
+        when(service.getUniqueServiceName()).thenReturn("testService");
+        when(service.getScopeModel()
+                        .getApplicationModel()
+                        .getBeanFactory()
+                        .getBean(DubboServiceToolRegistry.class))
+                .thenReturn(registry);
+
+        // The startup scan registers providers directly without an exported callback.
+        assertEquals(1, registry.registerService(providerModel));
+        new McpServiceExportListener().unexported(service);
+        verify(mcpServer).removeTool("testTool");
+
+        when(providerModel.getServiceKey()).thenReturn("replacementService");
+        assertEquals(1, registry.registerService(providerModel));
+        verify(mcpServer, times(2)).addTool(any());
     }
 
     @Test
