@@ -56,9 +56,11 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 /**
@@ -223,6 +225,38 @@ class ZookeeperServiceDiscoveryTest {
         Assertions.assertDoesNotThrow(() -> {
             new ZookeeperServiceDiscovery(applicationModel, registryUrl);
         });
+    }
+
+    @Test
+    void testStartFailureClosesCuratorFramework() throws Exception {
+        IllegalStateException startFailure = new IllegalStateException("start failed");
+        doThrow(startFailure).when(mockServiceDiscovery).start();
+        ApplicationModel applicationModel = ApplicationModel.defaultModel();
+
+        IllegalStateException thrown = Assertions.assertThrows(IllegalStateException.class, () -> {
+            new ZookeeperServiceDiscovery(applicationModel, registryUrl);
+        });
+
+        Assertions.assertSame(startFailure, thrown.getCause());
+        verify(mockCuratorFramework).close();
+    }
+
+    @Test
+    void testStartFailureSuppressesCloseFailure() throws Exception {
+        IllegalStateException startFailure = new IllegalStateException("start failed");
+        IllegalStateException closeFailure = new IllegalStateException("close failed");
+        doThrow(startFailure).when(mockServiceDiscovery).start();
+        doThrow(closeFailure).doNothing().when(mockCuratorFramework).close();
+        ApplicationModel applicationModel = ApplicationModel.defaultModel();
+
+        IllegalStateException thrown = Assertions.assertThrows(IllegalStateException.class, () -> {
+            new ZookeeperServiceDiscovery(applicationModel, registryUrl);
+        });
+
+        Assertions.assertSame(startFailure, thrown.getCause());
+        Assertions.assertArrayEquals(
+                new Throwable[] {closeFailure}, thrown.getCause().getSuppressed());
+        verify(mockCuratorFramework).close();
     }
 
     @AfterAll

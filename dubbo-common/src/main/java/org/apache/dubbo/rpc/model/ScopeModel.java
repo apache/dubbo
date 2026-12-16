@@ -37,6 +37,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.Lock;
 
 import static org.apache.dubbo.common.constants.LoggerCodeConstants.CONFIG_UNABLE_DESTROY_MODEL;
+import static org.apache.dubbo.common.utils.ExceptionUtils.appendFailure;
 
 @SuppressWarnings({"unchecked", "rawtypes"})
 public abstract class ScopeModel implements ExtensionAccessor {
@@ -119,20 +120,37 @@ public abstract class ScopeModel implements ExtensionAccessor {
         try {
             lock.lock();
             if (destroyed.compareAndSet(false, true)) {
+                Throwable failure = null;
                 try {
                     onDestroy();
-                    HashSet<ClassLoader> copyOfClassLoaders = new HashSet<>(classLoaders);
-                    for (ClassLoader classLoader : copyOfClassLoaders) {
-                        removeClassLoader(classLoader);
-                    }
-                    if (beanFactory != null) {
-                        beanFactory.destroy();
-                    }
-                    if (extensionDirector != null) {
-                        extensionDirector.destroy();
-                    }
                 } catch (Throwable t) {
-                    LOGGER.error(CONFIG_UNABLE_DESTROY_MODEL, "", "", "Error happened when destroying ScopeModel.", t);
+                    failure = t;
+                }
+                HashSet<ClassLoader> copyOfClassLoaders = new HashSet<>(classLoaders);
+                for (ClassLoader classLoader : copyOfClassLoaders) {
+                    try {
+                        removeClassLoader(classLoader);
+                    } catch (Throwable t) {
+                        failure = appendFailure(failure, t);
+                    }
+                }
+                if (beanFactory != null) {
+                    try {
+                        beanFactory.destroy();
+                    } catch (Throwable t) {
+                        failure = appendFailure(failure, t);
+                    }
+                }
+                if (extensionDirector != null) {
+                    try {
+                        extensionDirector.destroy();
+                    } catch (Throwable t) {
+                        failure = appendFailure(failure, t);
+                    }
+                }
+                if (failure != null) {
+                    LOGGER.error(
+                            CONFIG_UNABLE_DESTROY_MODEL, "", "", "Error happened when destroying ScopeModel.", failure);
                 }
             }
         } finally {

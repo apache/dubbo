@@ -34,6 +34,8 @@ import java.util.HashMap;
 import java.util.Set;
 import java.util.concurrent.locks.Lock;
 
+import static org.apache.dubbo.common.utils.ExceptionUtils.appendFailure;
+
 /**
  * Model of a service module
  */
@@ -166,16 +168,6 @@ public class ModuleModel extends ScopeModel {
                 throw new RuntimeException(failure);
             }
         }
-    }
-
-    private static Throwable appendFailure(Throwable failure, Throwable t) {
-        if (failure == null) {
-            return t;
-        }
-        if (failure != t) {
-            failure.addSuppressed(t);
-        }
-        return failure;
     }
 
     public ApplicationModel getApplicationModel() {

@@ -1858,6 +1858,79 @@ class XdsServiceDiscoveryTest {
         }
     }
 
+    @Test
+    void doDestroyRestoresInterruptFlagWhenAwaitTerminationIsInterrupted() throws Exception {
+        FrameworkModel framework = new FrameworkModel();
+        ApplicationModel application = framework.newApplication();
+        application.getApplicationConfigManager().setApplication(new ApplicationConfig("xds-destroy-interrupt"));
+        try (Ads ads = new Ads()) {
+            XdsServiceDiscovery discovery = new XdsServiceDiscovery(
+                    application, ads.registry(application), (endpoint, metadataEndpoint, options) -> metadata("First"));
+            InterruptedException interrupted = new InterruptedException("interrupted");
+            ScheduledThreadPoolExecutor interruptingState = new ScheduledThreadPoolExecutor(1) {
+                @Override
+                public boolean awaitTermination(long timeout, TimeUnit unit) throws InterruptedException {
+                    throw interrupted;
+                }
+            };
+            ScheduledThreadPoolExecutor originalState = (ScheduledThreadPoolExecutor) field(discovery, "state");
+            Field stateField = XdsServiceDiscovery.class.getDeclaredField("state");
+            stateField.setAccessible(true);
+            stateField.set(discovery, interruptingState);
+            try {
+                InterruptedException thrown = assertThrows(InterruptedException.class, discovery::destroy);
+
+                assertSame(interrupted, thrown);
+                assertTrue(Thread.currentThread().isInterrupted());
+            } finally {
+                Thread.interrupted();
+                originalState.shutdownNow();
+            }
+        } finally {
+            framework.destroy();
+        }
+    }
+
+    @Test
+    void doDestroyKeepsInterruptWhenEarlierFailurePresent() throws Exception {
+        FrameworkModel framework = new FrameworkModel();
+        ApplicationModel application = framework.newApplication();
+        application.getApplicationConfigManager().setApplication(new ApplicationConfig("xds-destroy-interrupt-mixed"));
+        try (Ads ads = new Ads()) {
+            XdsServiceDiscovery discovery = new XdsServiceDiscovery(
+                    application, ads.registry(application), (endpoint, metadataEndpoint, options) -> metadata("First"));
+            IllegalStateException earlierFailure = new IllegalStateException("shutdown failed");
+            InterruptedException interrupted = new InterruptedException("interrupted");
+            ScheduledThreadPoolExecutor interruptingState = new ScheduledThreadPoolExecutor(1) {
+                @Override
+                public List<Runnable> shutdownNow() {
+                    throw earlierFailure;
+                }
+
+                @Override
+                public boolean awaitTermination(long timeout, TimeUnit unit) throws InterruptedException {
+                    throw interrupted;
+                }
+            };
+            ScheduledThreadPoolExecutor originalState = (ScheduledThreadPoolExecutor) field(discovery, "state");
+            Field stateField = XdsServiceDiscovery.class.getDeclaredField("state");
+            stateField.setAccessible(true);
+            stateField.set(discovery, interruptingState);
+            try {
+                IllegalStateException thrown = assertThrows(IllegalStateException.class, discovery::destroy);
+
+                assertSame(earlierFailure, thrown);
+                assertArrayEquals(new Throwable[] {interrupted}, thrown.getSuppressed());
+                assertTrue(Thread.currentThread().isInterrupted());
+            } finally {
+                Thread.interrupted();
+                originalState.shutdownNow();
+            }
+        } finally {
+            framework.destroy();
+        }
+    }
+
     private static void awaitIgnoringInterrupts(CountDownLatch latch) {
         while (true) {
             try {

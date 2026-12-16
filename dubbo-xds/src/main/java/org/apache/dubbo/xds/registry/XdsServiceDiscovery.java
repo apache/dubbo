@@ -76,6 +76,7 @@ import io.grpc.xds.shaded.io.envoyproxy.envoy.config.endpoint.v3.LocalityLbEndpo
 import static org.apache.dubbo.common.constants.CommonConstants.REGISTRY_LOCAL_FILE_CACHE_ENABLED;
 import static org.apache.dubbo.common.constants.RegistryConstants.PROVIDED_BY;
 import static org.apache.dubbo.common.constants.RegistryConstants.PROVIDER_PORT;
+import static org.apache.dubbo.common.utils.ExceptionUtils.appendFailure;
 
 /** Workload addresses come from xDS. Managed revision hints only optimize metadata retrieval. */
 public final class XdsServiceDiscovery extends AbstractServiceDiscovery {
@@ -1024,6 +1025,9 @@ public final class XdsServiceDiscovery extends AbstractServiceDiscovery {
         graphHandoffs.clear();
         try {
             state.awaitTermination(5, TimeUnit.SECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            failure = appendFailure(failure, e);
         } catch (Throwable t) {
             failure = appendFailure(failure, t);
         }
@@ -1071,16 +1075,6 @@ public final class XdsServiceDiscovery extends AbstractServiceDiscovery {
             }
             throw (Error) failure;
         }
-    }
-
-    private static Throwable appendFailure(Throwable failure, Throwable t) {
-        if (failure == null) {
-            return t;
-        }
-        if (failure != t) {
-            failure.addSuppressed(t);
-        }
-        return failure;
     }
 
     @Override
