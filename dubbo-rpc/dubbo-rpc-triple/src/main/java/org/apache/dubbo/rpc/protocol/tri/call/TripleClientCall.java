@@ -30,6 +30,7 @@ import org.apache.dubbo.rpc.model.FrameworkModel;
 import org.apache.dubbo.rpc.model.MethodDescriptor;
 import org.apache.dubbo.rpc.protocol.tri.RequestMetadata;
 import org.apache.dubbo.rpc.protocol.tri.TripleContentType;
+import org.apache.dubbo.rpc.protocol.tri.UnaryRetryState;
 import org.apache.dubbo.rpc.protocol.tri.compressor.Compressor;
 import org.apache.dubbo.rpc.protocol.tri.stream.ClientStream;
 import org.apache.dubbo.rpc.protocol.tri.stream.ClientStreamFactory;
@@ -352,95 +353,126 @@ public class TripleClientCall implements ClientCall, ClientStream.Listener {
         } else if (canceled) {
             throw new IllegalStateException("Call already canceled");
         }
-        boolean encoded = false;
-        SerializedRequest.ByteCopy requestCopy = null;
-        boolean copyHandedOff = false;
+        final Payload payload;
         try {
-            byte[] retained = requestMetadata.retryAttempt == null
-                    ? null
-                    : requestMetadata.retryAttempt.getState().getRequest();
-            if (retained == null && message instanceof SerializedRequest)
-                requestCopy = ((SerializedRequest) message).copyForSend();
-            byte[] data = retained != null ? retained : requestCopy != null ? requestCopy.bytes : null;
-            final InputStream raw;
-            final int size;
-            if (data != null) {
-                raw = new UnsafeByteArrayInputStream(data);
-                size = data.length;
-            } else {
-                UnsafeByteArrayOutputStream packed = new UnsafeByteArrayOutputStream();
-                requestMetadata.packableMethod.packRequest(message, packed);
-                size = packed.size();
-                if (requestMetadata.retryAttempt != null) {
-                    // A retry replays the request, so it needs bytes that outlive this send.
-                    data = packed.toByteArray();
-                    raw = new UnsafeByteArrayInputStream(data);
-                } else {
-                    raw = packed.toInputStream();
-                }
-            }
-            if (requestMetadata.contentType.isHttp() && size > requestMetadata.maxBodySize) {
-                throw TriRpcStatus.fromCode(TriRpcStatus.Code.RESOURCE_EXHAUSTED)
-                        .withDescription("Triple HTTP request too large")
-                        .asException();
-            }
-            if (!headerSent) {
-                headerSent = true;
-                stream.sendHeader(requestMetadata.toHeaders());
-            }
-            if (retained == null && requestMetadata.retryAttempt != null) {
-                requestMetadata.retryAttempt.getState().remember(data);
-            }
-            diagnostic(
-                    "codec.client.encode",
-                    "success",
-                    "",
-                    RpcDiagnostics.fields("protocol", "tri", "messageLength", size));
-            // compression runs inside sendMessage and throws, so a failure there is an encode failure
-            final Future<?> written = stream.sendMessage(raw, size, requestMetadata.compressor);
-            encoded = true;
-            final SerializedRequest.ByteCopy writeCopy = requestCopy;
-            written.addListener(f -> {
-                if (writeCopy != null) writeCopy.close();
-                diagnostic(
-                        "transport.write",
-                        f.isSuccess() ? "success" : "failure",
-                        f.isSuccess() ? "" : "NETWORK",
-                        RpcDiagnostics.fields());
-                if (!f.isSuccess()) {
-                    cancelByLocal(f.cause());
-                }
-            });
-            copyHandedOff = true;
+            payload = encode(message);
         } catch (Throwable t) {
-            diagnostic(
-                    encoded ? "transport.write" : "codec.client.encode",
-                    "failure",
-                    encoded ? "NETWORK" : "SERIALIZATION",
-                    RpcDiagnostics.fields(
-                            "protocol", "tri", "exceptionType", t.getClass().getName()));
-            LOGGER.error(
-                    PROTOCOL_FAILED_SERIALIZE_TRIPLE,
-                    "",
-                    "",
-                    String.format(
-                            "Serialize triple request failed, service=%s method=%s",
-                            requestMetadata.service, requestMetadata.method.getMethodName()),
-                    t);
-            cancelByLocal(t);
-            TriRpcStatus failure = TriRpcStatus.getStatus(t);
-            onComplete(
-                    failure.code == TriRpcStatus.Code.RESOURCE_EXHAUSTED
-                            ? failure
-                            : TriRpcStatus.INTERNAL
-                                    .withDescription("Serialize request failed")
-                                    .withCause(t),
-                    null,
-                    null,
-                    false);
-        } finally {
-            if (!copyHandedOff && requestCopy != null) requestCopy.close();
+            onEncodeFailure(t);
+            return;
         }
+        try {
+            send(payload);
+        } catch (Throwable t) {
+            payload.release();
+            onEncodeFailure(t);
+        }
+    }
+
+    /** The request bytes of one send, and what to free once they are written. */
+    private static final class Payload {
+        final InputStream stream;
+        final int size;
+        /** Bytes a retry must keep, or null when there is nothing new to keep. */
+        final byte[] toRemember;
+        /** Reserved copy of a pre-encoded request, or null. */
+        final SerializedRequest.ByteCopy copy;
+
+        private Payload(InputStream stream, int size, byte[] toRemember, SerializedRequest.ByteCopy copy) {
+            this.stream = stream;
+            this.size = size;
+            this.toRemember = toRemember;
+            this.copy = copy;
+        }
+
+        static Payload of(byte[] bytes, byte[] toRemember, SerializedRequest.ByteCopy copy) {
+            return new Payload(new UnsafeByteArrayInputStream(bytes), bytes.length, toRemember, copy);
+        }
+
+        void release() {
+            if (copy != null) copy.close();
+        }
+    }
+
+    private Payload encode(Object message) throws Exception {
+        UnaryRetryState.Attempt retry = requestMetadata.retryAttempt;
+        byte[] retained = retry == null ? null : retry.getState().getRequest();
+        if (retained != null) {
+            return Payload.of(retained, null, null); // a replay: already remembered
+        }
+        if (message instanceof SerializedRequest) {
+            SerializedRequest.ByteCopy copy = ((SerializedRequest) message).copyForSend();
+            return Payload.of(copy.bytes, retry == null ? null : copy.bytes, copy);
+        }
+        UnsafeByteArrayOutputStream packed = new UnsafeByteArrayOutputStream();
+        requestMetadata.packableMethod.packRequest(message, packed);
+        if (retry == null) {
+            return new Payload(packed.toInputStream(), packed.size(), null, null);
+        }
+        byte[] bytes = packed.toByteArray(); // a retry replays the request, so it needs bytes that outlive this send
+        return Payload.of(bytes, bytes, null);
+    }
+
+    private void send(Payload payload) throws Exception {
+        if (requestMetadata.contentType.isHttp() && payload.size > requestMetadata.maxBodySize) {
+            throw TriRpcStatus.fromCode(TriRpcStatus.Code.RESOURCE_EXHAUSTED)
+                    .withDescription("Triple HTTP request too large")
+                    .asException();
+        }
+        if (!headerSent) {
+            headerSent = true;
+            stream.sendHeader(requestMetadata.toHeaders());
+        }
+        if (payload.toRemember != null) {
+            requestMetadata.retryAttempt.getState().remember(payload.toRemember);
+        }
+        diagnostic(
+                "codec.client.encode",
+                "success",
+                "",
+                RpcDiagnostics.fields("protocol", "tri", "messageLength", payload.size));
+        // The stream compresses the payload and throws if it cannot, so a throw here is an encode failure.
+        stream.sendMessage(payload.stream, payload.size, requestMetadata.compressor)
+                .addListener(f -> onWritten(f, payload));
+    }
+
+    private void onWritten(Future<?> written, Payload payload) {
+        payload.release();
+        diagnostic(
+                "transport.write",
+                written.isSuccess() ? "success" : "failure",
+                written.isSuccess() ? "" : "NETWORK",
+                RpcDiagnostics.fields());
+        if (!written.isSuccess()) {
+            cancelByLocal(written.cause());
+        }
+    }
+
+    private void onEncodeFailure(Throwable t) {
+        diagnostic(
+                "codec.client.encode",
+                "failure",
+                "SERIALIZATION",
+                RpcDiagnostics.fields(
+                        "protocol", "tri", "exceptionType", t.getClass().getName()));
+        LOGGER.error(
+                PROTOCOL_FAILED_SERIALIZE_TRIPLE,
+                "",
+                "",
+                String.format(
+                        "Serialize triple request failed, service=%s method=%s",
+                        requestMetadata.service, requestMetadata.method.getMethodName()),
+                t);
+        cancelByLocal(t);
+        TriRpcStatus failure = TriRpcStatus.getStatus(t);
+        onComplete(
+                failure.code == TriRpcStatus.Code.RESOURCE_EXHAUSTED
+                        ? failure
+                        : TriRpcStatus.INTERNAL
+                                .withDescription("Serialize request failed")
+                                .withCause(t),
+                null,
+                null,
+                false);
     }
     // stream listener end
 

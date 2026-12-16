@@ -48,46 +48,67 @@ public final class MessageFramer {
 
     public static final int HEADER_LENGTH = 5;
 
-    private static final int LENGTH_FIELD_OFFSET = 1;
+    private static final int LENGTH_OFFSET = 1;
 
     private MessageFramer() {}
 
     /**
-     * @param alloc      allocator of the channel that will write the frame
-     * @param message    raw (uncompressed) message, consumed and closed by this method
-     * @param size       exact size of the raw message in bytes
-     * @param compressor compressor to apply
-     * @param grpcFrame  {@code true} to prepend the gRPC frame header, {@code false} for a plain HTTP body
+     * Build a gRPC frame: compressed flag, payload length, payload.
+     *
+     * @param message raw (uncompressed) message, read to its end and not closed
+     * @param size    exact size of the raw message in bytes
      * @return a buffer owned by the caller
      */
-    public static ByteBuf frame(
-            ByteBufAllocator alloc, InputStream message, int size, Compressor compressor, boolean grpcFrame)
+    public static ByteBuf grpcFrame(ByteBufAllocator alloc, InputStream message, int size, Compressor compressor)
             throws IOException {
-        boolean identity = Identity.MESSAGE_ENCODING.equals(compressor.getMessageEncoding());
-        try (InputStream in = message) {
-            // Identity output has a known size. A compressed size is not known up front, so the buffer grows.
-            ByteBuf buf = identity ? alloc.buffer((grpcFrame ? HEADER_LENGTH : 0) + size) : alloc.buffer();
-            try {
-                if (grpcFrame) {
-                    buf.writeByte(identity ? 0 : 1);
-                    // placeholder, patched once the compressed size is known
-                    buf.writeInt(0);
-                }
-                // An empty message stays an empty payload: compressors would add a header and trailer.
-                if (size > 0) {
-                    try (ByteBufOutputStream bbos = new ByteBufOutputStream(buf);
-                            OutputStream out = compressor.decorate(bbos)) {
-                        StreamUtils.copy(in, out);
-                    }
-                }
-                if (grpcFrame) {
-                    buf.setInt(LENGTH_FIELD_OFFSET, buf.writerIndex() - HEADER_LENGTH);
-                }
-                return buf;
-            } catch (Throwable t) {
-                buf.release();
-                throw t;
-            }
+        boolean compressed = isCompressing(compressor);
+        ByteBuf buf = allocate(alloc, HEADER_LENGTH, size, compressed);
+        try {
+            buf.writeByte(compressed ? 1 : 0);
+            buf.writeInt(0); // the length is known only after compression
+            writePayload(buf, message, size, compressor);
+            buf.setInt(LENGTH_OFFSET, buf.readableBytes() - HEADER_LENGTH);
+            return buf;
+        } catch (Throwable t) {
+            buf.release();
+            throw t;
+        }
+    }
+
+    /**
+     * Build a plain HTTP body: the payload without a frame header.
+     *
+     * @see #grpcFrame
+     */
+    public static ByteBuf httpBody(ByteBufAllocator alloc, InputStream message, int size, Compressor compressor)
+            throws IOException {
+        ByteBuf buf = allocate(alloc, 0, size, isCompressing(compressor));
+        try {
+            writePayload(buf, message, size, compressor);
+            return buf;
+        } catch (Throwable t) {
+            buf.release();
+            throw t;
+        }
+    }
+
+    private static boolean isCompressing(Compressor compressor) {
+        return !Identity.MESSAGE_ENCODING.equals(compressor.getMessageEncoding());
+    }
+
+    /** Identity output has a known size. A compressed size is not known up front, so that buffer grows. */
+    private static ByteBuf allocate(ByteBufAllocator alloc, int headerLength, int size, boolean compressed) {
+        return compressed ? alloc.buffer() : alloc.buffer(headerLength + size);
+    }
+
+    private static void writePayload(ByteBuf buf, InputStream message, int size, Compressor compressor)
+            throws IOException {
+        if (size == 0) {
+            return; // an empty message stays empty: compressors would add a header and trailer
+        }
+        try (ByteBufOutputStream bbos = new ByteBufOutputStream(buf);
+                OutputStream out = compressor.decorate(bbos)) {
+            StreamUtils.copy(message, out);
         }
     }
 }

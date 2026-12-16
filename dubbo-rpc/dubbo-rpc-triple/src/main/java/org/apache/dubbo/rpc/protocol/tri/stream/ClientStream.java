@@ -89,7 +89,7 @@ public interface ClientStream extends Stream {
      * {@code compressor} straight into the outbound buffer, so no compressed copy of the payload is
      * materialized and no compression runs on the event loop.
      *
-     * @param message     raw (uncompressed) message stream, closed by this call
+     * @param message     raw (uncompressed) message stream, read to its end
      * @param messageSize exact size of the raw message in bytes
      * @param compressor  compressor to apply to the message
      * @return future to callback when send message is done

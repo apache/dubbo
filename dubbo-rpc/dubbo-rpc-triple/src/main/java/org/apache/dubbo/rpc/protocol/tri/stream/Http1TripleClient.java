@@ -159,15 +159,13 @@ public final class Http1TripleClient implements AutoCloseable {
         @Override
         public Future<?> sendMessage(InputStream message, int messageSize, Compressor compressor) {
             ByteArrayOutputStream body = new ByteArrayOutputStream(Math.max(messageSize, 32));
-            try (InputStream in = message) {
-                // An empty message stays an empty body: compressors would add a header and trailer.
-                if (messageSize > 0) {
-                    try (OutputStream out = compressor.decorate(body)) {
-                        StreamUtils.copy(in, out);
-                    }
+            // An empty message stays an empty body: compressors would add a header and trailer.
+            if (messageSize > 0) {
+                try (OutputStream out = compressor.decorate(body)) {
+                    StreamUtils.copy(message, out);
+                } catch (IOException e) {
+                    throw new UncheckedIOException("Failed to compress message", e);
                 }
-            } catch (IOException e) {
-                throw new UncheckedIOException("Failed to compress message", e);
             }
             payload = body.toByteArray();
             return ImmediateEventExecutor.INSTANCE.newSucceededFuture(null);

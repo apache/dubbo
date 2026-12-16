@@ -39,7 +39,6 @@ import org.junit.jupiter.api.Test;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
-import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
@@ -63,8 +62,8 @@ class MessageFramerTest {
 
     @Test
     void identityFrameHasZeroFlagAndPayloadLength() throws IOException {
-        ByteBuf buf = MessageFramer.frame(
-                ALLOC, new UnsafeByteArrayInputStream(PAYLOAD), PAYLOAD.length, Identity.IDENTITY, true);
+        ByteBuf buf = MessageFramer.grpcFrame(
+                ALLOC, new UnsafeByteArrayInputStream(PAYLOAD), PAYLOAD.length, Identity.IDENTITY);
         assertEquals(0, buf.readByte());
         assertEquals(PAYLOAD.length, buf.readInt());
         assertArrayEquals(PAYLOAD, bytes(buf));
@@ -72,7 +71,7 @@ class MessageFramerTest {
 
     @Test
     void gzipFrameLengthIsTheCompressedLength() throws IOException {
-        ByteBuf buf = MessageFramer.frame(ALLOC, new ByteArrayInputStream(PAYLOAD), PAYLOAD.length, new Gzip(), true);
+        ByteBuf buf = MessageFramer.grpcFrame(ALLOC, new ByteArrayInputStream(PAYLOAD), PAYLOAD.length, new Gzip());
         assertEquals(1, buf.readByte());
         int length = buf.readInt();
         assertEquals(length, buf.readableBytes());
@@ -83,7 +82,7 @@ class MessageFramerTest {
 
     @Test
     void snappyFrameKeepsTheBlockFormatThePeerDecompressorExpects() throws IOException {
-        ByteBuf buf = MessageFramer.frame(ALLOC, new ByteArrayInputStream(PAYLOAD), PAYLOAD.length, new Snappy(), true);
+        ByteBuf buf = MessageFramer.grpcFrame(ALLOC, new ByteArrayInputStream(PAYLOAD), PAYLOAD.length, new Snappy());
         assertEquals(1, buf.readByte());
         int length = buf.readInt();
         assertEquals(length, buf.readableBytes());
@@ -92,7 +91,7 @@ class MessageFramerTest {
 
     @Test
     void emptyIdentityMessageIsAHeaderOnly() throws IOException {
-        ByteBuf buf = MessageFramer.frame(ALLOC, new ByteArrayInputStream(new byte[0]), 0, Identity.IDENTITY, true);
+        ByteBuf buf = MessageFramer.grpcFrame(ALLOC, new ByteArrayInputStream(new byte[0]), 0, Identity.IDENTITY);
         assertEquals(MessageFramer.HEADER_LENGTH, buf.readableBytes());
         assertEquals(0, buf.getByte(0));
         assertEquals(0, buf.getInt(1));
@@ -101,21 +100,16 @@ class MessageFramerTest {
     @Test
     void httpBodyHasNoFrameHeader() throws IOException {
         ByteBuf buf =
-                MessageFramer.frame(ALLOC, new ByteArrayInputStream(PAYLOAD), PAYLOAD.length, Identity.IDENTITY, false);
+                MessageFramer.httpBody(ALLOC, new ByteArrayInputStream(PAYLOAD), PAYLOAD.length, Identity.IDENTITY);
         assertArrayEquals(PAYLOAD, bytes(buf));
     }
 
     @Test
-    void sourceStreamIsClosed() throws IOException {
-        boolean[] closed = new boolean[1];
-        InputStream source = new ByteArrayInputStream(PAYLOAD) {
-            @Override
-            public void close() {
-                closed[0] = true;
-            }
-        };
-        MessageFramer.frame(ALLOC, source, PAYLOAD.length, Identity.IDENTITY, true);
-        assertTrue(closed[0]);
+    void compressedHttpBodyIsTheBareCompressedPayload() throws IOException {
+        ByteBuf buf = MessageFramer.httpBody(ALLOC, new ByteArrayInputStream(PAYLOAD), PAYLOAD.length, new Gzip());
+        try (InputStream in = new GZIPInputStream(new ByteArrayInputStream(bytes(buf)))) {
+            assertArrayEquals(PAYLOAD, StreamUtils.readBytes(in));
+        }
     }
 
     @Test
@@ -142,7 +136,7 @@ class MessageFramerTest {
         };
         assertThrows(
                 IOException.class,
-                () -> MessageFramer.frame(alloc, new ByteArrayInputStream(PAYLOAD), PAYLOAD.length, failing, true));
+                () -> MessageFramer.grpcFrame(alloc, new ByteArrayInputStream(PAYLOAD), PAYLOAD.length, failing));
         assertEquals(0, held.refCnt());
     }
 
@@ -150,27 +144,10 @@ class MessageFramerTest {
     void emptyCompressedMessageStaysAnEmptyPayload() throws IOException {
         // peers decoded this as a zero-length compressed frame before; a gzip header would change the bytes
         for (Compressor compressor : new Compressor[] {new Gzip(), new Snappy()}) {
-            ByteBuf buf = MessageFramer.frame(ALLOC, new ByteArrayInputStream(new byte[0]), 0, compressor, true);
+            ByteBuf buf = MessageFramer.grpcFrame(ALLOC, new ByteArrayInputStream(new byte[0]), 0, compressor);
             assertEquals(MessageFramer.HEADER_LENGTH, buf.readableBytes());
             assertEquals(1, buf.getByte(0));
             assertEquals(0, buf.getInt(1));
         }
-    }
-
-    @Test
-    void sourceStreamIsClosedWhenTheAllocatorFails() {
-        boolean[] closed = new boolean[1];
-        InputStream source = new ByteArrayInputStream(PAYLOAD) {
-            @Override
-            public void close() {
-                closed[0] = true;
-            }
-        };
-        ByteBufAllocator alloc = mock(ByteBufAllocator.class);
-        when(alloc.buffer(anyInt())).thenThrow(new OutOfMemoryError("test"));
-        assertThrows(
-                OutOfMemoryError.class,
-                () -> MessageFramer.frame(alloc, source, PAYLOAD.length, Identity.IDENTITY, true));
-        assertTrue(closed[0]);
     }
 }

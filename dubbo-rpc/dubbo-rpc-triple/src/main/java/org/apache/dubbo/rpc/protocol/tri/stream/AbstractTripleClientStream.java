@@ -258,14 +258,15 @@ public abstract class AbstractTripleClientStream extends AbstractStream implemen
     public ChannelFuture sendMessage(InputStream message, int messageSize, Compressor compressor) {
         ChannelFuture checkResult = preCheck();
         if (!checkResult.isSuccess()) {
-            closeQuietly(message);
             return checkResult;
         }
 
         // Frame and compress on the calling thread, like grpc-java. The event loop only writes the finished buffer.
         final ByteBuf frame;
         try {
-            frame = MessageFramer.frame(parent.alloc(), message, messageSize, compressor, !isHttp());
+            frame = isHttp()
+                    ? MessageFramer.httpBody(parent.alloc(), message, messageSize, compressor)
+                    : MessageFramer.grpcFrame(parent.alloc(), message, messageSize, compressor);
         } catch (IOException e) {
             throw new UncheckedIOException("Failed to frame message", e);
         }
@@ -293,14 +294,6 @@ public abstract class AbstractTripleClientStream extends AbstractStream implemen
                 onSentBytes(wireSize);
             }
         });
-    }
-
-    private static void closeQuietly(InputStream stream) {
-        try {
-            stream.close();
-        } catch (IOException ignored) {
-            // nothing to recover from
-        }
     }
 
     /**
