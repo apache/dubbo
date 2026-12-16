@@ -29,6 +29,7 @@ import java.io.OutputStream;
 
 import com.google.protobuf.Message;
 import io.netty.buffer.ByteBuf;
+import io.netty.buffer.ByteBufOutputStream;
 
 /** The ways a request message reaches a frame. {@link DirectPackPayload} writes the object into the frame. */
 public final class MessagePayloads {
@@ -42,7 +43,9 @@ public final class MessagePayloads {
      * <ul>
      *   <li>a {@link DirectPack} of the built-in reflection codec: serialize into the frame</li>
      *   <li>a protobuf message of a generated stub: serialize into the frame</li>
-     *   <li>anything else, including every custom {@link PackableMethod}: the packed array</li>
+     *   <li>a {@link PackableMethod} that packs into a stream and leaves {@link PackableMethod#packRequest(Object)}
+     *       alone: stream into the frame</li>
+     *   <li>anything else: the packed array</li>
      * </ul>
      */
     public static MessagePayload of(PackableMethod method, Object message) throws Exception {
@@ -54,6 +57,9 @@ public final class MessagePayloads {
         }
         if (isGeneratedProtobuf(method, message)) {
             return new DirectPackPayload(SINGLE_MESSAGE, message);
+        }
+        if (packsToStream(method)) {
+            return new StreamPayload(method, message);
         }
         return bytes(method.packRequest(message));
     }
@@ -79,15 +85,49 @@ public final class MessagePayloads {
         return pack != null && DEFAULT_STREAM_PACK.get(pack.getClass());
     }
 
+    /**
+     * Whether the method writes its request into a stream and has no array packing of its own. A method that
+     * overrides {@code packRequest(Object)} chose how its array is made, so it keeps that path.
+     */
+    private static boolean packsToStream(PackableMethod method) {
+        Class<?> type = method.getClass();
+        if (!LEAVES_ARRAY_PACKING.get(type)) {
+            return false;
+        }
+        if (OVERRIDES_STREAM_PACKING.get(type)) {
+            return true;
+        }
+        Pack pack = method.getRequestPack();
+        return pack != null && !DEFAULT_STREAM_PACK.get(pack.getClass());
+    }
+
+    private static boolean declaredBy(Class<?> type, Class<?> owner, String name, Class<?>... parameters) {
+        try {
+            return type.getMethod(name, parameters).getDeclaringClass() == owner;
+        } catch (NoSuchMethodException e) {
+            return false;
+        }
+    }
+
+    private static final ClassValue<Boolean> LEAVES_ARRAY_PACKING = new ClassValue<Boolean>() {
+        @Override
+        protected Boolean computeValue(Class<?> type) {
+            return declaredBy(type, PackableMethod.class, "packRequest", Object.class);
+        }
+    };
+
+    private static final ClassValue<Boolean> OVERRIDES_STREAM_PACKING = new ClassValue<Boolean>() {
+        @Override
+        protected Boolean computeValue(Class<?> type) {
+            return !declaredBy(type, PackableMethod.class, "packRequest", Object.class, OutputStream.class);
+        }
+    };
+
     // Whether a Pack class leaves Pack#pack(Object, OutputStream) alone. Reflection is costly, so once per class.
     private static final ClassValue<Boolean> DEFAULT_STREAM_PACK = new ClassValue<Boolean>() {
         @Override
         protected Boolean computeValue(Class<?> type) {
-            try {
-                return type.getMethod("pack", Object.class, OutputStream.class).getDeclaringClass() == Pack.class;
-            } catch (NoSuchMethodException e) {
-                return false;
-            }
+            return declaredBy(type, Pack.class, "pack", Object.class, OutputStream.class);
         }
     };
 
@@ -111,6 +151,31 @@ public final class MessagePayloads {
         @Override
         public void writeTo(OutputStream out) throws IOException {
             out.write(bytes);
+        }
+    }
+
+    private static final class StreamPayload implements MessagePayload {
+        private final PackableMethod method;
+        private final Object message;
+
+        StreamPayload(PackableMethod method, Object message) {
+            this.method = method;
+            this.message = message;
+        }
+
+        @Override
+        public int sizeHint() {
+            return -1; // a stream codec does not know its size ahead
+        }
+
+        @Override
+        public void writeTo(ByteBuf out) throws Exception {
+            method.packRequest(message, new ByteBufOutputStream(out));
+        }
+
+        @Override
+        public void writeTo(OutputStream out) throws Exception {
+            method.packRequest(message, out);
         }
     }
 
