@@ -738,7 +738,11 @@ class XdsRetryTest {
                 } catch (ExecutionException | TimeoutException inspectionFailure) {
                     error.addSuppressed(inspectionFailure);
                 } finally {
-                    close();
+                    try {
+                        close();
+                    } catch (Exception cleanupFailure) {
+                        error.addSuppressed(cleanupFailure);
+                    }
                 }
                 throw new AssertionError(details.toString(), error);
             }
