@@ -19,6 +19,7 @@ package org.apache.dubbo.mcp.util;
 import org.apache.dubbo.mcp.JsonSchemaType;
 import org.apache.dubbo.mcp.McpConstant;
 
+import java.lang.reflect.Field;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
@@ -69,6 +70,70 @@ class TypeSchemaUtilsTest {
         TypeSchemaUtils.TypeSchemaInfo booleanSchema =
                 TypeSchemaUtils.resolveTypeSchema(boolean.class, boolean.class, "test boolean");
         assertEquals(JsonSchemaType.BOOLEAN_SCHEMA.getJsonSchemaType(), booleanSchema.getType());
+    }
+
+    static class ArrayParameters {
+        List<Integer>[] groups;
+        Map<String, TestEnum>[] options;
+        List<Long>[][] matrix;
+        List<List<LocalDate>[]> batches;
+        Map<String, List<Boolean>[]> flags;
+        List<byte[]>[] payloads;
+    }
+
+    private TypeSchemaUtils.TypeSchemaInfo resolveField(String name) throws NoSuchFieldException {
+        Field field = ArrayParameters.class.getDeclaredField(name);
+        return TypeSchemaUtils.resolveTypeSchema(field.getType(), field.getGenericType(), name);
+    }
+
+    @Test
+    void testGenericArrayCollectionItems() throws NoSuchFieldException {
+        TypeSchemaUtils.TypeSchemaInfo schema = resolveField("groups");
+        assertEquals("array", schema.getType());
+        assertEquals("array", schema.getItems().getType());
+        assertEquals("integer", schema.getItems().getItems().getType());
+    }
+
+    @Test
+    void testGenericArrayMapValues() throws NoSuchFieldException {
+        TypeSchemaUtils.TypeSchemaInfo values =
+                resolveField("options").getItems().getAdditionalProperties();
+        assertEquals("string", values.getType());
+        assertEquals(List.of("VALUE1", "VALUE2", "VALUE3"), values.getEnumValues());
+    }
+
+    @Test
+    void testMultidimensionalGenericArray() throws NoSuchFieldException {
+        TypeSchemaUtils.TypeSchemaInfo value =
+                resolveField("matrix").getItems().getItems().getItems();
+        assertEquals("integer", value.getType());
+        assertEquals("int64", value.getFormat());
+    }
+
+    @Test
+    void testGenericArrayAsCollectionItem() throws NoSuchFieldException {
+        assertEquals(
+                "date", resolveField("batches").getItems().getItems().getItems().getFormat());
+    }
+
+    @Test
+    void testGenericArrayAsMapValue() throws NoSuchFieldException {
+        assertEquals(
+                "boolean",
+                resolveField("flags")
+                        .getAdditionalProperties()
+                        .getItems()
+                        .getItems()
+                        .getType());
+    }
+
+    @Test
+    void testByteArrayInsideGenericArrayKeepsBinaryMapping() throws NoSuchFieldException {
+        TypeSchemaUtils.TypeSchemaInfo payload =
+                resolveField("payloads").getItems().getItems();
+        assertEquals("string", payload.getType());
+        assertEquals("byte", payload.getFormat());
+        assertNull(payload.getItems());
     }
 
     @Test
