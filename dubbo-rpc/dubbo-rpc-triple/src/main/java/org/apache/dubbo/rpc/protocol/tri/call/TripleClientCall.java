@@ -355,31 +355,15 @@ public class TripleClientCall implements ClientCall, ClientStream.Listener {
             throw new IllegalStateException("Call already canceled");
         }
         boolean encoded = false;
-        SerializedRequest.ByteCopy held = null; // what the payload borrows, freed once the frame is written
+        Outgoing outgoing = null; // freed once the frame is written
         ByteBuf pending = null; // the frame, until the stream owns it
         try {
-            UnaryRetryState.Attempt retry = requestMetadata.retryAttempt;
-            byte[] replay = retry == null ? null : retry.getState().getRequest();
-            byte[] toRemember = null;
-            MessagePayload payload;
-            if (replay != null) {
-                payload = MessagePayloads.bytes(replay);
-            } else if (message instanceof SerializedRequest && retry == null) {
-                held = ((SerializedRequest) message).reserveForSend();
-                payload = MessagePayloads.serialized((SerializedRequest) message);
-            } else if (message instanceof SerializedRequest) {
-                held = ((SerializedRequest) message).copyForSend();
-                toRemember = held.bytes;
-                payload = MessagePayloads.bytes(toRemember);
-            } else if (retry != null) {
-                // A retry replays the packed bytes, so they must exist: this request is not zero-copy.
-                toRemember = requestMetadata.packableMethod.packRequest(message);
-                payload = MessagePayloads.bytes(toRemember);
-            } else {
-                payload = MessagePayloads.of(requestMetadata.packableMethod, message);
-            }
+            outgoing = outgoing(message);
             MessageFramer.Framed framed = MessageFramer.frame(
-                    stream.allocator(), payload, requestMetadata.compressor, !requestMetadata.contentType.isHttp());
+                    stream.allocator(),
+                    outgoing.payload,
+                    requestMetadata.compressor,
+                    !requestMetadata.contentType.isHttp());
             pending = framed.buf();
             if (requestMetadata.contentType.isHttp() && framed.payloadSize() > requestMetadata.maxBodySize) {
                 throw TriRpcStatus.fromCode(TriRpcStatus.Code.RESOURCE_EXHAUSTED)
@@ -390,8 +374,8 @@ public class TripleClientCall implements ClientCall, ClientStream.Listener {
                 headerSent = true;
                 stream.sendHeader(requestMetadata.toHeaders());
             }
-            if (toRemember != null) {
-                retry.getState().remember(toRemember);
+            if (outgoing.toRemember != null) {
+                requestMetadata.retryAttempt.getState().remember(outgoing.toRemember);
             }
             diagnostic(
                     "codec.client.encode",
@@ -399,12 +383,11 @@ public class TripleClientCall implements ClientCall, ClientStream.Listener {
                     "",
                     RpcDiagnostics.fields("protocol", "tri", "messageLength", framed.payloadSize()));
             encoded = true;
-            final SerializedRequest.ByteCopy writeHold = held;
+            final Outgoing written = outgoing;
             final ByteBuf frame = pending;
             pending = null; // the stream releases the frame on every outcome
-            held = null;
             stream.sendMessage(frame).addListener(f -> {
-                if (writeHold != null) writeHold.close();
+                written.close();
                 diagnostic(
                         "transport.write",
                         f.isSuccess() ? "success" : "failure",
@@ -414,6 +397,7 @@ public class TripleClientCall implements ClientCall, ClientStream.Listener {
                     cancelByLocal(f.cause());
                 }
             });
+            outgoing = null; // the listener frees it now
         } catch (Throwable t) {
             diagnostic(
                     encoded ? "transport.write" : "codec.client.encode",
@@ -442,8 +426,49 @@ public class TripleClientCall implements ClientCall, ClientStream.Listener {
                     false);
         } finally {
             if (pending != null) pending.release();
+            if (outgoing != null) outgoing.close();
+        }
+    }
+
+    /** What one send writes, and what to remember or free around it. */
+    private static final class Outgoing {
+        final MessagePayload payload;
+        /** The packed bytes a retry must keep, or null. */
+        final byte[] toRemember;
+        /** What the payload borrows until the frame is written, or null. */
+        final SerializedRequest.ByteCopy held;
+
+        Outgoing(MessagePayload payload, byte[] toRemember, SerializedRequest.ByteCopy held) {
+            this.payload = payload;
+            this.toRemember = toRemember;
+            this.held = held;
+        }
+
+        void close() {
             if (held != null) held.close();
         }
+    }
+
+    private Outgoing outgoing(Object message) throws Exception {
+        UnaryRetryState.Attempt retry = requestMetadata.retryAttempt;
+        byte[] replay = retry == null ? null : retry.getState().getRequest();
+        if (replay != null) {
+            return new Outgoing(MessagePayloads.bytes(replay), null, null);
+        }
+        if (message instanceof SerializedRequest) {
+            SerializedRequest request = (SerializedRequest) message;
+            if (retry == null) {
+                return new Outgoing(MessagePayloads.serialized(request), null, request.reserveForSend());
+            }
+            SerializedRequest.ByteCopy copy = request.copyForSend();
+            return new Outgoing(MessagePayloads.bytes(copy.bytes), copy.bytes, copy);
+        }
+        if (retry != null) {
+            // A retry replays the packed bytes, so they must exist: this request is not zero-copy.
+            byte[] packed = requestMetadata.packableMethod.packRequest(message);
+            return new Outgoing(MessagePayloads.bytes(packed), packed, null);
+        }
+        return new Outgoing(MessagePayloads.of(requestMetadata.packableMethod, message), null, null);
     }
     // stream listener end
 

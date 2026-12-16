@@ -115,7 +115,6 @@ public final class MessageFramer {
     private static int writeCompressed(ByteBuf buf, MessagePayload payload, Compressor compressor) throws Exception {
         try (LazyCompressingStream out = new LazyCompressingStream(compressor, new ByteBufOutputStream(buf))) {
             payload.writeTo(out);
-            out.close();
             return out.written;
         }
     }
@@ -166,9 +165,7 @@ public final class MessageFramer {
         @Override
         public void close() throws IOException {
             if (compressing != null) {
-                OutputStream done = compressing;
-                compressing = null;
-                done.close();
+                compressing.close();
             }
         }
     }

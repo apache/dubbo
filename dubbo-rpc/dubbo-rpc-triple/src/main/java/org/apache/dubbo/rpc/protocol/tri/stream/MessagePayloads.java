@@ -142,11 +142,7 @@ public final class MessagePayloads {
 
         @Override
         public int sizeHint() {
-            try {
-                return pack.sizeHint(message);
-            } catch (Exception e) {
-                return -1; // a hint only: the write reports the real failure
-            }
+            return pack.sizeHint(message);
         }
 
         @Override

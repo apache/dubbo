@@ -31,7 +31,7 @@ public interface DirectPack extends Pack {
      *
      * @return the expected size, or a negative number when there is no estimate
      */
-    int sizeHint(Object obj) throws Exception;
+    int sizeHint(Object obj);
 
     /**
      * Append the packed bytes at the writer index of {@code out}. The same bytes as {@link #pack(Object)} returns.
