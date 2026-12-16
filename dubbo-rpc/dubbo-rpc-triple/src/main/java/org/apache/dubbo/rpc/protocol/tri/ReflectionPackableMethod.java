@@ -37,6 +37,7 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.lang.reflect.ParameterizedType;
 import java.lang.reflect.Type;
+import java.nio.charset.StandardCharsets;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Iterator;
@@ -44,6 +45,8 @@ import java.util.stream.Stream;
 
 import com.google.protobuf.CodedOutputStream;
 import com.google.protobuf.Message;
+import io.netty.buffer.ByteBuf;
+import io.netty.buffer.ByteBufOutputStream;
 
 import static org.apache.dubbo.common.constants.CommonConstants.$ECHO;
 import static org.apache.dubbo.common.utils.ProtobufUtils.isProtobufClass;
@@ -432,7 +435,19 @@ public class ReflectionPackableMethod implements PackableMethod {
         }
     }
 
-    private static class WrapRequestPack implements Pack {
+    private static class WrapRequestPack implements DirectPack {
+
+        // field 2 of TripleRequestWrapper, wire type 2
+        private static final int ARG_TAG = (2 << 3) | 2;
+        // field 3 of TripleRequestWrapper, wire type 2
+        private static final int ARG_TYPE_TAG = (3 << 3) | 2;
+        // A length-delimited field needs its length before its bytes, and the length of a serialized argument is
+        // known only after it is written. So the length gets a fixed 5 byte varint slot that is filled in later.
+        // Every protobuf parser reads a padded varint, and so does TripleCustomerProtocolWrapper.
+        private static final int LENGTH_SLOT = 5;
+
+        // size of the last request: the next one is expected to be about as big, so its buffer does not grow
+        private volatile int lastSize;
 
         private final String serialize;
         private final MultipleSerialization multipleSerialization;
@@ -459,6 +474,57 @@ public class ReflectionPackableMethod implements PackableMethod {
         @Override
         public byte[] pack(Object obj) throws IOException {
             return buildWrapper(obj).toByteArray();
+        }
+
+        @Override
+        public int sizeHint(Object obj) {
+            int last = lastSize;
+            return last == 0 ? -1 : last + (last >> 3);
+        }
+
+        @Override
+        public void packTo(Object obj, ByteBuf out) throws IOException {
+            Object[] arguments = singleArgument ? new Object[] {obj} : (Object[]) obj;
+            int start = out.writerIndex();
+            writeString(out, 1, serialize);
+            if (actualRequestTypes != null && actualRequestTypes.length > 0) {
+                ByteBufOutputStream argumentOut = new ByteBufOutputStream(out);
+                for (int i = 0; i < arguments.length; i++) {
+                    out.writeByte(ARG_TAG);
+                    int slot = out.writerIndex();
+                    out.writeZero(LENGTH_SLOT);
+                    multipleSerialization.serialize(url, serialize, actualRequestTypes[i], arguments[i], argumentOut);
+                    setPaddedVarint(out, slot, out.writerIndex() - slot - LENGTH_SLOT);
+                }
+            }
+            for (String type : argumentsType) {
+                writeString(out, 3, type);
+            }
+            lastSize = out.writerIndex() - start;
+        }
+
+        private static void writeString(ByteBuf out, int field, String value) {
+            byte[] bytes = value.getBytes(StandardCharsets.UTF_8);
+            out.writeByte((field << 3) | 2);
+            writeVarint(out, bytes.length);
+            out.writeBytes(bytes);
+        }
+
+        private static void writeVarint(ByteBuf out, int value) {
+            while ((value & ~0x7F) != 0) {
+                out.writeByte((value & 0x7F) | 0x80);
+                value >>>= 7;
+            }
+            out.writeByte(value);
+        }
+
+        /** Fill the slot with {@code value} as a varint of exactly {@link #LENGTH_SLOT} bytes. */
+        private static void setPaddedVarint(ByteBuf out, int index, int value) {
+            for (int i = 0; i < LENGTH_SLOT - 1; i++) {
+                out.setByte(index + i, (value & 0x7F) | 0x80);
+                value >>>= 7;
+            }
+            out.setByte(index + LENGTH_SLOT - 1, value);
         }
 
         @Override

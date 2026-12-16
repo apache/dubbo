@@ -18,11 +18,13 @@ package org.apache.dubbo.rpc.protocol.tri;
 
 import org.apache.dubbo.rpc.model.Pack;
 
+import java.io.IOException;
 import java.io.OutputStream;
 
 import com.google.protobuf.Message;
+import io.netty.buffer.ByteBuf;
 
-public class PbArrayPacker implements Pack {
+public class PbArrayPacker implements DirectPack {
 
     private static final Pack PB_PACK = o -> ((Message) o).toByteArray();
 
@@ -46,5 +48,19 @@ public class PbArrayPacker implements Pack {
             obj = ((Object[]) obj)[0];
         }
         ((Message) obj).writeTo(out);
+    }
+
+    @Override
+    public int sizeHint(Object obj) {
+        return message(obj).getSerializedSize();
+    }
+
+    @Override
+    public void packTo(Object obj, ByteBuf out) throws IOException {
+        ProtobufWriter.write(message(obj), out);
+    }
+
+    private Message message(Object obj) {
+        return (Message) (singleArgument ? obj : ((Object[]) obj)[0]);
     }
 }

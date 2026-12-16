@@ -28,10 +28,13 @@ import org.apache.dubbo.rpc.model.FrameworkModel;
 import org.apache.dubbo.rpc.model.MethodDescriptor;
 import org.apache.dubbo.rpc.protocol.tri.RequestMetadata;
 import org.apache.dubbo.rpc.protocol.tri.TripleContentType;
+import org.apache.dubbo.rpc.protocol.tri.UnaryRetryState;
 import org.apache.dubbo.rpc.protocol.tri.compressor.Compressor;
-import org.apache.dubbo.rpc.protocol.tri.compressor.Identity;
 import org.apache.dubbo.rpc.protocol.tri.stream.ClientStream;
 import org.apache.dubbo.rpc.protocol.tri.stream.ClientStreamFactory;
+import org.apache.dubbo.rpc.protocol.tri.stream.MessageFramer;
+import org.apache.dubbo.rpc.protocol.tri.stream.MessagePayload;
+import org.apache.dubbo.rpc.protocol.tri.stream.MessagePayloads;
 import org.apache.dubbo.rpc.protocol.tri.stream.StreamUtils;
 import org.apache.dubbo.rpc.protocol.tri.transport.TripleWriteQueue;
 
@@ -41,6 +44,7 @@ import java.util.concurrent.CancellationException;
 import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicBoolean;
 
+import io.netty.buffer.ByteBuf;
 import io.netty.handler.codec.http2.Http2Exception.StreamException;
 
 import static io.netty.handler.codec.http2.Http2Error.FLOW_CONTROL_ERROR;
@@ -350,20 +354,34 @@ public class TripleClientCall implements ClientCall, ClientStream.Listener {
         } else if (canceled) {
             throw new IllegalStateException("Call already canceled");
         }
-        final byte[] data;
         boolean encoded = false;
-        SerializedRequest.ByteCopy requestCopy = null;
-        boolean copyHandedOff = false;
+        SerializedRequest.ByteCopy held = null; // what the payload borrows, freed once the frame is written
+        ByteBuf pending = null; // the frame, until the stream owns it
         try {
-            byte[] retained = requestMetadata.retryAttempt == null
-                    ? null
-                    : requestMetadata.retryAttempt.getState().getRequest();
-            if (retained == null && message instanceof SerializedRequest)
-                requestCopy = ((SerializedRequest) message).copyForSend();
-            data = retained != null
-                    ? retained
-                    : requestCopy != null ? requestCopy.bytes : requestMetadata.packableMethod.packRequest(message);
-            if (requestMetadata.contentType.isHttp() && data.length > requestMetadata.maxBodySize) {
+            UnaryRetryState.Attempt retry = requestMetadata.retryAttempt;
+            byte[] replay = retry == null ? null : retry.getState().getRequest();
+            byte[] toRemember = null;
+            MessagePayload payload;
+            if (replay != null) {
+                payload = MessagePayloads.bytes(replay);
+            } else if (message instanceof SerializedRequest && retry == null) {
+                held = ((SerializedRequest) message).reserveForSend();
+                payload = MessagePayloads.serialized((SerializedRequest) message);
+            } else if (message instanceof SerializedRequest) {
+                held = ((SerializedRequest) message).copyForSend();
+                toRemember = held.bytes;
+                payload = MessagePayloads.bytes(toRemember);
+            } else if (retry != null) {
+                // A retry replays the packed bytes, so they must exist: this request is not zero-copy.
+                toRemember = requestMetadata.packableMethod.packRequest(message);
+                payload = MessagePayloads.bytes(toRemember);
+            } else {
+                payload = MessagePayloads.of(requestMetadata.packableMethod, message);
+            }
+            MessageFramer.Framed framed = MessageFramer.frame(
+                    stream.allocator(), payload, requestMetadata.compressor, !requestMetadata.contentType.isHttp());
+            pending = framed.buf();
+            if (requestMetadata.contentType.isHttp() && framed.payloadSize() > requestMetadata.maxBodySize) {
                 throw TriRpcStatus.fromCode(TriRpcStatus.Code.RESOURCE_EXHAUSTED)
                         .withDescription("Triple HTTP request too large")
                         .asException();
@@ -372,20 +390,21 @@ public class TripleClientCall implements ClientCall, ClientStream.Listener {
                 headerSent = true;
                 stream.sendHeader(requestMetadata.toHeaders());
             }
-            if (retained == null && requestMetadata.retryAttempt != null) {
-                requestMetadata.retryAttempt.getState().remember(data);
+            if (toRemember != null) {
+                retry.getState().remember(toRemember);
             }
             diagnostic(
                     "codec.client.encode",
                     "success",
                     "",
-                    RpcDiagnostics.fields("protocol", "tri", "messageLength", data.length));
-            int compressed = Identity.MESSAGE_ENCODING.equals(requestMetadata.compressor.getMessageEncoding()) ? 0 : 1;
-            final byte[] compress = requestMetadata.compressor.compress(data);
+                    RpcDiagnostics.fields("protocol", "tri", "messageLength", framed.payloadSize()));
             encoded = true;
-            final SerializedRequest.ByteCopy writeCopy = requestCopy;
-            stream.sendMessage(compress, compressed).addListener(f -> {
-                if (writeCopy != null) writeCopy.close();
+            final SerializedRequest.ByteCopy writeHold = held;
+            final ByteBuf frame = pending;
+            pending = null; // the stream releases the frame on every outcome
+            held = null;
+            stream.sendMessage(frame).addListener(f -> {
+                if (writeHold != null) writeHold.close();
                 diagnostic(
                         "transport.write",
                         f.isSuccess() ? "success" : "failure",
@@ -395,7 +414,6 @@ public class TripleClientCall implements ClientCall, ClientStream.Listener {
                     cancelByLocal(f.cause());
                 }
             });
-            copyHandedOff = true;
         } catch (Throwable t) {
             diagnostic(
                     encoded ? "transport.write" : "codec.client.encode",
@@ -423,7 +441,8 @@ public class TripleClientCall implements ClientCall, ClientStream.Listener {
                     null,
                     false);
         } finally {
-            if (!copyHandedOff && requestCopy != null) requestCopy.close();
+            if (pending != null) pending.release();
+            if (held != null) held.close();
         }
     }
     // stream listener end

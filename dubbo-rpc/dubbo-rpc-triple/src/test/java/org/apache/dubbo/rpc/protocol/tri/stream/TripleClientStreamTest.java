@@ -74,7 +74,7 @@ import static org.mockito.Mockito.when;
 class TripleClientStreamTest {
 
     @Test
-    void progress() {
+    void progress() throws Exception {
         final URL url = URL.valueOf("tri://127.0.0.1:8080/foo.bar.service");
         final ModuleServiceRepository repo =
                 ApplicationModel.defaultModel().getDefaultModule().getServiceRepository();
@@ -116,7 +116,9 @@ class TripleClientStreamTest {
         verify(writeQueue).enqueueFuture(any(HeaderQueueCommand.class), any(Executor.class));
         // enqueue should have been called twice: CreateStreamQueueCommand and InitOnReadyQueueCommand
         verify(writeQueue, times(2)).enqueue(any(QueuedCommand.class));
-        stream.sendMessage(new byte[0], 0);
+        stream.sendMessage(
+                MessageFramer.frame(stream.allocator(), MessagePayloads.bytes(new byte[0]), Compressor.NONE, true)
+                        .buf());
         verify(writeQueue).enqueueFuture(any(DataQueueCommand.class), any(Executor.class));
         verify(writeQueue, times(2)).enqueueFuture(any(QueuedCommand.class), any(Executor.class));
         // After sendHeader and sendMessage, enqueue should have been called twice:

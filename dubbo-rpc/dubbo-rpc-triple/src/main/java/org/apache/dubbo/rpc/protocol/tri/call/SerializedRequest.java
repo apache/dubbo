@@ -20,6 +20,7 @@ import org.apache.dubbo.rpc.TriRpcStatus;
 import org.apache.dubbo.rpc.model.PackableMethod;
 import org.apache.dubbo.rpc.protocol.tri.TripleRequestPacker;
 
+import java.io.IOException;
 import java.io.OutputStream;
 import java.util.ArrayList;
 import java.util.List;
@@ -28,6 +29,7 @@ import java.util.function.BooleanSupplier;
 
 import com.google.protobuf.CodedOutputStream;
 import com.google.protobuf.Message;
+import io.netty.buffer.ByteBuf;
 
 /** Immutable request bytes. Bounded encoding owns chunks, with no full-message encode/clone peak. */
 public final class SerializedRequest {
@@ -104,6 +106,34 @@ public final class SerializedRequest {
         return capacity;
     }
 
+    /** Write the bytes into a frame buffer. No array copy of the request is made. */
+    public void writeTo(ByteBuf out) {
+        int left = size;
+        for (byte[] chunk : chunks) {
+            int length = Math.min(left, chunk.length);
+            out.writeBytes(chunk, 0, length);
+            left -= length;
+        }
+    }
+
+    /** Write the bytes into a stream, such as a compressor. No array copy of the request is made. */
+    public void writeTo(OutputStream out) throws IOException {
+        int left = size;
+        for (byte[] chunk : chunks) {
+            int length = Math.min(left, chunk.length);
+            out.write(chunk, 0, length);
+            left -= length;
+        }
+    }
+
+    /**
+     * Reserve the allocation budget for the time the frame is in flight, as {@link #copyForSend()} does for its
+     * array. The bytes themselves are written into the frame, so the returned copy has no array.
+     */
+    ByteCopy reserveForSend() throws Exception {
+        return new ByteCopy(null, allocation == null ? () -> {} : allocation.reserveCopy(size));
+    }
+
     ByteCopy copyForSend() throws Exception {
         AutoCloseable reservation = allocation == null ? () -> {} : allocation.reserveCopy(size);
         try {
@@ -115,7 +145,9 @@ public final class SerializedRequest {
     }
 
     static final class ByteCopy implements AutoCloseable {
+        /** The copy, or null when only the allocation budget is held. */
         final byte[] bytes;
+
         private final AutoCloseable reservation;
         private final java.util.concurrent.atomic.AtomicBoolean closed =
                 new java.util.concurrent.atomic.AtomicBoolean();

@@ -30,10 +30,15 @@ import org.apache.dubbo.rpc.protocol.tri.stream.ClientStreamFactory;
 import org.apache.dubbo.rpc.protocol.tri.transport.TripleWriteQueue;
 
 import java.io.IOException;
+import java.io.OutputStream;
+import java.util.ArrayList;
 import java.util.Collections;
+import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import io.netty.buffer.ByteBuf;
+import io.netty.buffer.UnpooledByteBufAllocator;
 import io.netty.util.AsciiString;
 import io.netty.util.concurrent.ImmediateEventExecutor;
 import org.junit.jupiter.api.Test;
@@ -313,14 +318,18 @@ class SerializedRequestTest {
         ClientStream stream = mock(ClientStream.class);
         when(framework.getActivateExtensions(ClientStreamFactory.class)).thenReturn(Collections.singletonList(factory));
         when(factory.createClientStream(any(), any(), any(), any(), any())).thenReturn(stream);
+        when(stream.allocator()).thenReturn(UnpooledByteBufAllocator.DEFAULT);
+        List<byte[]> framed = new ArrayList<>();
         doAnswer(args -> {
-                    byte[] data = args.getArgument(0);
-                    assertArrayEquals(new byte[] {mutateCompression ? (byte) 77 : (byte) 1, 2, 3}, data);
-                    data[0] = 99; // A transport/compressor cannot mutate the retained request.
+                    ByteBuf frame = args.getArgument(0);
+                    byte[] wire = new byte[frame.readableBytes()];
+                    frame.readBytes(wire);
+                    frame.release();
+                    framed.add(wire);
                     return ImmediateEventExecutor.INSTANCE.newSucceededFuture(null);
                 })
                 .when(stream)
-                .sendMessage(any(), anyInt());
+                .sendMessage(any(ByteBuf.class));
         TripleClientCall call = new TripleClientCall(
                 mock(AbstractConnectionClient.class), Runnable::run, framework, mock(TripleWriteQueue.class));
         RequestMetadata metadata = new RequestMetadata();
@@ -334,18 +343,29 @@ class SerializedRequestTest {
         if (mutateCompression) {
             Compressor compressor = mock(Compressor.class);
             when(compressor.getMessageEncoding()).thenReturn("mutating-test");
-            when(compressor.compress(any())).thenAnswer(args -> {
-                byte[] data = args.getArgument(0);
-                assertArrayEquals(new byte[] {1, 2, 3}, data);
-                data[0] = 77;
-                return data;
+            when(compressor.decorate(any())).thenAnswer(args -> {
+                OutputStream sink = args.getArgument(0);
+                return new OutputStream() {
+                    @Override
+                    public void write(int b) throws IOException {
+                        sink.write(b ^ 0x55); // a compressor transforms what it is given, never the retained chunks
+                    }
+                };
             });
             metadata.compressor = compressor;
         }
         call.start(metadata, mock(ClientCall.Listener.class));
         call.sendMessage(encoded);
         call.sendMessage(encoded);
-        verify(stream, times(2)).sendMessage(any(), eq(mutateCompression ? 1 : 0));
+        assertEquals(2, framed.size());
+        for (byte[] wire : framed) {
+            // header: compressed flag and length, then the payload
+            assertEquals(mutateCompression ? 1 : 0, wire[0]);
+            assertEquals(3, wire[4]);
+            for (int i = 0; i < 3; i++) {
+                assertEquals((byte) (mutateCompression ? (i + 1) ^ 0x55 : i + 1), wire[5 + i]);
+            }
+        }
         assertArrayEquals(new byte[] {1, 2, 3}, encoded.copyBytes());
         verify(packer, times(1)).packRequest(eq(pojo), any());
         verify(packer, never()).packRequest(eq(encoded), any());
