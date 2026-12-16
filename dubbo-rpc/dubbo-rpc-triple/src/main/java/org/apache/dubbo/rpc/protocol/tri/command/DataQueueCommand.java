@@ -66,7 +66,7 @@ public class DataQueueCommand extends StreamQueueCommand {
     }
 
     @Override
-    protected void discard() {
+    public void discard() {
         ByteBuf buf = data.getAndSet(null);
         if (buf != null) {
             buf.release();

@@ -17,6 +17,7 @@
 package org.apache.dubbo.rpc.protocol.tri.command;
 
 import org.apache.dubbo.rpc.protocol.tri.stream.TripleStreamChannelFuture;
+import org.apache.dubbo.rpc.protocol.tri.transport.TripleWriteQueue;
 
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
@@ -28,6 +29,7 @@ import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -115,6 +117,19 @@ class DataQueueCommandTest {
         DataQueueCommand command = DataQueueCommand.create(failed, buf, false);
         command.run(channel);
         assertEquals(0, buf.refCnt());
+    }
+
+    @Test
+    void writeQueueReleasesTheBufferWhenTheStreamFailedToOpen() {
+        // The queue asks the command for its channel first, and that throws for a failed stream future, so the
+        // command's own failure branch is never reached on this path.
+        TripleStreamChannelFuture failed = new TripleStreamChannelFuture(channel);
+        failed.completeExceptionally(new IllegalStateException("no stream"));
+        ByteBuf buf = Unpooled.buffer();
+        DataQueueCommand command = DataQueueCommand.create(failed, buf, false);
+        new TripleWriteQueue().enqueueFuture(command, Runnable::run);
+        assertEquals(0, buf.refCnt());
+        assertFalse(command.promise().isSuccess());
     }
 
     @Test

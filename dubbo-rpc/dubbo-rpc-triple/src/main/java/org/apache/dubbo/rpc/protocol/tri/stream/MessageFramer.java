@@ -136,7 +136,7 @@ public final class MessageFramer {
 
         private OutputStream open() {
             if (compressing == null) {
-                compressing = compressor.decorate(sink);
+                compressing = compressor.compressInto(sink);
             }
             return compressing;
         }

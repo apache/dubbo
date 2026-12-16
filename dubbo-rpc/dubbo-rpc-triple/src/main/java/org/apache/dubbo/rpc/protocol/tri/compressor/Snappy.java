@@ -50,7 +50,12 @@ public class Snappy implements Compressor, DeCompressor {
 
     @Override
     public OutputStream decorate(OutputStream outputStream) {
-        return new BlockOutputStream(outputStream);
+        return outputStream;
+    }
+
+    @Override
+    public OutputStream compressInto(OutputStream sink) {
+        return new BlockOutputStream(sink);
     }
 
     @Override

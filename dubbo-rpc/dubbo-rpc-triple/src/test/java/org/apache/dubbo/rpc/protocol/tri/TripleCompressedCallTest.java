@@ -100,7 +100,7 @@ class TripleCompressedCallTest {
                 assertEquals(large.toString(), greeter.echo(large.toString()));
                 // guards against a silent fallback to identity, which would pass the round trips above
                 if (!"identity".equals(encoding)) {
-                    verify(compressor, atLeastOnce()).decorate(any());
+                    verify(compressor, atLeastOnce()).compressInto(any());
                 }
             } finally {
                 export.unexport();

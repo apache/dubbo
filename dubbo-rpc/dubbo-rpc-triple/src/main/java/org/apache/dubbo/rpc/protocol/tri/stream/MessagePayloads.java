@@ -72,18 +72,20 @@ public final class MessagePayloads {
             return false;
         }
         Pack pack = method.getRequestPack();
-        if (pack == null) {
-            return false;
-        }
-        try {
-            return pack.getClass()
-                            .getMethod("pack", Object.class, OutputStream.class)
-                            .getDeclaringClass()
-                    == Pack.class;
-        } catch (NoSuchMethodException e) {
-            return false;
-        }
+        return pack != null && DEFAULT_STREAM_PACK.get(pack.getClass());
     }
+
+    // Whether a Pack class leaves Pack#pack(Object, OutputStream) alone. Reflection is costly, so once per class.
+    private static final ClassValue<Boolean> DEFAULT_STREAM_PACK = new ClassValue<Boolean>() {
+        @Override
+        protected Boolean computeValue(Class<?> type) {
+            try {
+                return type.getMethod("pack", Object.class, OutputStream.class).getDeclaringClass() == Pack.class;
+            } catch (NoSuchMethodException e) {
+                return false;
+            }
+        }
+    };
 
     private static final class Bytes implements MessagePayload {
         private final byte[] bytes;
@@ -152,7 +154,7 @@ public final class MessagePayloads {
 
         @Override
         public void writeTo(OutputStream out) throws Exception {
-            pack.pack(message, out);
+            pack.packTo(message, out);
         }
     }
 

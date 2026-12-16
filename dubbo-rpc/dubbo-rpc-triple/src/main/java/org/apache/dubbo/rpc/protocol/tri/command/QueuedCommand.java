@@ -43,7 +43,7 @@ public abstract class QueuedCommand {
      * Release what this command still owns. Called on every path that drops the command before
      * {@link #doSend}; it must be idempotent and a no-op once {@link #doSend} took ownership.
      */
-    protected void discard() {}
+    public void discard() {}
 
     public void run(Channel channel) {
         if (channel.isActive()) {

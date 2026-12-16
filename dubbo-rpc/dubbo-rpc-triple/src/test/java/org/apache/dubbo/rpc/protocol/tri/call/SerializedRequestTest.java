@@ -343,7 +343,7 @@ class SerializedRequestTest {
         if (mutateCompression) {
             Compressor compressor = mock(Compressor.class);
             when(compressor.getMessageEncoding()).thenReturn("mutating-test");
-            when(compressor.decorate(any())).thenAnswer(args -> {
+            when(compressor.compressInto(any())).thenAnswer(args -> {
                 OutputStream sink = args.getArgument(0);
                 return new OutputStream() {
                     @Override

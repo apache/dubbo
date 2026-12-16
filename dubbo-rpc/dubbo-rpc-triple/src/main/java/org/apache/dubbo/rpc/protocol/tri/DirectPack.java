@@ -18,6 +18,8 @@ package org.apache.dubbo.rpc.protocol.tri;
 
 import org.apache.dubbo.rpc.model.Pack;
 
+import java.io.OutputStream;
+
 import io.netty.buffer.ByteBuf;
 
 /**
@@ -34,7 +36,16 @@ public interface DirectPack extends Pack {
     int sizeHint(Object obj);
 
     /**
-     * Append the packed bytes at the writer index of {@code out}. The same bytes as {@link #pack(Object)} returns.
+     * Append the packed bytes at the writer index of {@code out}. A peer parses them to the same message as the bytes
+     * of {@link #pack(Object)}, though the encoding need not be byte for byte the same.
      */
     void packTo(Object obj, ByteBuf out) throws Exception;
+
+    /**
+     * Write the packed bytes to a stream, such as a compressor, that reads them in order. The bytes are equivalent
+     * to those of {@link #packTo(Object, ByteBuf)}; an implementation may stage them to avoid copies on the way.
+     */
+    default void packTo(Object obj, OutputStream out) throws Exception {
+        pack(obj, out);
+    }
 }

@@ -146,6 +146,24 @@ class DirectPackTest {
     }
 
     @Test
+    void wrapperStreamedToACompressorParsesToTheSameMessage() throws Exception {
+        PackableMethod method = echoMethod();
+        Object[] arguments = {text(3000).getValue(), 7};
+        java.io.ByteArrayOutputStream sink = new java.io.ByteArrayOutputStream();
+        MessagePayloads.of(method, arguments).writeTo(sink);
+
+        TripleCustomerProtocolWrapper.TripleRequestWrapper parsed =
+                TripleCustomerProtocolWrapper.TripleRequestWrapper.parseFrom(sink.toByteArray());
+        TripleCustomerProtocolWrapper.TripleRequestWrapper expected =
+                TripleCustomerProtocolWrapper.TripleRequestWrapper.parseFrom(method.packRequest(arguments));
+        assertEquals(expected.getArgTypes(), parsed.getArgTypes());
+        assertEquals(expected.getArgs().size(), parsed.getArgs().size());
+        for (int i = 0; i < expected.getArgs().size(); i++) {
+            assertArrayEquals(expected.getArgs().get(i), parsed.getArgs().get(i));
+        }
+    }
+
+    @Test
     void wrapperBufferIsSizedFromThePreviousRequest() throws Exception {
         PackableMethod method = echoMethod();
         Object[] arguments = {text(500).getValue(), 1};

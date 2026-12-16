@@ -47,6 +47,7 @@ import com.google.protobuf.CodedOutputStream;
 import com.google.protobuf.Message;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.ByteBufOutputStream;
+import io.netty.buffer.PooledByteBufAllocator;
 
 import static org.apache.dubbo.common.constants.CommonConstants.$ECHO;
 import static org.apache.dubbo.common.utils.ProtobufUtils.isProtobufClass;
@@ -439,14 +440,16 @@ public class ReflectionPackableMethod implements PackableMethod {
 
         // field 2 of TripleRequestWrapper, wire type 2
         private static final int ARG_TAG = (2 << 3) | 2;
-        // field 3 of TripleRequestWrapper, wire type 2
-        private static final int ARG_TYPE_TAG = (3 << 3) | 2;
         // A length-delimited field needs its length before its bytes, and the length of a serialized argument is
         // known only after it is written. So the length gets a fixed 5 byte varint slot that is filled in later.
         // Every protobuf parser reads a padded varint, and so does TripleCustomerProtocolWrapper.
         private static final int LENGTH_SLOT = 5;
 
-        // size of the last request: the next one is expected to be about as big, so its buffer does not grow
+        // Size of the last request: the next one is expected to be about as big, so its buffer does not grow.
+        // ceiling: one huge request raises the hint for the next calls, up to MAX_HINT. A better estimate needs
+        // a per-call size, which only the serializer knows.
+        private static final int MAX_HINT = 1 << 20;
+        private static final int STAGING_START = 256;
         private volatile int lastSize;
 
         private final String serialize;
@@ -479,7 +482,7 @@ public class ReflectionPackableMethod implements PackableMethod {
         @Override
         public int sizeHint(Object obj) {
             int last = lastSize;
-            return last == 0 ? -1 : last + (last >> 3);
+            return last == 0 ? -1 : (int) Math.min(MAX_HINT, last + (last >> 3L));
         }
 
         @Override
@@ -501,6 +504,19 @@ public class ReflectionPackableMethod implements PackableMethod {
                 writeString(out, 3, type);
             }
             lastSize = out.writerIndex() - start;
+        }
+
+        @Override
+        public void packTo(Object obj, OutputStream out) throws IOException {
+            // A compressor reads from an array, so stage the packed bytes once in a pooled one. The stream variant
+            // of pack would grow an array, copy it, and wrap that in a second array first.
+            ByteBuf staged = PooledByteBufAllocator.DEFAULT.heapBuffer(Math.max(sizeHint(obj), STAGING_START));
+            try {
+                packTo(obj, staged);
+                out.write(staged.array(), staged.arrayOffset() + staged.readerIndex(), staged.readableBytes());
+            } finally {
+                staged.release();
+            }
         }
 
         private static void writeString(ByteBuf out, int field, String value) {

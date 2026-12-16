@@ -59,6 +59,8 @@ public class TripleWriteQueue extends BatchExecutorQueue<QueuedCommand> {
             Channel channel = item.channel();
             item.run(channel);
         } catch (CompletionException e) {
+            // the stream channel failed to open, so the command never reaches its own failure branch
+            item.discard();
             item.promise().tryFailure(e.getCause());
         }
     }
@@ -70,6 +72,8 @@ public class TripleWriteQueue extends BatchExecutorQueue<QueuedCommand> {
             item.run(channel);
             channel.flush();
         } catch (CompletionException e) {
+            // the stream channel failed to open, so the command never reaches its own failure branch
+            item.discard();
             item.promise().tryFailure(e.getCause());
         }
     }
