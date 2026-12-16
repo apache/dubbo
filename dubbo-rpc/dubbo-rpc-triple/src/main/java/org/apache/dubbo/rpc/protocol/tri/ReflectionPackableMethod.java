@@ -448,7 +448,8 @@ public class ReflectionPackableMethod implements PackableMethod {
         private static final int STAGING_START = 256;
         // ceiling: one huge request raises the size hint of the next calls, up to MAX_HINT, and each of them
         // reserves that much. A better estimate needs the size of this call, which only the serializer knows.
-        private static final int MAX_HINT = 256 * 1024;
+        // 1MB is the cap grpc-java puts on one buffer. A request above it grows the buffer by doubling.
+        private static final int MAX_HINT = 1024 * 1024;
 
         // The fixed parts of the wrapper, encoded once: field 1 (serialize type) and the field 3 entries (argument
         // types) that follow the arguments.
