@@ -35,6 +35,7 @@ import org.apache.dubbo.registry.client.migration.MigrationInvoker;
 import org.apache.dubbo.rpc.Invoker;
 import org.apache.dubbo.rpc.Protocol;
 import org.apache.dubbo.rpc.ProxyFactory;
+import org.apache.dubbo.rpc.RpcException;
 import org.apache.dubbo.rpc.cluster.filter.FilterChainBuilder;
 import org.apache.dubbo.rpc.cluster.support.registry.ZoneAwareClusterInvoker;
 import org.apache.dubbo.rpc.cluster.support.wrapper.ScopeClusterInvoker;
@@ -53,6 +54,7 @@ import java.io.File;
 import java.io.FileInputStream;
 import java.io.IOException;
 import java.lang.reflect.Constructor;
+import java.lang.reflect.Field;
 import java.net.URLDecoder;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -696,6 +698,48 @@ class ReferenceConfigTest {
         Assertions.assertTrue(referenceConfig.getInvoker() instanceof ZoneAwareClusterInvoker);
 
         dubboBootstrap.destroy();
+    }
+
+    @Test
+    void testMultiUrlReferFailureDestroysAlreadyCreatedInvokers() throws Exception {
+        ReferenceConfig<DemoService> referenceConfig = new ReferenceConfig<>();
+        referenceConfig.setGeneric(Boolean.FALSE.toString());
+        referenceConfig.setProtocol("dubbo");
+        referenceConfig.setInit(true);
+        referenceConfig.setLazy(false);
+        referenceConfig.setInjvm(false);
+
+        DubboBootstrap dubboBootstrap = DubboBootstrap.newInstance(FrameworkModel.defaultModel());
+        ApplicationConfig applicationConfig = new ApplicationConfig();
+        applicationConfig.setName("application1");
+
+        referenceConfig.refreshed.set(true);
+        referenceConfig.setInterface(DemoService.class);
+        referenceConfig.getInterfaceClass();
+        referenceConfig.setCheck(false);
+        referenceConfig.setUrl("dubbo://127.0.0.1:20880;dubbo://127.0.0.1:20881");
+
+        Invoker<DemoService> firstInvoker = Mockito.mock(Invoker.class);
+        Mockito.when(firstInvoker.getUrl()).thenReturn(URL.valueOf("dubbo://127.0.0.1:20880"));
+        Protocol protocol = Mockito.mock(Protocol.class);
+        Mockito.when(protocol.refer(Mockito.eq(DemoService.class), Mockito.any(URL.class)))
+                .thenReturn(firstInvoker)
+                .thenThrow(new RpcException("refer failed for second url"));
+        dubboBootstrap.application(applicationConfig).reference(referenceConfig).initialize();
+
+        // Inject after initialize(): registering the reference changes its
+        // scope model, which resets protocolSPI to the adaptive extension.
+        Field protocolField = ReferenceConfig.class.getDeclaredField("protocolSPI");
+        protocolField.setAccessible(true);
+        protocolField.set(referenceConfig, protocol);
+        try {
+            Assertions.assertThrows(RpcException.class, () -> referenceConfig.init());
+            // The invoker created for the first url must not leak when
+            // referring the second url fails.
+            Mockito.verify(firstInvoker).destroy();
+        } finally {
+            dubboBootstrap.destroy();
+        }
     }
 
     @Test
