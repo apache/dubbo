@@ -20,7 +20,7 @@ import org.apache.dubbo.rpc.model.Pack;
 import org.apache.dubbo.rpc.model.PackableMethod;
 import org.apache.dubbo.rpc.model.StubMethodDescriptor;
 import org.apache.dubbo.rpc.protocol.tri.DirectPack;
-import org.apache.dubbo.rpc.protocol.tri.ProtobufWriter;
+import org.apache.dubbo.rpc.protocol.tri.PbArrayPacker;
 import org.apache.dubbo.rpc.protocol.tri.ReflectionPackableMethod;
 import org.apache.dubbo.rpc.protocol.tri.call.SerializedRequest;
 
@@ -30,8 +30,11 @@ import java.io.OutputStream;
 import com.google.protobuf.Message;
 import io.netty.buffer.ByteBuf;
 
-/** The ways a request message reaches a frame. Only the first two write the object into the frame directly. */
+/** The ways a request message reaches a frame. {@link DirectPackPayload} writes the object into the frame. */
 public final class MessagePayloads {
+    // a generated stub passes the message itself, so it is the single argument
+    private static final PbArrayPacker SINGLE_MESSAGE = new PbArrayPacker(true);
+
     private MessagePayloads() {}
 
     /**
@@ -39,27 +42,28 @@ public final class MessagePayloads {
      * <ul>
      *   <li>a {@link DirectPack} of the built-in reflection codec: serialize into the frame</li>
      *   <li>a protobuf message of a generated stub: serialize into the frame</li>
-     *   <li>anything else, including every custom {@link PackableMethod}: the packed array, as before</li>
+     *   <li>anything else, including every custom {@link PackableMethod}: the packed array</li>
      * </ul>
      */
     public static MessagePayload of(PackableMethod method, Object message) throws Exception {
         if (method.getClass() == ReflectionPackableMethod.class) {
             Pack pack = method.getRequestPack();
-            if (pack instanceof DirectPack) {
-                return new Direct((DirectPack) pack, message);
-            }
-        } else if (isGeneratedProtobuf(method, message)) {
-            return new Protobuf((Message) message);
+            return pack instanceof DirectPack
+                    ? new DirectPackPayload((DirectPack) pack, message)
+                    : bytes(method.packRequest(message));
+        }
+        if (isGeneratedProtobuf(method, message)) {
+            return new DirectPackPayload(SINGLE_MESSAGE, message);
         }
         return bytes(method.packRequest(message));
     }
 
     public static MessagePayload bytes(byte[] bytes) {
-        return new Bytes(bytes);
+        return new ArrayPayload(bytes);
     }
 
     public static MessagePayload serialized(SerializedRequest request) {
-        return new Serialized(request);
+        return new ChunkedPayload(request);
     }
 
     /**
@@ -87,10 +91,10 @@ public final class MessagePayloads {
         }
     };
 
-    private static final class Bytes implements MessagePayload {
+    private static final class ArrayPayload implements MessagePayload {
         private final byte[] bytes;
 
-        Bytes(byte[] bytes) {
+        ArrayPayload(byte[] bytes) {
             this.bytes = bytes;
         }
 
@@ -110,34 +114,11 @@ public final class MessagePayloads {
         }
     }
 
-    private static final class Protobuf implements MessagePayload {
-        private final Message message;
-
-        Protobuf(Message message) {
-            this.message = message;
-        }
-
-        @Override
-        public int sizeHint() {
-            return message.getSerializedSize();
-        }
-
-        @Override
-        public void writeTo(ByteBuf out) throws IOException {
-            ProtobufWriter.write(message, out);
-        }
-
-        @Override
-        public void writeTo(OutputStream out) throws IOException {
-            message.writeTo(out);
-        }
-    }
-
-    private static final class Direct implements MessagePayload {
+    private static final class DirectPackPayload implements MessagePayload {
         private final DirectPack pack;
         private final Object message;
 
-        Direct(DirectPack pack, Object message) {
+        DirectPackPayload(DirectPack pack, Object message) {
             this.pack = pack;
             this.message = message;
         }
@@ -158,10 +139,10 @@ public final class MessagePayloads {
         }
     }
 
-    private static final class Serialized implements MessagePayload {
+    private static final class ChunkedPayload implements MessagePayload {
         private final SerializedRequest request;
 
-        Serialized(SerializedRequest request) {
+        ChunkedPayload(SerializedRequest request) {
             this.request = request;
         }
 

@@ -16,8 +16,6 @@
  */
 package org.apache.dubbo.rpc.protocol.tri;
 
-import org.apache.dubbo.rpc.model.Pack;
-
 import java.io.IOException;
 import java.io.OutputStream;
 
@@ -26,8 +24,6 @@ import io.netty.buffer.ByteBuf;
 
 public class PbArrayPacker implements DirectPack {
 
-    private static final Pack PB_PACK = o -> ((Message) o).toByteArray();
-
     private final boolean singleArgument;
 
     public PbArrayPacker(boolean singleArgument) {
@@ -35,19 +31,13 @@ public class PbArrayPacker implements DirectPack {
     }
 
     @Override
-    public byte[] pack(Object obj) throws Exception {
-        if (!singleArgument) {
-            obj = ((Object[]) obj)[0];
-        }
-        return PB_PACK.pack(obj);
+    public byte[] pack(Object obj) {
+        return message(obj).toByteArray();
     }
 
     @Override
-    public void pack(Object obj, OutputStream out) throws Exception {
-        if (!singleArgument) {
-            obj = ((Object[]) obj)[0];
-        }
-        ((Message) obj).writeTo(out);
+    public void pack(Object obj, OutputStream out) throws IOException {
+        message(obj).writeTo(out);
     }
 
     @Override

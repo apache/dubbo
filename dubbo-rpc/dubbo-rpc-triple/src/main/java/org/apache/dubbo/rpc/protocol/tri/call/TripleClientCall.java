@@ -349,23 +349,21 @@ public class TripleClientCall implements ClientCall, ClientStream.Listener {
 
     @Override
     public void sendMessage(Object message) {
-        if (canceled && null != streamException) {
-            throw new IllegalStateException("Due flowcontrol over pendingbytes, Call already canceled");
-        } else if (canceled) {
-            throw new IllegalStateException("Call already canceled");
-        }
+        checkNotCanceled();
+        boolean http = requestMetadata.contentType.isHttp();
         boolean encoded = false;
-        Outgoing outgoing = null; // freed once the frame is written
-        ByteBuf pending = null; // the frame, until the stream owns it
+        // Ownership protocol: this method owns `outgoing` and `pending` until the stream takes them, and frees
+        // whatever it still owns. `pending` is cleared before the hand-off because the stream frees the frame on
+        // every outcome, including a throw; `outgoing` is freed by the write listener, and closing it twice is safe.
+        Outgoing outgoing = null;
+        ByteBuf pending = null;
         try {
             outgoing = outgoing(message);
-            MessageFramer.Framed framed = MessageFramer.frame(
-                    stream.allocator(),
-                    outgoing.payload,
-                    requestMetadata.compressor,
-                    !requestMetadata.contentType.isHttp());
+            MessageFramer.Framed framed = http
+                    ? MessageFramer.frameHttpBody(stream.allocator(), outgoing.payload, requestMetadata.compressor)
+                    : MessageFramer.frameGrpc(stream.allocator(), outgoing.payload, requestMetadata.compressor);
             pending = framed.buf();
-            if (requestMetadata.contentType.isHttp() && framed.payloadSize() > requestMetadata.maxBodySize) {
+            if (http && framed.uncompressedSize() > requestMetadata.maxBodySize) {
                 throw TriRpcStatus.fromCode(TriRpcStatus.Code.RESOURCE_EXHAUSTED)
                         .withDescription("Triple HTTP request too large")
                         .asException();
@@ -374,78 +372,97 @@ public class TripleClientCall implements ClientCall, ClientStream.Listener {
                 headerSent = true;
                 stream.sendHeader(requestMetadata.toHeaders());
             }
-            if (outgoing.toRemember != null) {
-                requestMetadata.retryAttempt.getState().remember(outgoing.toRemember);
+            if (outgoing.bytesForRetry != null) {
+                requestMetadata.retryAttempt.getState().remember(outgoing.bytesForRetry);
             }
             diagnostic(
                     "codec.client.encode",
                     "success",
                     "",
-                    RpcDiagnostics.fields("protocol", "tri", "messageLength", framed.payloadSize()));
+                    RpcDiagnostics.fields("protocol", "tri", "messageLength", framed.uncompressedSize()));
             encoded = true;
-            final Outgoing written = outgoing;
-            final ByteBuf frame = pending;
-            pending = null; // the stream releases the frame on every outcome
-            stream.sendMessage(frame).addListener(f -> {
-                written.close();
-                diagnostic(
-                        "transport.write",
-                        f.isSuccess() ? "success" : "failure",
-                        f.isSuccess() ? "" : "NETWORK",
-                        RpcDiagnostics.fields());
-                if (!f.isSuccess()) {
-                    cancelByLocal(f.cause());
-                }
-            });
-            outgoing = null; // the listener frees it now
+            ByteBuf frame = pending;
+            pending = null;
+            writeFrame(frame, outgoing);
+            outgoing = null;
         } catch (Throwable t) {
-            diagnostic(
-                    encoded ? "transport.write" : "codec.client.encode",
-                    "failure",
-                    encoded ? "NETWORK" : "SERIALIZATION",
-                    RpcDiagnostics.fields(
-                            "protocol", "tri", "exceptionType", t.getClass().getName()));
-            LOGGER.error(
-                    PROTOCOL_FAILED_SERIALIZE_TRIPLE,
-                    "",
-                    "",
-                    String.format(
-                            "Serialize triple request failed, service=%s method=%s",
-                            requestMetadata.service, requestMetadata.method.getMethodName()),
-                    t);
-            cancelByLocal(t);
-            TriRpcStatus failure = TriRpcStatus.getStatus(t);
-            onComplete(
-                    failure.code == TriRpcStatus.Code.RESOURCE_EXHAUSTED
-                            ? failure
-                            : TriRpcStatus.INTERNAL
-                                    .withDescription("Serialize request failed")
-                                    .withCause(t),
-                    null,
-                    null,
-                    false);
+            failSend(t, encoded);
         } finally {
             if (pending != null) pending.release();
             if (outgoing != null) outgoing.close();
         }
     }
 
+    private void checkNotCanceled() {
+        if (canceled && null != streamException) {
+            throw new IllegalStateException("Due flowcontrol over pendingbytes, Call already canceled");
+        } else if (canceled) {
+            throw new IllegalStateException("Call already canceled");
+        }
+    }
+
+    private void writeFrame(ByteBuf frame, Outgoing outgoing) {
+        stream.sendMessage(frame).addListener(f -> {
+            outgoing.close();
+            diagnostic(
+                    "transport.write",
+                    f.isSuccess() ? "success" : "failure",
+                    f.isSuccess() ? "" : "NETWORK",
+                    RpcDiagnostics.fields());
+            if (!f.isSuccess()) {
+                cancelByLocal(f.cause());
+            }
+        });
+    }
+
+    private void failSend(Throwable t, boolean encoded) {
+        diagnostic(
+                encoded ? "transport.write" : "codec.client.encode",
+                "failure",
+                encoded ? "NETWORK" : "SERIALIZATION",
+                RpcDiagnostics.fields(
+                        "protocol", "tri", "exceptionType", t.getClass().getName()));
+        LOGGER.error(
+                PROTOCOL_FAILED_SERIALIZE_TRIPLE,
+                "",
+                "",
+                String.format(
+                        "Serialize triple request failed, service=%s method=%s",
+                        requestMetadata.service, requestMetadata.method.getMethodName()),
+                t);
+        cancelByLocal(t);
+        TriRpcStatus failure = TriRpcStatus.getStatus(t);
+        onComplete(
+                failure.code == TriRpcStatus.Code.RESOURCE_EXHAUSTED
+                        ? failure
+                        : TriRpcStatus.INTERNAL
+                                .withDescription("Serialize request failed")
+                                .withCause(t),
+                null,
+                null,
+                false);
+    }
+
     /** What one send writes, and what to remember or free around it. */
     private static final class Outgoing {
         final MessagePayload payload;
         /** The packed bytes a retry must keep, or null. */
-        final byte[] toRemember;
-        /** What the payload borrows until the frame is written, or null. */
-        final SerializedRequest.ByteCopy held;
+        final byte[] bytesForRetry;
+        /** The allocation budget held until the frame is written, or null. */
+        final SerializedRequest.SendReservation reservation;
 
-        Outgoing(MessagePayload payload, byte[] toRemember, SerializedRequest.ByteCopy held) {
+        private Outgoing(MessagePayload payload, byte[] bytesForRetry, SerializedRequest.SendReservation reservation) {
             this.payload = payload;
-            this.toRemember = toRemember;
-            this.held = held;
+            this.bytesForRetry = bytesForRetry;
+            this.reservation = reservation;
+        }
+
+        static Outgoing of(MessagePayload payload) {
+            return new Outgoing(payload, null, null);
         }
 
         void close() {
-            if (held != null) held.close();
+            if (reservation != null) reservation.close();
         }
     }
 
@@ -453,22 +470,30 @@ public class TripleClientCall implements ClientCall, ClientStream.Listener {
         UnaryRetryState.Attempt retry = requestMetadata.retryAttempt;
         byte[] replay = retry == null ? null : retry.getState().getRequest();
         if (replay != null) {
-            return new Outgoing(MessagePayloads.bytes(replay), null, null);
+            // a retry sends the bytes the first attempt kept
+            return Outgoing.of(MessagePayloads.bytes(replay));
         }
         if (message instanceof SerializedRequest) {
             SerializedRequest request = (SerializedRequest) message;
+            SerializedRequest.SendReservation reservation = request.reserveForSend();
             if (retry == null) {
-                return new Outgoing(MessagePayloads.serialized(request), null, request.reserveForSend());
+                // already encoded: its chunks are written into the frame
+                return new Outgoing(MessagePayloads.serialized(request), null, reservation);
             }
-            SerializedRequest.ByteCopy copy = request.copyForSend();
-            return new Outgoing(MessagePayloads.bytes(copy.bytes), copy.bytes, copy);
+            try {
+                byte[] copy = request.copyBytes();
+                return new Outgoing(MessagePayloads.bytes(copy), copy, reservation);
+            } catch (Throwable t) {
+                reservation.close();
+                throw t;
+            }
         }
         if (retry != null) {
-            // A retry replays the packed bytes, so they must exist: this request is not zero-copy.
+            // a retry replays the packed bytes, so they must exist: this request is not zero-copy
             byte[] packed = requestMetadata.packableMethod.packRequest(message);
             return new Outgoing(MessagePayloads.bytes(packed), packed, null);
         }
-        return new Outgoing(MessagePayloads.of(requestMetadata.packableMethod, message), null, null);
+        return Outgoing.of(MessagePayloads.of(requestMetadata.packableMethod, message));
     }
     // stream listener end
 

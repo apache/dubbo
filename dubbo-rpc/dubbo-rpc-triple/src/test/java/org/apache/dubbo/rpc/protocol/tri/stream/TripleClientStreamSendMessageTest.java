@@ -102,7 +102,7 @@ class TripleClientStreamSendMessageTest {
     }
 
     private ByteBuf frame(Compressor compressor) throws Exception {
-        return MessageFramer.frame(stream.allocator(), MessagePayloads.bytes(PAYLOAD), compressor, true)
+        return MessageFramer.frameGrpc(stream.allocator(), MessagePayloads.bytes(PAYLOAD), compressor)
                 .buf();
     }
 

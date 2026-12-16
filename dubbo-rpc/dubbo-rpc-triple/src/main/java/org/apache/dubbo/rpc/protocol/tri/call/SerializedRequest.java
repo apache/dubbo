@@ -127,36 +127,23 @@ public final class SerializedRequest {
     }
 
     /**
-     * Reserve the allocation budget for the time the frame is in flight, as {@link #copyForSend()} does for its
-     * array. The bytes themselves are written into the frame, so the returned copy has no array.
+     * Reserve the allocation budget for as long as a send of this request is in flight. Close the result once the
+     * send is over. Reserving can fail, before anything is copied or allocated.
      */
-    ByteCopy reserveForSend() throws Exception {
-        return new ByteCopy(null, allocation == null ? () -> {} : allocation.reserveCopy(size));
+    SendReservation reserveForSend() throws Exception {
+        return new SendReservation(allocation == null ? () -> {} : allocation.reserveCopy(size));
     }
 
-    ByteCopy copyForSend() throws Exception {
-        AutoCloseable reservation = allocation == null ? () -> {} : allocation.reserveCopy(size);
-        try {
-            return new ByteCopy(copyBytes(), reservation);
-        } catch (Throwable error) {
-            reservation.close();
-            throw error;
-        }
-    }
-
-    static final class ByteCopy implements AutoCloseable {
-        /** The copy, or null when only the allocation budget is held. */
-        final byte[] bytes;
-
+    static final class SendReservation implements AutoCloseable {
         private final AutoCloseable reservation;
         private final java.util.concurrent.atomic.AtomicBoolean closed =
                 new java.util.concurrent.atomic.AtomicBoolean();
 
-        ByteCopy(byte[] bytes, AutoCloseable reservation) {
-            this.bytes = bytes;
+        private SendReservation(AutoCloseable reservation) {
             this.reservation = reservation;
         }
 
+        @Override
         public void close() {
             if (closed.compareAndSet(false, true)) {
                 try {

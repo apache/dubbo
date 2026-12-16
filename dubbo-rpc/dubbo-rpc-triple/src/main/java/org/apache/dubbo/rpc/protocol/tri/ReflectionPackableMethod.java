@@ -37,7 +37,6 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.lang.reflect.ParameterizedType;
 import java.lang.reflect.Type;
-import java.nio.charset.StandardCharsets;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Iterator;
@@ -47,7 +46,9 @@ import com.google.protobuf.CodedOutputStream;
 import com.google.protobuf.Message;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.ByteBufOutputStream;
+import io.netty.buffer.ByteBufUtil;
 import io.netty.buffer.PooledByteBufAllocator;
+import io.netty.buffer.Unpooled;
 
 import static org.apache.dubbo.common.constants.CommonConstants.$ECHO;
 import static org.apache.dubbo.common.utils.ProtobufUtils.isProtobufClass;
@@ -436,21 +437,27 @@ public class ReflectionPackableMethod implements PackableMethod {
         }
     }
 
+    /**
+     * Encodes a TripleRequestWrapper three ways, for three needs: {@link #pack(Object)} as an array,
+     * {@link #pack(Object, OutputStream)} in bounded chunks for deferred encoding, and {@link #packTo} straight into
+     * a frame. {@code DirectPackTest} checks that they decode to the same message.
+     */
     private static class WrapRequestPack implements DirectPack {
 
-        // field 2 of TripleRequestWrapper, wire type 2
-        private static final int ARG_TAG = (2 << 3) | 2;
-        // A length-delimited field needs its length before its bytes, and the length of a serialized argument is
-        // known only after it is written. So the length gets a fixed 5 byte varint slot that is filled in later.
-        // Every protobuf parser reads a padded varint, and so does TripleCustomerProtocolWrapper.
-        private static final int LENGTH_SLOT = 5;
-
-        // Size of the last request: the next one is expected to be about as big, so its buffer does not grow.
-        // ceiling: one huge request raises the hint for the next calls, up to MAX_HINT. A better estimate needs
-        // a per-call size, which only the serializer knows.
-        private static final int MAX_HINT = 1 << 20;
+        private static final int ARGUMENT_TAG = ProtobufWriter.lengthDelimitedTag(2);
         private static final int STAGING_START = 256;
-        private volatile int lastSize;
+        // ceiling: one huge request raises the size hint of the next calls, up to MAX_HINT, and each of them
+        // reserves that much. A better estimate needs the size of this call, which only the serializer knows.
+        private static final int MAX_HINT = 256 * 1024;
+
+        // The fixed parts of the wrapper, encoded once: field 1 (serialize type) and the field 3 entries (argument
+        // types) that follow the arguments.
+        private final byte[] serializeTypeField;
+        private final byte[] argumentTypeFields;
+
+        // Packed size of the last request: the next one is expected to be about as big, so its buffer does not
+        // grow. Written by packTo, read by sizeHint. Not volatile: it only sizes a buffer, and a stale value is fine.
+        private int lastPackedSize;
 
         private final String serialize;
         private final MultipleSerialization multipleSerialization;
@@ -472,6 +479,20 @@ public class ReflectionPackableMethod implements PackableMethod {
             this.argumentsType =
                     Stream.of(actualRequestTypes).map(Class::getName).toArray(String[]::new);
             this.singleArgument = singleArgument;
+            this.serializeTypeField = stringFields(1, this.serialize);
+            this.argumentTypeFields = stringFields(3, argumentsType);
+        }
+
+        private static byte[] stringFields(int field, String... values) {
+            ByteBuf buf = Unpooled.buffer();
+            try {
+                for (String value : values) {
+                    ProtobufWriter.writeString(buf, field, value);
+                }
+                return ByteBufUtil.getBytes(buf);
+            } finally {
+                buf.release();
+            }
         }
 
         @Override
@@ -481,29 +502,30 @@ public class ReflectionPackableMethod implements PackableMethod {
 
         @Override
         public int sizeHint(Object obj) {
-            int last = lastSize;
-            return last == 0 ? -1 : (int) Math.min(MAX_HINT, last + (last >> 3L));
+            int last = lastPackedSize;
+            return last == 0 ? -1 : Math.min(MAX_HINT, last + (last >> 3));
         }
 
         @Override
         public void packTo(Object obj, ByteBuf out) throws IOException {
-            Object[] arguments = singleArgument ? new Object[] {obj} : (Object[]) obj;
             int start = out.writerIndex();
-            writeString(out, 1, serialize);
+            out.writeBytes(serializeTypeField);
             if (actualRequestTypes != null && actualRequestTypes.length > 0) {
+                // no array of the arguments for the common single argument: this runs on every call
+                Object[] arguments = singleArgument ? null : (Object[]) obj;
+                int count = singleArgument ? 1 : arguments.length;
                 ByteBufOutputStream argumentOut = new ByteBufOutputStream(out);
-                for (int i = 0; i < arguments.length; i++) {
-                    out.writeByte(ARG_TAG);
+                for (int i = 0; i < count; i++) {
+                    out.writeByte(ARGUMENT_TAG);
                     int slot = out.writerIndex();
-                    out.writeZero(LENGTH_SLOT);
-                    multipleSerialization.serialize(url, serialize, actualRequestTypes[i], arguments[i], argumentOut);
-                    setPaddedVarint(out, slot, out.writerIndex() - slot - LENGTH_SLOT);
+                    out.writeZero(ProtobufWriter.LENGTH_SLOT);
+                    multipleSerialization.serialize(
+                            url, serialize, actualRequestTypes[i], singleArgument ? obj : arguments[i], argumentOut);
+                    ProtobufWriter.setPaddedVarint(out, slot, out.writerIndex() - slot - ProtobufWriter.LENGTH_SLOT);
                 }
             }
-            for (String type : argumentsType) {
-                writeString(out, 3, type);
-            }
-            lastSize = out.writerIndex() - start;
+            out.writeBytes(argumentTypeFields);
+            lastPackedSize = out.writerIndex() - start;
         }
 
         @Override
@@ -517,30 +539,6 @@ public class ReflectionPackableMethod implements PackableMethod {
             } finally {
                 staged.release();
             }
-        }
-
-        private static void writeString(ByteBuf out, int field, String value) {
-            byte[] bytes = value.getBytes(StandardCharsets.UTF_8);
-            out.writeByte((field << 3) | 2);
-            writeVarint(out, bytes.length);
-            out.writeBytes(bytes);
-        }
-
-        private static void writeVarint(ByteBuf out, int value) {
-            while ((value & ~0x7F) != 0) {
-                out.writeByte((value & 0x7F) | 0x80);
-                value >>>= 7;
-            }
-            out.writeByte(value);
-        }
-
-        /** Fill the slot with {@code value} as a varint of exactly {@link #LENGTH_SLOT} bytes. */
-        private static void setPaddedVarint(ByteBuf out, int index, int value) {
-            for (int i = 0; i < LENGTH_SLOT - 1; i++) {
-                out.setByte(index + i, (value & 0x7F) | 0x80);
-                value >>>= 7;
-            }
-            out.setByte(index + LENGTH_SLOT - 1, value);
         }
 
         @Override
@@ -557,7 +555,7 @@ public class ReflectionPackableMethod implements PackableMethod {
                             .asException();
                 }
                 SerializedRequest.Buffer output = (SerializedRequest.Buffer) out;
-                Object[] arguments = singleArgument ? new Object[] {obj} : (Object[]) obj;
+                Object[] arguments = argumentsOf(obj);
                 CodedOutputStream wire = CodedOutputStream.newInstance(out, 256);
                 wire.writeString(1, serialize);
                 wire.flush();
@@ -577,13 +575,12 @@ public class ReflectionPackableMethod implements PackableMethod {
             }
         }
 
+        private Object[] argumentsOf(Object obj) {
+            return singleArgument ? new Object[] {obj} : (Object[]) obj;
+        }
+
         private TripleCustomerProtocolWrapper.TripleRequestWrapper buildWrapper(Object obj) throws IOException {
-            Object[] arguments;
-            if (singleArgument) {
-                arguments = new Object[] {obj};
-            } else {
-                arguments = (Object[]) obj;
-            }
+            Object[] arguments = argumentsOf(obj);
             TripleCustomerProtocolWrapper.TripleRequestWrapper.Builder builder =
                     TripleCustomerProtocolWrapper.TripleRequestWrapper.Builder.newBuilder();
             builder.setSerializeType(serialize);

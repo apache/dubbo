@@ -83,7 +83,7 @@ class Http1TripleClientTest {
                 .method("POST")
                 .path("/svc/method")
                 .authority("127.0.0.1:" + server.getAddress().getPort()));
-        stream.sendMessage(MessageFramer.frame(stream.allocator(), MessagePayloads.bytes(message), compressor, false)
+        stream.sendMessage(MessageFramer.frameHttpBody(stream.allocator(), MessagePayloads.bytes(message), compressor)
                 .buf());
         stream.halfClose();
         assertTrue(received.await(10, TimeUnit.SECONDS), "the server received no request");

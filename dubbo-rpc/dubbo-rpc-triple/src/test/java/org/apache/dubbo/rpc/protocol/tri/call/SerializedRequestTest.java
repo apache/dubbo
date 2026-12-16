@@ -279,10 +279,10 @@ class SerializedRequestTest {
                 .packRequest(any(), any());
         SerializedRequest request = SerializedRequest.encode(method, "request", allocation, () -> false);
         allocation.reserve(4096);
-        assertThrows(RuntimeException.class, request::copyForSend);
+        assertThrows(RuntimeException.class, request::reserveForSend);
         assertEquals(12288, live.get());
         allocation.release(4096);
-        SerializedRequest.ByteCopy copy = request.copyForSend();
+        SerializedRequest.SendReservation copy = request.reserveForSend();
         assertEquals(16384, live.get());
         allocation.release(8192); // The deferred gate releases its marker, but the transport still owns its copy.
         assertEquals(8192, live.get());

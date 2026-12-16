@@ -60,11 +60,11 @@ public final class MessageFramer {
     /** A finished frame and the size its message had before compression. */
     public static final class Framed {
         private final ByteBuf buf;
-        private final int payloadSize;
+        private final int uncompressedSize;
 
-        private Framed(ByteBuf buf, int payloadSize) {
+        private Framed(ByteBuf buf, int uncompressedSize) {
             this.buf = buf;
-            this.payloadSize = payloadSize;
+            this.uncompressedSize = uncompressedSize;
         }
 
         /** The frame. The owner must release it or hand it on. */
@@ -73,16 +73,32 @@ public final class MessageFramer {
         }
 
         /** Size of the message before compression, without the frame header. */
-        public int payloadSize() {
-            return payloadSize;
+        public int uncompressedSize() {
+            return uncompressedSize;
         }
     }
 
     /**
-     * @param grpcHeader true for a gRPC frame (flag and length before the payload), false for a plain HTTP body
+     * A gRPC frame: compressed flag, length, payload.
+     *
      * @throws Exception if the payload cannot be written or compressed; the buffer is released then
      */
-    public static Framed frame(
+    public static Framed frameGrpc(ByteBufAllocator alloc, MessagePayload payload, Compressor compressor)
+            throws Exception {
+        return frame(alloc, payload, compressor, true);
+    }
+
+    /**
+     * A plain HTTP body: the payload without a frame header.
+     *
+     * @throws Exception if the payload cannot be written or compressed; the buffer is released then
+     */
+    public static Framed frameHttpBody(ByteBufAllocator alloc, MessagePayload payload, Compressor compressor)
+            throws Exception {
+        return frame(alloc, payload, compressor, false);
+    }
+
+    private static Framed frame(
             ByteBufAllocator alloc, MessagePayload payload, Compressor compressor, boolean grpcHeader)
             throws Exception {
         boolean compressing = !Identity.MESSAGE_ENCODING.equals(compressor.getMessageEncoding());
@@ -95,11 +111,12 @@ public final class MessageFramer {
                 buf.writeByte(compressing ? 1 : 0);
                 buf.writeInt(0); // the length is known only after the payload is written
             }
-            int payloadSize = compressing ? writeCompressed(buf, payload, compressor) : writeIdentity(buf, payload);
+            int uncompressedSize =
+                    compressing ? writeCompressed(buf, payload, compressor) : writeIdentity(buf, payload);
             if (grpcHeader) {
                 buf.setInt(LENGTH_OFFSET, buf.readableBytes() - HEADER_LENGTH);
             }
-            return new Framed(buf, payloadSize);
+            return new Framed(buf, uncompressedSize);
         } catch (Throwable t) {
             buf.release();
             throw t;

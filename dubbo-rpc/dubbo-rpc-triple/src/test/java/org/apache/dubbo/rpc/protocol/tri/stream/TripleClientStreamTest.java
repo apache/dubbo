@@ -117,7 +117,7 @@ class TripleClientStreamTest {
         // enqueue should have been called twice: CreateStreamQueueCommand and InitOnReadyQueueCommand
         verify(writeQueue, times(2)).enqueue(any(QueuedCommand.class));
         stream.sendMessage(
-                MessageFramer.frame(stream.allocator(), MessagePayloads.bytes(new byte[0]), Compressor.NONE, true)
+                MessageFramer.frameGrpc(stream.allocator(), MessagePayloads.bytes(new byte[0]), Compressor.NONE)
                         .buf());
         verify(writeQueue).enqueueFuture(any(DataQueueCommand.class), any(Executor.class));
         verify(writeQueue, times(2)).enqueueFuture(any(QueuedCommand.class), any(Executor.class));

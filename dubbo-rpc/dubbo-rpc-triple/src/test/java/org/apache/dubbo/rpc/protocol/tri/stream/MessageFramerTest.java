@@ -60,14 +60,17 @@ class MessageFramerTest {
     }
 
     private static MessageFramer.Framed frame(byte[] payload, Compressor compressor, boolean grpc) throws Exception {
-        return MessageFramer.frame(ALLOC, MessagePayloads.bytes(payload), compressor, grpc);
+        MessagePayload message = MessagePayloads.bytes(payload);
+        return grpc
+                ? MessageFramer.frameGrpc(ALLOC, message, compressor)
+                : MessageFramer.frameHttpBody(ALLOC, message, compressor);
     }
 
     @Test
     void identityFrameIsFlagLengthAndPayload() throws Exception {
         MessageFramer.Framed framed = frame(PAYLOAD, Identity.IDENTITY, true);
         ByteBuf buf = framed.buf();
-        assertEquals(PAYLOAD.length, framed.payloadSize());
+        assertEquals(PAYLOAD.length, framed.uncompressedSize());
         assertEquals(0, buf.readByte());
         assertEquals(PAYLOAD.length, buf.readInt());
         assertArrayEquals(PAYLOAD, bytes(buf));
@@ -78,7 +81,7 @@ class MessageFramerTest {
     void gzipLengthIsTheCompressedLengthAndPayloadSizeIsTheRawLength() throws Exception {
         MessageFramer.Framed framed = frame(PAYLOAD, new Gzip(), true);
         ByteBuf buf = framed.buf();
-        assertEquals(PAYLOAD.length, framed.payloadSize());
+        assertEquals(PAYLOAD.length, framed.uncompressedSize());
         assertEquals(1, buf.readByte());
         int length = buf.readInt();
         assertEquals(length, buf.readableBytes());
@@ -99,7 +102,7 @@ class MessageFramerTest {
     void emptyMessageStaysEmptyEvenWhenCompressed() throws Exception {
         MessageFramer.Framed framed = frame(new byte[0], new Gzip(), true);
         ByteBuf buf = framed.buf();
-        assertEquals(0, framed.payloadSize());
+        assertEquals(0, framed.uncompressedSize());
         assertEquals(MessageFramer.HEADER_LENGTH, buf.readableBytes());
         assertEquals(1, buf.readByte());
         assertEquals(0, buf.readInt());
@@ -139,7 +142,7 @@ class MessageFramerTest {
                 out.write(big);
             }
         };
-        ByteBuf buf = MessageFramer.frame(ALLOC, lying, Identity.IDENTITY, true).buf();
+        ByteBuf buf = MessageFramer.frameGrpc(ALLOC, lying, Identity.IDENTITY).buf();
         buf.skipBytes(MessageFramer.HEADER_LENGTH);
         assertArrayEquals(big, bytes(buf));
         buf.release();
@@ -166,7 +169,7 @@ class MessageFramerTest {
                 throw new AssertionError("an identity frame must not take the stream path");
             }
         };
-        MessageFramer.Framed framed = MessageFramer.frame(ALLOC, payload, Identity.IDENTITY, true);
+        MessageFramer.Framed framed = MessageFramer.frameGrpc(ALLOC, payload, Identity.IDENTITY);
         assertEquals(framed.buf(), seen.get());
         framed.buf().release();
     }
@@ -195,7 +198,7 @@ class MessageFramerTest {
                 throw new IOException("boom");
             }
         };
-        assertThrows(IOException.class, () -> MessageFramer.frame(alloc, failing, Identity.IDENTITY, true));
+        assertThrows(IOException.class, () -> MessageFramer.frameGrpc(alloc, failing, Identity.IDENTITY));
         assertEquals(0, allocated.get().refCnt());
     }
 
@@ -223,8 +226,7 @@ class MessageFramerTest {
                 };
             }
         };
-        assertThrows(
-                IOException.class, () -> MessageFramer.frame(alloc, MessagePayloads.bytes(PAYLOAD), failing, true));
+        assertThrows(IOException.class, () -> MessageFramer.frameGrpc(alloc, MessagePayloads.bytes(PAYLOAD), failing));
         assertEquals(0, allocated.get().refCnt());
     }
 }
