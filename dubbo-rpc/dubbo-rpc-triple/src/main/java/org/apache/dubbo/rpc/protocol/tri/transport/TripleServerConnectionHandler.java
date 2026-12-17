@@ -29,11 +29,13 @@ import java.util.concurrent.TimeUnit;
 
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelPromise;
+import io.netty.handler.codec.http2.DefaultHttp2PingFrame;
 import io.netty.handler.codec.http2.DefaultHttp2ResetFrame;
 import io.netty.handler.codec.http2.Http2ChannelDuplexHandler;
 import io.netty.handler.codec.http2.Http2Error;
 import io.netty.handler.codec.http2.Http2GoAwayFrame;
 import io.netty.handler.codec.http2.Http2PingFrame;
+import io.netty.handler.timeout.IdleStateEvent;
 import io.netty.util.ReferenceCountUtil;
 import io.netty.util.concurrent.ScheduledFuture;
 
@@ -53,6 +55,11 @@ public class TripleServerConnectionHandler extends Http2ChannelDuplexHandler {
         QUIET_EXCEPTIONS_CLASS.add(SocketException.class);
     }
 
+    /**
+     * Opaque data of the PING that checks whether the peer of an idle connection is still there.
+     */
+    static final long KEEPALIVE_PING = 0x97ACEF002L;
+
     private GracefulShutdown gracefulShutdown;
 
     private final long maxConnectionAge;
@@ -62,6 +69,8 @@ public class TripleServerConnectionHandler extends Http2ChannelDuplexHandler {
     private ScheduledFuture<?> maxConnectionAgeFuture;
 
     private ScheduledFuture<?> maxConnectionAgeGraceFuture;
+
+    private boolean keepAlivePingOutstanding;
 
     public TripleServerConnectionHandler() {
         this(-1L, 10_000L);
@@ -121,6 +130,8 @@ public class TripleServerConnectionHandler extends Http2ChannelDuplexHandler {
 
     @Override
     public void channelRead(ChannelHandlerContext ctx, Object msg) throws Exception {
+        // any frame from the peer, including the ACK of a keepalive PING, shows that it is still there
+        keepAlivePingOutstanding = false;
         if (msg instanceof Http2PingFrame) {
             if (((Http2PingFrame) msg).content() == GRACEFUL_SHUTDOWN_PING) {
                 if (gracefulShutdown == null) {
@@ -176,11 +187,12 @@ public class TripleServerConnectionHandler extends Http2ChannelDuplexHandler {
     /**
      * Handle user events triggered on the channel.
      * <p>
-     * This method specifically handles {@link ReadOnlyEvent} for graceful shutdown:
+     * This method handles {@link ReadOnlyEvent} for graceful shutdown and {@link IdleStateEvent} for idle connections:
      * </p>
      * <ul>
      *   <li>When a {@link ReadOnlyEvent} is received, send a GOAWAY frame to the client
      *       indicating that the server is entering read-only mode and will not accept new streams.</li>
+     *   <li>An {@link IdleStateEvent} is handled by {@link #onIdle(ChannelHandlerContext)} and not passed on.</li>
      *   <li>Other events are delegated to the superclass handler.</li>
      * </ul>
      * <p>
@@ -195,6 +207,11 @@ public class TripleServerConnectionHandler extends Http2ChannelDuplexHandler {
      */
     @Override
     public void userEventTriggered(ChannelHandlerContext ctx, Object evt) throws Exception {
+        if (evt instanceof IdleStateEvent) {
+            // Consumed here, so that NettyServerHandler does not close a connection whose streams are only quiet.
+            onIdle(ctx);
+            return;
+        }
         if (evt instanceof ReadOnlyEvent) {
             GracefulShutdown.sendGoAwayFrame(ctx);
             if (logger.isDebugEnabled()) {
@@ -203,6 +220,46 @@ public class TripleServerConnectionHandler extends Http2ChannelDuplexHandler {
             return;
         }
         super.userEventTriggered(ctx, evt);
+    }
+
+    /**
+     * Handle the idle event of the IdleStateHandler that NettyPortUnificationServer installs on every connection
+     * (nothing read or written for close.timeout).
+     * <ul>
+     *   <li>No active streams: close the connection through the graceful shutdown in {@link #close}, which sends
+     *       GOAWAY first.</li>
+     *   <li>Active streams, or a graceful shutdown still in progress: a server stream or an SSE response may stay
+     *       quiet for a long time, so send a PING instead.</li>
+     *   <li>Nothing read since that PING, for a whole idle period: the peer is gone. Close without waiting for it,
+     *       bounded by the codec's graceful shutdown timeout.</li>
+     * </ul>
+     */
+    private void onIdle(ChannelHandlerContext ctx) throws Exception {
+        if (keepAlivePingOutstanding) {
+            if (logger.isInfoEnabled()) {
+                logger.info("Connection {} did not answer the keepalive PING, closing it", ctx.channel());
+            }
+            ctx.close();
+            return;
+        }
+        if (gracefulShutdown == null && !hasActiveStreams()) {
+            if (logger.isInfoEnabled()) {
+                logger.info("Connection {} has been idle without active streams, closing it", ctx.channel());
+            }
+            ctx.channel().close();
+            return;
+        }
+        keepAlivePingOutstanding = true;
+        ctx.writeAndFlush(new DefaultHttp2PingFrame(KEEPALIVE_PING));
+    }
+
+    private boolean hasActiveStreams() throws Exception {
+        boolean[] found = new boolean[1];
+        forEachActiveStream(stream -> {
+            found[0] = true;
+            return false;
+        });
+        return found[0];
     }
 
     @Override

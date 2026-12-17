@@ -33,6 +33,10 @@ import org.apache.dubbo.rpc.protocol.tri.transport.TripleServerConnectionHandler
 import java.util.ArrayList;
 import java.util.List;
 
+import io.netty.channel.ChannelHandlerContext;
+import io.netty.channel.ChannelInboundHandlerAdapter;
+import io.netty.channel.embedded.EmbeddedChannel;
+import io.netty.handler.timeout.IdleStateEvent;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
@@ -43,7 +47,7 @@ import static org.mockito.Mockito.when;
 
 /**
  * Verifies that the server pipeline wires the max-connection-age settings from
- * {@link TripleConfig} into {@link TripleServerConnectionHandler}.
+ * {@link TripleConfig} into {@link TripleServerConnectionHandler}, and that its handlers deal with idle events.
  */
 class TripleHttp2ProtocolPipelineTest {
 
@@ -127,5 +131,30 @@ class TripleHttp2ProtocolPipelineTest {
         java.lang.reflect.Field ageField = TripleServerConnectionHandler.class.getDeclaredField("maxConnectionAge");
         ageField.setAccessible(true);
         Assertions.assertEquals(-1L, ageField.getLong(connectionHandler));
+    }
+
+    @Test
+    void testIdleEventIsHandledBeforeTheTailOfTheServerPipeline() {
+        List<Object> idleEvents = new ArrayList<>();
+        // handlers are added to an already active channel, as on a port-unification connection
+        EmbeddedChannel channel = new EmbeddedChannel();
+        for (ChannelHandler handler : configureServerPipeline(-1L, 10_000L)) {
+            channel.pipeline()
+                    .addLast((io.netty.channel.ChannelHandler) ((ChannelHandlerPretender) handler).getRealHandler());
+        }
+        // stands in for the NettyServerHandler that NettyConfigOperator appends, which closes on an idle event
+        channel.pipeline().addLast(new ChannelInboundHandlerAdapter() {
+            @Override
+            public void userEventTriggered(ChannelHandlerContext ctx, Object evt) {
+                if (evt instanceof IdleStateEvent) {
+                    idleEvents.add(evt);
+                }
+            }
+        });
+
+        channel.pipeline().fireUserEventTriggered(IdleStateEvent.ALL_IDLE_STATE_EVENT);
+
+        Assertions.assertTrue(idleEvents.isEmpty(), "the HTTP/2 handlers must decide what an idle connection means");
+        channel.finishAndReleaseAll();
     }
 }

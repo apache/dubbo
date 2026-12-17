@@ -25,9 +25,11 @@ import org.apache.dubbo.rpc.model.ApplicationModel;
 import org.apache.dubbo.rpc.model.FrameworkModel;
 
 import java.net.Socket;
+import java.util.Collections;
 import java.util.concurrent.TimeUnit;
 
 import io.netty.channel.ChannelHandlerContext;
+import io.netty.channel.embedded.EmbeddedChannel;
 import io.netty.handler.timeout.IdleStateEvent;
 import io.netty.handler.timeout.IdleStateHandler;
 import org.awaitility.Awaitility;
@@ -42,8 +44,8 @@ import static org.apache.dubbo.common.constants.CommonConstants.EXT_PROTOCOL;
  * connections, because it reports {@code canHandleIdle() == true} while installing no idle detection.
  * <p>
  * The former behavior suppresses {@code HeaderExchangeServer}'s CloseTimerTask fallback and leaves dead
- * sockets in ESTABLISHED forever. An accepted child channel must carry an {@link IdleStateHandler} and must
- * be closed when a all-idle event fires, matching the plain NettyServer and the netty3 port unification server.
+ * sockets in ESTABLISHED forever. An accepted child channel must carry an {@link IdleStateHandler}. Before the
+ * protocol is detected an all-idle event closes the channel; afterwards the protocol's handlers decide.
  */
 class NettyPortUnificationServerIdleTest {
 
@@ -56,6 +58,31 @@ class NettyPortUnificationServerIdleTest {
         handler.userEventTriggered(context, event);
 
         Mockito.verify(context).fireUserEventTriggered(event);
+        Mockito.verify(context, Mockito.never()).close();
+    }
+
+    @Test
+    void closesIdleChannelBeforeProtocolDetected() {
+        EmbeddedChannel channel = new EmbeddedChannel(new NettyPortUnificationServerHandler(
+                null, true, Collections.emptyMap(), null, Collections.emptyMap(), Collections.emptyMap()));
+
+        channel.pipeline().fireUserEventTriggered(IdleStateEvent.FIRST_ALL_IDLE_STATE_EVENT);
+        channel.runPendingTasks();
+
+        Assertions.assertFalse(channel.isOpen(), "a connection that never picked a protocol should be closed");
+        channel.finishAndReleaseAll();
+    }
+
+    @Test
+    void forwardsIdleEventsWithoutClosingChannel() throws Exception {
+        // Once the protocol is detected its handlers decide what to do with an idle connection: an HTTP/2
+        // connection with a quiet open stream must not be closed here.
+        NettyChannelHandler handler = new NettyChannelHandler(null, null, null);
+        ChannelHandlerContext context = Mockito.mock(ChannelHandlerContext.class);
+
+        handler.userEventTriggered(context, IdleStateEvent.ALL_IDLE_STATE_EVENT);
+
+        Mockito.verify(context).fireUserEventTriggered(IdleStateEvent.ALL_IDLE_STATE_EVENT);
         Mockito.verify(context, Mockito.never()).close();
     }
 
@@ -89,7 +116,8 @@ class NettyPortUnificationServerIdleTest {
                     clientChannel.pipeline().get(IdleStateHandler.class),
                     "accepted channel has no IdleStateHandler, so half-open sockets are never reclaimed");
 
-            // Firing the all-idle event must close the socket and unregister the Dubbo channel.
+            // Firing the all-idle event must close the socket and unregister the Dubbo channel. The client has not
+            // sent anything, so the protocol is not detected yet and NettyPortUnificationServerHandler closes it.
             clientChannel.pipeline().fireUserEventTriggered(IdleStateEvent.ALL_IDLE_STATE_EVENT);
 
             Awaitility.await().atMost(10, TimeUnit.SECONDS).untilAsserted(() -> {

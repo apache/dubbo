@@ -20,15 +20,23 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
 
+import io.netty.buffer.ByteBuf;
 import io.netty.channel.ChannelHandlerContext;
+import io.netty.channel.ChannelInboundHandlerAdapter;
 import io.netty.channel.ChannelOutboundHandlerAdapter;
 import io.netty.channel.ChannelPromise;
 import io.netty.channel.embedded.EmbeddedChannel;
+import io.netty.handler.codec.http2.DefaultHttp2Headers;
+import io.netty.handler.codec.http2.DefaultHttp2HeadersFrame;
+import io.netty.handler.codec.http2.DefaultHttp2PingFrame;
+import io.netty.handler.codec.http2.Http2ChannelDuplexHandler;
 import io.netty.handler.codec.http2.Http2Error;
 import io.netty.handler.codec.http2.Http2FrameCodec;
 import io.netty.handler.codec.http2.Http2FrameCodecBuilder;
+import io.netty.handler.codec.http2.Http2FrameStream;
 import io.netty.handler.codec.http2.Http2GoAwayFrame;
 import io.netty.handler.codec.http2.Http2PingFrame;
+import io.netty.handler.timeout.IdleStateEvent;
 import io.netty.util.ReferenceCountUtil;
 import io.netty.util.concurrent.MockTicker;
 import io.netty.util.concurrent.Ticker;
@@ -73,6 +81,55 @@ class TripleServerConnectionHandlerTest {
         void releaseAll() {
             frames.forEach(ReferenceCountUtil::release);
             frames.clear();
+        }
+    }
+
+    /** Records the idle events that get past the handler under test. */
+    private static class IdleEventRecorder extends ChannelInboundHandlerAdapter {
+        final List<Object> events = new ArrayList<>();
+
+        @Override
+        public void userEventTriggered(ChannelHandlerContext ctx, Object evt) {
+            if (evt instanceof IdleStateEvent) {
+                events.add(evt);
+            }
+        }
+    }
+
+    /** HTTP/2 client whose encoded frames are fed into the server channel. */
+    private static class Client extends Http2ChannelDuplexHandler {
+        private final EmbeddedChannel channel;
+
+        Client() {
+            channel = new EmbeddedChannel(Http2FrameCodecBuilder.forClient().build(), this);
+        }
+
+        void openStream(EmbeddedChannel server) {
+            Http2FrameStream stream = newStream();
+            channel.writeOutbound(new DefaultHttp2HeadersFrame(
+                            new DefaultHttp2Headers()
+                                    .method("POST")
+                                    .scheme("http")
+                                    .path("/service/watch"),
+                            false)
+                    .stream(stream));
+            sendTo(server);
+        }
+
+        void ackPing(EmbeddedChannel server, long content) {
+            channel.writeOutbound(new DefaultHttp2PingFrame(content, true));
+            sendTo(server);
+        }
+
+        private void sendTo(EmbeddedChannel server) {
+            ByteBuf buf;
+            while ((buf = channel.readOutbound()) != null) {
+                server.writeInbound(buf);
+            }
+        }
+
+        void close() {
+            channel.finishAndReleaseAll();
         }
     }
 
@@ -192,5 +249,102 @@ class TripleServerConnectionHandlerTest {
             capture.releaseAll();
             channel.finishAndReleaseAll();
         }
+    }
+
+    @Test
+    void testIdleConnectionWithoutStreamsIsClosedWithGoAway() {
+        FrameCapture capture = new FrameCapture();
+        IdleEventRecorder recorder = new IdleEventRecorder();
+        EmbeddedChannel channel = new EmbeddedChannel(
+                Http2FrameCodecBuilder.forServer().build(), capture, new TripleServerConnectionHandler(), recorder);
+        drainChannelOutbound(channel);
+
+        channel.pipeline().fireUserEventTriggered(IdleStateEvent.ALL_IDLE_STATE_EVENT);
+
+        Http2GoAwayFrame goAway = capture.pollGoAway();
+        Assertions.assertNotNull(goAway, "an idle connection without streams should be closed with GOAWAY");
+        Assertions.assertEquals(Http2Error.NO_ERROR.code(), goAway.errorCode());
+        goAway.release();
+        Assertions.assertTrue(recorder.events.isEmpty(), "the idle event must not reach NettyServerHandler");
+
+        channel.finishAndReleaseAll();
+        capture.releaseAll();
+    }
+
+    @Test
+    void testIdleConnectionWithQuietStreamIsPingedInsteadOfClosed() {
+        MockTicker ticker = Ticker.newMockTicker();
+        FrameCapture capture = new FrameCapture();
+        IdleEventRecorder recorder = new IdleEventRecorder();
+        EmbeddedChannel channel = EmbeddedChannel.builder()
+                .ticker(ticker)
+                .handlers(
+                        Http2FrameCodecBuilder.forServer().build(),
+                        capture,
+                        new TripleServerConnectionHandler(),
+                        recorder)
+                .build();
+        drainChannelOutbound(channel);
+        Client client = new Client();
+        client.openStream(channel);
+        drainChannelOutbound(channel);
+
+        channel.pipeline().fireUserEventTriggered(IdleStateEvent.ALL_IDLE_STATE_EVENT);
+
+        Http2PingFrame ping = capture.pollPing();
+        Assertions.assertNotNull(ping, "an idle connection with an open stream should be probed with PING");
+        Assertions.assertFalse(ping.ack());
+        Assertions.assertEquals(TripleServerConnectionHandler.KEEPALIVE_PING, ping.content());
+        Assertions.assertNull(capture.pollGoAway(), "a connection with an open stream must not be closed");
+        Assertions.assertTrue(channel.isActive());
+        Assertions.assertTrue(recorder.events.isEmpty(), "the idle event must not reach NettyServerHandler");
+
+        // The peer answers, so the next idle period gets another PING rather than a close.
+        client.ackPing(channel, TripleServerConnectionHandler.KEEPALIVE_PING);
+        channel.pipeline().fireUserEventTriggered(IdleStateEvent.ALL_IDLE_STATE_EVENT);
+        Assertions.assertNotNull(capture.pollPing());
+        Assertions.assertNull(capture.pollGoAway());
+
+        // Nothing read for a whole idle period after that PING: the peer is gone. The close does not wait for a
+        // PING ACK; it is bounded by the codec's graceful shutdown timeout (30 s by default).
+        channel.pipeline().fireUserEventTriggered(IdleStateEvent.ALL_IDLE_STATE_EVENT);
+        Assertions.assertNull(capture.pollPing());
+        ticker.advance(30, TimeUnit.SECONDS);
+        channel.runScheduledPendingTasks();
+        Assertions.assertFalse(channel.isOpen(), "a connection that does not answer the PING should be closed");
+
+        client.close();
+        channel.finishAndReleaseAll();
+        capture.releaseAll();
+    }
+
+    @Test
+    void testIdleDuringStuckGracefulShutdownIsBounded() {
+        FrameCapture capture = new FrameCapture();
+        EmbeddedChannel channel = newChannel(new TripleServerConnectionHandler(), capture, Ticker.newMockTicker());
+        drainChannelOutbound(channel);
+
+        // Starts the graceful shutdown, which then waits for its PING ACK (FrameCapture never sends the frames).
+        channel.pipeline().fireUserEventTriggered(IdleStateEvent.ALL_IDLE_STATE_EVENT);
+        Http2GoAwayFrame goAway = capture.pollGoAway();
+        Assertions.assertNotNull(goAway);
+        goAway.release();
+        Assertions.assertEquals(
+                GracefulShutdown.GRACEFUL_SHUTDOWN_PING, capture.pollPing().content());
+
+        // Still not closed one idle period later: check the peer instead of starting another shutdown.
+        channel.pipeline().fireUserEventTriggered(IdleStateEvent.ALL_IDLE_STATE_EVENT);
+        Assertions.assertNull(capture.pollGoAway());
+        Assertions.assertEquals(
+                TripleServerConnectionHandler.KEEPALIVE_PING, capture.pollPing().content());
+        Assertions.assertTrue(channel.isOpen());
+
+        // No answer either: close.
+        channel.pipeline().fireUserEventTriggered(IdleStateEvent.ALL_IDLE_STATE_EVENT);
+        channel.runPendingTasks();
+        Assertions.assertFalse(channel.isOpen());
+
+        channel.finishAndReleaseAll();
+        capture.releaseAll();
     }
 }
