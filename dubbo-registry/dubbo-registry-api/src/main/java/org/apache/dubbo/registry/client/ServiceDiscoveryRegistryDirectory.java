@@ -466,34 +466,54 @@ public class ServiceDiscoveryRegistryDirectory<T> extends DynamicDirectory<T> {
                 localUrlInvokerMap.forEach(oldUrlInvokerMap::put);
             }
             long conversionStarted = System.nanoTime();
+            // matchedCount[0]: instances matching the consumer; matchedCount[1]: of those, explicitly disabled.
+            int[] matchedCount = new int[2];
             Map<ProtocolServiceKeyWithAddress, Invoker<T>> newUrlInvokerMap =
-                    toInvokers(oldUrlInvokerMap, invokerUrls); // Translate url list to Invoker map
+                    toInvokers(oldUrlInvokerMap, invokerUrls, matchedCount); // Translate url list to Invoker map
             diagnostics.converted(invokerUrls.size(), newUrlInvokerMap.size(), conversionStarted);
             logger.info(String.format("Refreshed invoker size %s from registry %s", newUrlInvokerMap.size(), this));
 
             if (CollectionUtils.isEmptyMap(newUrlInvokerMap)) {
-                diagnostics.rejected("NO_INVOKER_CREATED", invokerUrls.size());
-                logger.error(
-                        PROTOCOL_UNSUPPORTED,
-                        "",
-                        "",
-                        "Unsupported protocol.",
-                        new IllegalStateException(String.format(
-                                "Cannot create invokers from url address list (total %s)", invokerUrls.size())));
-                return;
-            }
-            List<Invoker<T>> newInvokers = Collections.unmodifiableList(new ArrayList<>(newUrlInvokerMap.values()));
-            BitList<Invoker<T>> finalInvokers =
-                    multiGroup ? new BitList<>(toMergeInvokerList(newInvokers)) : new BitList<>(newInvokers);
-            // pre-route and build cache
-            refreshRouter(finalInvokers.clone(), () -> this.setInvokers(finalInvokers));
-            this.urlInvokerMap = newUrlInvokerMap;
+                if (matchedCount[0] > 0 && matchedCount[1] == matchedCount[0]) {
+                    // Every matched instance is explicitly disabled (e.g. via a governance
+                    // configurator). This is a deliberate disable, not an unsupported-protocol
+                    // notification, so clear the invokers instead of keeping the stale ones.
+                    logger.warn(
+                            PROTOCOL_UNSUPPORTED,
+                            "",
+                            "",
+                            String.format(
+                                    "All matched instances are disabled from registry %s, will clear all available addresses.",
+                                    this));
+                    refreshRouter(
+                            BitList.emptyList(), () -> this.forbidden = true // Forbid to access
+                            );
+                    destroyAllInvokers(); // Close all invokers
+                } else {
+                    diagnostics.rejected("NO_INVOKER_CREATED", invokerUrls.size());
+                    logger.error(
+                            PROTOCOL_UNSUPPORTED,
+                            "",
+                            "",
+                            "Unsupported protocol.",
+                            new IllegalStateException(String.format(
+                                    "Cannot create invokers from url address list (total %s)", invokerUrls.size())));
+                    return;
+                }
+            } else {
+                List<Invoker<T>> newInvokers = Collections.unmodifiableList(new ArrayList<>(newUrlInvokerMap.values()));
+                BitList<Invoker<T>> finalInvokers =
+                        multiGroup ? new BitList<>(toMergeInvokerList(newInvokers)) : new BitList<>(newInvokers);
+                // pre-route and build cache
+                refreshRouter(finalInvokers.clone(), () -> this.setInvokers(finalInvokers));
+                this.urlInvokerMap = newUrlInvokerMap;
 
-            if (oldUrlInvokerMap != null) {
-                try {
-                    destroyUnusedInvokers(oldUrlInvokerMap, newUrlInvokerMap); // Close the unused Invoker
-                } catch (Exception e) {
-                    logger.warn(PROTOCOL_FAILED_DESTROY_INVOKER, "", "", "destroyUnusedInvokers error. ", e);
+                if (oldUrlInvokerMap != null) {
+                    try {
+                        destroyUnusedInvokers(oldUrlInvokerMap, newUrlInvokerMap); // Close the unused Invoker
+                    } catch (Exception e) {
+                        logger.warn(PROTOCOL_FAILED_DESTROY_INVOKER, "", "", "destroyUnusedInvokers error. ", e);
+                    }
                 }
             }
         }
@@ -519,7 +539,7 @@ public class ServiceDiscoveryRegistryDirectory<T> extends DynamicDirectory<T> {
      * @return invokers
      */
     private Map<ProtocolServiceKeyWithAddress, Invoker<T>> toInvokers(
-            Map<ProtocolServiceKeyWithAddress, Invoker<T>> oldUrlInvokerMap, List<URL> urls) {
+            Map<ProtocolServiceKeyWithAddress, Invoker<T>> oldUrlInvokerMap, List<URL> urls, int[] matchedCount) {
         Map<ProtocolServiceKeyWithAddress, Invoker<T>> newUrlInvokerMap =
                 new ConcurrentHashMap<>(urls == null ? 1 : (int) (urls.size() / 0.75f + 1));
         if (urls == null || urls.isEmpty()) {
@@ -574,38 +594,44 @@ public class ServiceDiscoveryRegistryDirectory<T> extends DynamicDirectory<T> {
                     || !consumerProtocolServiceKey.isSameWith(matchedProtocolServiceKeys.get(0));
 
             for (ProtocolServiceKey matchedProtocolServiceKey : matchedProtocolServiceKeys) {
+                matchedCount[0]++;
                 ProtocolServiceKeyWithAddress protocolServiceKeyWithAddress = new ProtocolServiceKeyWithAddress(
                         matchedProtocolServiceKey,
                         instanceAddressURL.getInstance().getAddressIdentity());
                 Invoker<T> invoker =
                         oldUrlInvokerMap == null ? null : oldUrlInvokerMap.get(protocolServiceKeyWithAddress);
+                boolean enabled;
+                if (instanceAddressURL.hasParameter(DISABLED_KEY)) {
+                    enabled = !instanceAddressURL.getParameter(DISABLED_KEY, false);
+                } else {
+                    enabled = instanceAddressURL.getParameter(ENABLED_KEY, true);
+                }
+                if (!enabled) {
+                    matchedCount[1]++;
+                    // A disabled instance must not stay routable: do not carry the previous
+                    // invoker into the new map. It stays in oldUrlInvokerMap, so
+                    // destroyUnusedInvokers destroys it as unused.
+                    continue;
+                }
                 if (invoker == null
                         || urlChanged(
                                 invoker,
                                 instanceAddressURL,
                                 matchedProtocolServiceKey)) { // Not in the cache, refer again
                     try {
-                        boolean enabled;
-                        if (instanceAddressURL.hasParameter(DISABLED_KEY)) {
-                            enabled = !instanceAddressURL.getParameter(DISABLED_KEY, false);
+                        if (shouldWrap) {
+                            URL newConsumerUrl = ConcurrentHashMapUtils.computeIfAbsent(
+                                    customizedConsumerUrlMap, matchedProtocolServiceKey, k -> consumerUrl
+                                            .setProtocol(k.getProtocol())
+                                            .addParameter(CommonConstants.GROUP_KEY, k.getGroup())
+                                            .addParameter(CommonConstants.VERSION_KEY, k.getVersion()));
+                            RpcContext.getServiceContext().setConsumerUrl(newConsumerUrl);
+                            invoker = new InstanceWrappedInvoker<>(
+                                    protocol.refer(serviceType, instanceAddressURL),
+                                    newConsumerUrl,
+                                    matchedProtocolServiceKey);
                         } else {
-                            enabled = instanceAddressURL.getParameter(ENABLED_KEY, true);
-                        }
-                        if (enabled) {
-                            if (shouldWrap) {
-                                URL newConsumerUrl = ConcurrentHashMapUtils.computeIfAbsent(
-                                        customizedConsumerUrlMap, matchedProtocolServiceKey, k -> consumerUrl
-                                                .setProtocol(k.getProtocol())
-                                                .addParameter(CommonConstants.GROUP_KEY, k.getGroup())
-                                                .addParameter(CommonConstants.VERSION_KEY, k.getVersion()));
-                                RpcContext.getServiceContext().setConsumerUrl(newConsumerUrl);
-                                invoker = new InstanceWrappedInvoker<>(
-                                        protocol.refer(serviceType, instanceAddressURL),
-                                        newConsumerUrl,
-                                        matchedProtocolServiceKey);
-                            } else {
-                                invoker = protocol.refer(serviceType, instanceAddressURL);
-                            }
+                            invoker = protocol.refer(serviceType, instanceAddressURL);
                         }
                     } catch (Throwable t) {
                         logger.error(
@@ -615,6 +641,12 @@ public class ServiceDiscoveryRegistryDirectory<T> extends DynamicDirectory<T> {
                                 "Failed to refer invoker for interface:" + serviceType + ",url:(" + instanceAddressURL
                                         + ")" + t.getMessage(),
                                 t);
+                        if (invoker != null && oldUrlInvokerMap != null) {
+                            // Re-refer failed: keep the previous invoker as a fallback. Remove it
+                            // from oldUrlInvokerMap so destroyUnusedInvokers does not destroy the
+                            // invoker that is about to be installed as the live one.
+                            oldUrlInvokerMap.remove(protocolServiceKeyWithAddress, invoker);
+                        }
                     }
                     if (invoker != null) { // Put new invoker in cache
                         newUrlInvokerMap.put(protocolServiceKeyWithAddress, invoker);
