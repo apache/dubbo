@@ -42,6 +42,7 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.BiFunction;
 
+import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.modelcontextprotocol.server.McpAsyncServer;
 import io.modelcontextprotocol.server.McpAsyncServerExchange;
@@ -295,8 +296,19 @@ public class DubboServiceToolRegistry {
                                 mcpProvidedParameters,
                                 group,
                                 version);
-                        String resultJson = (result != null) ? result.toString() : "null";
+                        String resultJson = result != null && result.getClass().isArray()
+                                ? objectMapper.writeValueAsString(result)
+                                : String.valueOf(result);
                         return Mono.just(new McpSchema.CallToolResult(resultJson, true));
+                    } catch (JsonProcessingException e) {
+                        logger.error(
+                                LoggerCodeConstants.COMMON_UNEXPECTED_EXCEPTION,
+                                "",
+                                "",
+                                "Failed to serialize the array result of tool " + mcpTool.name(),
+                                e);
+                        return Mono.just(new McpSchema.CallToolResult(
+                                "Tool execution completed, but the array result could not be serialized.", true));
                     } catch (Exception e) {
                         logger.error(
                                 LoggerCodeConstants.COMMON_UNEXPECTED_EXCEPTION,
