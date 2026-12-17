@@ -17,14 +17,21 @@
 package org.apache.dubbo.mcp.tool;
 
 import org.apache.dubbo.common.URL;
+import org.apache.dubbo.mcp.annotations.McpTool;
+import org.apache.dubbo.mcp.annotations.McpToolParam;
 import org.apache.dubbo.mcp.core.McpServiceFilter;
+import org.apache.dubbo.rpc.model.ApplicationModel;
 import org.apache.dubbo.rpc.model.ProviderModel;
 import org.apache.dubbo.rpc.model.ServiceDescriptor;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 
 import io.modelcontextprotocol.server.McpAsyncServer;
+import io.modelcontextprotocol.server.McpServerFeatures.AsyncToolSpecification;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.Mock;
@@ -112,6 +119,122 @@ class DubboServiceToolRegistryTest {
 
         assertTrue(result > 0);
         verify(mcpServer, atLeastOnce()).addTool(any());
+    }
+
+    @Test
+    void registersInheritedToolWithItsSchemaAndCallsTheExportedInterface() {
+        Map<String, AsyncToolSpecification> tools = registerTools(Orders.class);
+
+        assertEquals(Set.of("count_orders", "get_order"), tools.keySet());
+        AsyncToolSpecification lookup = tools.get("get_order");
+        assertEquals(List.of("order_id"), lookup.tool().inputSchema().required());
+        assertTrue(lookup.tool().inputSchema().properties().containsKey("order_id"));
+
+        Map<String, Object> args = Map.of("order_id", "42");
+        lookup.call().apply(null, args).block();
+        verify(genericCaller)
+                .execute(
+                        Orders.class.getName(),
+                        "lookup",
+                        List.of("order_id"),
+                        new Class<?>[] {String.class},
+                        args,
+                        null,
+                        null);
+
+        when(mcpServer.removeTool(anyString())).thenReturn(Mono.empty());
+        registry.unregisterService(providerModel);
+        verify(mcpServer).removeTool("get_order");
+        verify(mcpServer).removeTool("count_orders");
+    }
+
+    @Test
+    void keepsOpenApiFallbackWhenOnlyInheritedToolsArePresent() {
+        Map<String, AsyncToolSpecification> tools = registerTools(InheritedOnly.class);
+
+        verify(toolConverter).convertToTools(eq(serviceDescriptor), any(), any());
+        assertTrue(tools.containsKey("get_order"));
+    }
+
+    @Test
+    void registersOnlyEnabledAnnotatedMethodsOnceAcrossADiamond() {
+        Map<String, AsyncToolSpecification> tools = registerTools(CombinedOrders.class);
+
+        assertEquals(Set.of("count_orders", "get_order"), tools.keySet());
+        verify(mcpServer, times(2)).addTool(any());
+    }
+
+    @Test
+    void respectsDisabledOverride() {
+        Map<String, AsyncToolSpecification> tools = registerTools(DisabledOrders.class);
+
+        assertEquals(Set.of("count_orders"), tools.keySet());
+    }
+
+    @Test
+    void keepsChildToolWhenAnInheritedToolHasTheSameName() {
+        Map<String, AsyncToolSpecification> tools = registerTools(ConflictingOrders.class);
+
+        assertEquals(Set.of("get_order"), tools.keySet());
+        assertTrue(tools.get("get_order").tool().inputSchema().properties().isEmpty());
+    }
+
+    private Map<String, AsyncToolSpecification> registerTools(Class<?> service) {
+        when(providerModel.getServiceModel()).thenReturn(serviceDescriptor);
+        when(providerModel.getServiceKey()).thenReturn(service.getName());
+        doReturn(service).when(serviceDescriptor).getServiceInterfaceClass();
+        when(serviceDescriptor.getInterfaceName()).thenReturn(service.getName());
+        when(providerModel.getServiceUrls())
+                .thenReturn(List.of(URL.valueOf("tri://localhost:50051/orders?mcp.enabled=true")));
+        registry = new DubboServiceToolRegistry(
+                mcpServer, toolConverter, genericCaller, new McpServiceFilter(ApplicationModel.defaultModel()));
+        Map<String, AsyncToolSpecification> tools = new HashMap<>();
+        when(mcpServer.addTool(any())).thenAnswer(invocation -> {
+            AsyncToolSpecification spec = invocation.getArgument(0);
+            tools.put(spec.tool().name(), spec);
+            return Mono.empty();
+        });
+        int count = registry.registerService(providerModel);
+        assertEquals(tools.size(), count);
+        return tools;
+    }
+
+    interface OrderLookup {
+        @McpTool(name = "get_order")
+        String lookup(@McpToolParam(name = "order_id", required = true) String id);
+    }
+
+    interface InheritedOnly extends OrderLookup {}
+
+    interface Orders extends OrderLookup {
+        @McpTool(name = "count_orders")
+        int count();
+    }
+
+    interface OtherOrders extends OrderLookup {
+        String helper();
+
+        @McpTool(enabled = false)
+        String disabled();
+    }
+
+    interface CombinedOrders extends InheritedOnly, OtherOrders {
+        @McpTool(name = "count_orders")
+        int count();
+    }
+
+    interface DisabledOrders extends OrderLookup {
+        @Override
+        @McpTool(enabled = false)
+        String lookup(String id);
+
+        @McpTool(name = "count_orders")
+        int count();
+    }
+
+    interface ConflictingOrders extends OrderLookup {
+        @McpTool(name = "get_order")
+        String current();
     }
 
     @Test
