@@ -24,6 +24,7 @@ import org.apache.dubbo.remoting.http12.HttpResponse;
 import org.apache.dubbo.remoting.http12.HttpResult;
 import org.apache.dubbo.remoting.http12.HttpStatus;
 import org.apache.dubbo.remoting.http12.exception.HttpResultPayloadException;
+import org.apache.dubbo.remoting.http12.message.DefaultHttpResponse;
 import org.apache.dubbo.remoting.http12.message.ServerSentEvent;
 import org.apache.dubbo.rpc.RpcContext;
 import org.apache.dubbo.rpc.RpcServiceContext;
@@ -134,6 +135,42 @@ class DubboMcpStreamableTransportProviderTest {
     }
 
     @Test
+    void acknowledgesInitializedNotificationWithoutAnObserver() {
+        preparePost("""
+                {"jsonrpc":"2.0","method":"notifications/initialized"}
+                """);
+        when(mockSession.accept(any(McpSchema.JSONRPCNotification.class))).thenReturn(Mono.empty());
+        HttpResponse response = new DefaultHttpResponse();
+        when(rpcServiceContext.getResponse(HttpResponse.class)).thenReturn(response);
+
+        transportProvider.handleRequest(null);
+
+        verify(mockSession).accept(any(McpSchema.JSONRPCNotification.class));
+        assertEquals(202, response.status());
+        assertNull(response.body());
+        assertNull(response.header("content-type"));
+    }
+
+    @Test
+    void doesNotAcknowledgeARejectedInitializedNotification() {
+        preparePost("""
+                {"jsonrpc":"2.0","method":"notifications/initialized"}
+                """);
+        when(mockSession.accept(any(McpSchema.JSONRPCNotification.class)))
+                .thenReturn(Mono.error(new IllegalStateException("Session closed")));
+
+        transportProvider.handleRequest(responseObserver);
+
+        verify(httpResponse).setStatus(HttpStatus.INTERNAL_SERVER_ERROR.getCode());
+        verify(httpResponse, never()).setStatus(HttpStatus.ACCEPTED.getCode());
+        verify(responseObserver, never()).onNext(any());
+        ArgumentCaptor<HttpResultPayloadException> payload = ArgumentCaptor.forClass(HttpResultPayloadException.class);
+        verify(responseObserver).onError(payload.capture());
+        assertEquals(500, payload.getValue().getResult().getStatus());
+        verify(responseObserver).onCompleted();
+    }
+
+    @Test
     void acknowledgesClientResponseWithoutAnEventStream() {
         preparePost("""
                 {"jsonrpc":"2.0","id":42,"result":{}}
@@ -171,7 +208,8 @@ class DubboMcpStreamableTransportProviderTest {
         transportProvider.handleRequest(responseObserver);
 
         verify(mockSession).responseStream(any(), any());
-        verify(httpResponse).setHeader("Content-Type", "text/event-stream");
+        verify(httpResponse)
+                .setHeader(argThat(name -> "content-type".equalsIgnoreCase(name.toString())), eq("text/event-stream"));
         verify(httpResponse, never()).setStatus(HttpStatus.ACCEPTED.getCode());
         verify(responseObserver, never()).onError(any());
     }
