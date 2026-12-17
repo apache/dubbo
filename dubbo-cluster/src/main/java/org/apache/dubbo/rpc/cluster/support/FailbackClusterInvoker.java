@@ -17,7 +17,6 @@
 package org.apache.dubbo.rpc.cluster.support;
 
 import org.apache.dubbo.common.URL;
-import org.apache.dubbo.common.constants.CommonConstants;
 import org.apache.dubbo.common.logger.ErrorTypeAwareLogger;
 import org.apache.dubbo.common.logger.LoggerFactory;
 import org.apache.dubbo.common.timer.HashedWheelTimer;
@@ -25,25 +24,23 @@ import org.apache.dubbo.common.timer.Timeout;
 import org.apache.dubbo.common.timer.Timer;
 import org.apache.dubbo.common.timer.TimerTask;
 import org.apache.dubbo.common.utils.NamedThreadFactory;
-import org.apache.dubbo.common.utils.SystemPropertyConfigUtils;
 import org.apache.dubbo.rpc.AppResponse;
 import org.apache.dubbo.rpc.AsyncRpcResult;
 import org.apache.dubbo.rpc.Invocation;
-import org.apache.dubbo.rpc.InvokeMode;
 import org.apache.dubbo.rpc.Invoker;
 import org.apache.dubbo.rpc.Result;
 import org.apache.dubbo.rpc.RpcContext;
 import org.apache.dubbo.rpc.RpcException;
-import org.apache.dubbo.rpc.RpcInvocation;
 import org.apache.dubbo.rpc.cluster.Directory;
 import org.apache.dubbo.rpc.cluster.LoadBalance;
-import org.apache.dubbo.rpc.protocol.dubbo.FutureAdapter;
 import org.apache.dubbo.rpc.support.RpcUtils;
 
 import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 
 import static org.apache.dubbo.common.constants.CommonConstants.DEFAULT_FAILBACK_TIMES;
@@ -66,9 +63,6 @@ public class FailbackClusterInvoker<T> extends AbstractClusterInvoker<T> {
 
     private static final long RETRY_FAILED_PERIOD = 5;
 
-    private static final boolean setFutureWhenSync = Boolean.parseBoolean(SystemPropertyConfigUtils.getSystemProperty(
-            CommonConstants.ThirdPartyProperty.SET_FUTURE_IN_SYNC_MODE, "true"));
-
     /**
      * Number of retries obtained from the configuration, don't contain the first invoke.
      */
@@ -77,6 +71,16 @@ public class FailbackClusterInvoker<T> extends AbstractClusterInvoker<T> {
     private final int failbackTasks;
 
     private volatile Timer failTimer;
+
+    /**
+     * Delay before a failed invocation is retried in the background, and between retries.
+     * Package-private setter exists so tests do not have to wait out the production period.
+     */
+    private volatile long retryFailedPeriodMillis = TimeUnit.SECONDS.toMillis(RETRY_FAILED_PERIOD);
+
+    void setRetryFailedPeriodMillis(long retryFailedPeriodMillis) {
+        this.retryFailedPeriodMillis = retryFailedPeriodMillis;
+    }
 
     public FailbackClusterInvoker(Directory<T> directory) {
         super(directory);
@@ -112,9 +116,9 @@ public class FailbackClusterInvoker<T> extends AbstractClusterInvoker<T> {
             }
         }
         RetryTimerTask retryTimerTask = new RetryTimerTask(
-                loadbalance, invocation, invokers, lastInvoker, retries, RETRY_FAILED_PERIOD, consumerUrl);
+                loadbalance, invocation, invokers, lastInvoker, retries, retryFailedPeriodMillis, consumerUrl);
         try {
-            failTimer.newTimeout(retryTimerTask, RETRY_FAILED_PERIOD, TimeUnit.SECONDS);
+            failTimer.newTimeout(retryTimerTask, retryFailedPeriodMillis, TimeUnit.MILLISECONDS);
         } catch (Throwable e) {
             logger.error(
                     CLUSTER_TIMER_RETRY_FAILED,
@@ -171,24 +175,22 @@ public class FailbackClusterInvoker<T> extends AbstractClusterInvoker<T> {
             return result;
         }
         AsyncRpcResult asyncResult = (AsyncRpcResult) result;
-        CompletableFuture<AppResponse> original = asyncResult.getResponseFuture();
-        // Keep cancellation of the returned future propagating to the original future.
-        CompletableFuture<AppResponse> handled = new CompletableFuture<AppResponse>() {
-            @Override
-            public boolean cancel(boolean mayInterruptIfRunning) {
-                if (isDone()) {
-                    return false;
-                }
-                boolean cancelled = original.cancel(mayInterruptIfRunning);
-                return super.cancel(mayInterruptIfRunning) || cancelled;
-            }
-        };
-        original.whenComplete((response, error) -> {
+        CompletableFuture<AppResponse> future = asyncResult.getResponseFuture();
+        if (future.isDone() && !future.isCompletedExceptionally()) {
+            // Already completed normally: a successful sync call, or a business exception carried
+            // inside the response. Nothing to recover, so do not wrap the future at all.
+            return result;
+        }
+        asyncResult.recoverWithContext((response, error) -> {
             if (error == null) {
-                handled.complete(response);
-                return;
+                return response;
             }
             Throwable cause = unwrap(error);
+            if (cause instanceof CancellationException) {
+                // An explicitly cancelled call must stay cancelled: no log, no background retry,
+                // and the caller keeps seeing CancellationException instead of an empty response.
+                throw (CancellationException) cause;
+            }
             logger.error(
                     CLUSTER_FAILED_INVOKE_SERVICE,
                     "Failback to invoke method and start to retries",
@@ -200,19 +202,15 @@ public class FailbackClusterInvoker<T> extends AbstractClusterInvoker<T> {
             if (retries > 0) {
                 addFailed(loadbalance, invocation, invokers, invoker, consumerUrl);
             }
-            handled.complete(new AppResponse(invocation)); // ignore
+            return new AppResponse(invocation); // ignore
         });
-        asyncResult.setResponseFuture(handled);
-        if (setFutureWhenSync || ((RpcInvocation) invocation).getInvokeMode() != InvokeMode.SYNC) {
-            // Necessary! update future in context, see https://github.com/apache/dubbo/issues/9461
-            RpcContext.getServiceContext().setFuture(new FutureAdapter<>(handled));
-        }
         return asyncResult;
     }
 
     private static Throwable unwrap(Throwable error) {
         Throwable cause = error;
-        while (cause instanceof CompletionException && cause.getCause() != null) {
+        while ((cause instanceof CompletionException || cause instanceof ExecutionException)
+                && cause.getCause() != null) {
             cause = cause.getCause();
         }
         return cause;
@@ -279,7 +277,10 @@ public class FailbackClusterInvoker<T> extends AbstractClusterInvoker<T> {
                     // throwing; count it and re-queue, otherwise the retry chain silently stops here.
                     ((AsyncRpcResult) result).getResponseFuture().whenComplete((response, error) -> {
                         if (error != null) {
-                            handleRetryFailure(timeout, unwrap(error));
+                            Throwable cause = unwrap(error);
+                            if (!(cause instanceof CancellationException)) {
+                                handleRetryFailure(timeout, cause);
+                            }
                         }
                     });
                 }
@@ -318,7 +319,7 @@ public class FailbackClusterInvoker<T> extends AbstractClusterInvoker<T> {
                 return;
             }
 
-            timer.newTimeout(timeout.task(), tick, TimeUnit.SECONDS);
+            timer.newTimeout(timeout.task(), tick, TimeUnit.MILLISECONDS);
         }
     }
 }
