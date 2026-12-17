@@ -27,30 +27,35 @@ public class McpSseServiceImpl implements McpSseService, Disposable {
 
     @Override
     public void get(StreamObserver<ServerSentEvent<String>> responseObserver) {
-        if (transportProvider == null) {
-            synchronized (this) {
-                if (transportProvider == null) {
-                    transportProvider = getTransportProvider();
-                }
-            }
-        }
-        transportProvider.handleRequest(responseObserver);
+        resolveTransportProvider().handleRequest(responseObserver);
     }
 
     @Override
     public void post() {
-        if (transportProvider == null) {
+        resolveTransportProvider().handleRequest(null);
+    }
+
+    private DubboMcpSseTransportProvider resolveTransportProvider() {
+        DubboMcpSseTransportProvider provider = transportProvider;
+        if (provider == null) {
             synchronized (this) {
-                if (transportProvider == null) {
-                    transportProvider = getTransportProvider();
+                provider = transportProvider;
+                if (provider == null) {
+                    provider = getTransportProvider();
+                    transportProvider = provider;
                 }
             }
         }
-        transportProvider.handleRequest(null);
+        return provider;
     }
 
-    private DubboMcpSseTransportProvider getTransportProvider() {
-        return McpApplicationDeployListener.getDubboMcpSseTransportProvider();
+    void setTransportProvider(DubboMcpSseTransportProvider transportProvider) {
+        this.transportProvider = transportProvider;
+    }
+
+    DubboMcpSseTransportProvider getTransportProvider() {
+        DubboMcpSseTransportProvider provider = transportProvider;
+        return provider != null ? provider : McpApplicationDeployListener.getDubboMcpSseTransportProvider();
     }
 
     @Override
