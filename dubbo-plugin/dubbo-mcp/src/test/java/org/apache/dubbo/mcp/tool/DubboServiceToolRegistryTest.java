@@ -165,6 +165,30 @@ class DubboServiceToolRegistryTest {
     }
 
     @Test
+    void preservesTheStringParameterOfAnInheritedGenericTool() {
+        Map<String, AsyncToolSpecification> tools = registerTools(OrderSearch.class);
+
+        assertEquals(Set.of("get_order", "count_orders"), tools.keySet());
+        verify(mcpServer, times(2)).addTool(any());
+        AsyncToolSpecification lookup = tools.get("get_order");
+        assertEquals(List.of("order_id"), lookup.tool().inputSchema().required());
+        Map<?, ?> orderId = (Map<?, ?>) lookup.tool().inputSchema().properties().get("order_id");
+        assertEquals("string", orderId.get("type"));
+
+        Map<String, Object> args = Map.of("order_id", "42");
+        lookup.call().apply(null, args).block();
+        verify(genericCaller)
+                .execute(
+                        OrderSearch.class.getName(),
+                        "lookup",
+                        List.of("order_id"),
+                        new Class<?>[] {String.class},
+                        args,
+                        null,
+                        null);
+    }
+
+    @Test
     void respectsDisabledOverride() {
         Map<String, AsyncToolSpecification> tools = registerTools(DisabledOrders.class);
 
@@ -197,6 +221,21 @@ class DubboServiceToolRegistryTest {
         int count = registry.registerService(providerModel);
         assertEquals(tools.size(), count);
         return tools;
+    }
+
+    interface GenericLookup<T> {
+        String lookup(T id);
+    }
+
+    interface StringLookup extends GenericLookup<String> {
+        @Override
+        @McpTool(name = "get_order")
+        String lookup(@McpToolParam(name = "order_id", required = true) String id);
+    }
+
+    interface OrderSearch extends StringLookup {
+        @McpTool(name = "count_orders")
+        int count();
     }
 
     interface OrderLookup {
