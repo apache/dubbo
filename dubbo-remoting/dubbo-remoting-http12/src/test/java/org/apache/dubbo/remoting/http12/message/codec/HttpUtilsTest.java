@@ -16,7 +16,10 @@
  */
 package org.apache.dubbo.remoting.http12.message.codec;
 
+import org.apache.dubbo.remoting.http12.HttpCookie;
+import org.apache.dubbo.remoting.http12.HttpHeaderNames;
 import org.apache.dubbo.remoting.http12.HttpUtils;
+import org.apache.dubbo.remoting.http12.message.DefaultHttpResponse;
 
 import java.util.Arrays;
 import java.util.Collections;
@@ -60,5 +63,41 @@ public class HttpUtilsTest {
         Assertions.assertEquals(
                 Collections.singletonList(Locale.US), HttpUtils.parseAcceptLanguage(";q=0.5, en-US;q=0.8"));
         Assertions.assertEquals(Collections.emptyList(), HttpUtils.parseAcceptLanguage(null));
+    }
+
+    @Test
+    void testHttpCookieNullValueRejected() {
+        Assertions.assertThrows(IllegalArgumentException.class, () -> new HttpCookie("sid", null));
+        HttpCookie cookie = new HttpCookie("sid", "v1");
+        Assertions.assertThrows(IllegalArgumentException.class, () -> cookie.setValue(null));
+    }
+
+    @Test
+    void testEncodeCookieAndAddCookie() {
+        DefaultHttpResponse response = new DefaultHttpResponse();
+        response.addCookie(new HttpCookie("sid", "abc"));
+        Assertions.assertEquals("sid=abc", response.header(HttpHeaderNames.SET_COOKIE.getKey()));
+
+        HttpCookie laxCookie = new HttpCookie("token", "xyz");
+        laxCookie.setPath("/api");
+        laxCookie.setDomain("example.com");
+        laxCookie.setHttpOnly(true);
+        laxCookie.setSecure(true);
+        laxCookie.setSameSite("lax");
+        String encoded = HttpUtils.encodeCookie(laxCookie);
+        Assertions.assertTrue(encoded.contains("token=xyz"));
+        Assertions.assertTrue(encoded.contains("Path=/api"));
+        Assertions.assertTrue(encoded.contains("Domain=example.com"));
+        Assertions.assertTrue(encoded.contains("Secure"));
+        Assertions.assertTrue(encoded.contains("HTTPOnly"));
+        Assertions.assertTrue(encoded.contains("SameSite=Lax"));
+
+        HttpCookie strictCookie = new HttpCookie("csrf", "1");
+        strictCookie.setSameSite("STRICT");
+        Assertions.assertTrue(HttpUtils.encodeCookie(strictCookie).contains("SameSite=Strict"));
+
+        HttpCookie invalidSameSite = new HttpCookie("bad", "1");
+        invalidSameSite.setSameSite("Invalid");
+        Assertions.assertThrows(IllegalArgumentException.class, () -> HttpUtils.encodeCookie(invalidSameSite));
     }
 }
