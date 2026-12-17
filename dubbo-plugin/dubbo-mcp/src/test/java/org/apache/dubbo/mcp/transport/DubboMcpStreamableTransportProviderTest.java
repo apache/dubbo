@@ -17,15 +17,19 @@
 package org.apache.dubbo.mcp.transport;
 
 import org.apache.dubbo.common.stream.StreamObserver;
+import org.apache.dubbo.remoting.http12.HttpHeaderNames;
 import org.apache.dubbo.remoting.http12.HttpMethods;
 import org.apache.dubbo.remoting.http12.HttpRequest;
 import org.apache.dubbo.remoting.http12.HttpResponse;
+import org.apache.dubbo.remoting.http12.HttpResult;
 import org.apache.dubbo.remoting.http12.HttpStatus;
+import org.apache.dubbo.remoting.http12.exception.HttpResultPayloadException;
 import org.apache.dubbo.remoting.http12.message.ServerSentEvent;
 import org.apache.dubbo.rpc.RpcContext;
 import org.apache.dubbo.rpc.RpcServiceContext;
 
 import java.io.ByteArrayInputStream;
+import java.nio.charset.StandardCharsets;
 import java.util.Collections;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -35,12 +39,16 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.MockedStatic;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.mockito.junit.jupiter.MockitoSettings;
 import org.mockito.quality.Strictness;
+import reactor.core.publisher.Mono;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.*;
 
@@ -110,6 +118,93 @@ class DubboMcpStreamableTransportProviderTest {
 
         verify(httpRequest, times(2)).method();
         verify(httpResponse).setStatus(anyInt());
+    }
+
+    @Test
+    void acknowledgesInitializedNotificationWithoutAnEventStream() {
+        preparePost("""
+                {"jsonrpc":"2.0","method":"notifications/initialized"}
+                """);
+        when(mockSession.accept(any(McpSchema.JSONRPCNotification.class))).thenReturn(Mono.empty());
+
+        transportProvider.handleRequest(responseObserver);
+
+        verify(mockSession).accept(any(McpSchema.JSONRPCNotification.class));
+        verifyEmptyAcceptedResponse();
+    }
+
+    @Test
+    void acknowledgesClientResponseWithoutAnEventStream() {
+        preparePost("""
+                {"jsonrpc":"2.0","id":42,"result":{}}
+                """);
+        when(mockSession.accept(any(McpSchema.JSONRPCResponse.class))).thenReturn(Mono.empty());
+
+        transportProvider.handleRequest(responseObserver);
+
+        verify(mockSession).accept(any(McpSchema.JSONRPCResponse.class));
+        verifyEmptyAcceptedResponse();
+    }
+
+    @Test
+    void doesNotAcknowledgeARejectedResponse() {
+        preparePost("""
+                {"jsonrpc":"2.0","id":42,"result":{}}
+                """);
+        when(mockSession.accept(any(McpSchema.JSONRPCResponse.class)))
+                .thenReturn(Mono.error(new IllegalStateException("No pending request")));
+
+        transportProvider.handleRequest(responseObserver);
+
+        verify(httpResponse).setStatus(HttpStatus.INTERNAL_SERVER_ERROR.getCode());
+        verify(httpResponse, never()).setStatus(HttpStatus.ACCEPTED.getCode());
+        verify(responseObserver, never()).onNext(any());
+    }
+
+    @Test
+    void keepsStreamingJsonRpcRequests() {
+        preparePost("""
+                {"jsonrpc":"2.0","id":2,"method":"tools/list"}
+                """);
+        when(mockSession.responseStream(any(), any())).thenReturn(Mono.empty());
+
+        transportProvider.handleRequest(responseObserver);
+
+        verify(mockSession).responseStream(any(), any());
+        verify(httpResponse).setHeader("Content-Type", "text/event-stream");
+        verify(httpResponse, never()).setStatus(HttpStatus.ACCEPTED.getCode());
+        verify(responseObserver, never()).onError(any());
+    }
+
+    private void preparePost(String body) {
+        when(httpRequest.method()).thenReturn("POST");
+        when(httpRequest.accept()).thenReturn("application/json, text/event-stream");
+        when(mockSession.getId()).thenReturn("test-session-id");
+        when(sessionFactory.startSession(any()))
+                .thenReturn(new McpStreamableServerSession.McpStreamableServerSessionInit(mockSession, Mono.empty()));
+        String initialize =
+                """
+                {"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}
+                """;
+        when(httpRequest.inputStream())
+                .thenReturn(
+                        new ByteArrayInputStream(initialize.getBytes(StandardCharsets.UTF_8)),
+                        new ByteArrayInputStream(body.getBytes(StandardCharsets.UTF_8)));
+        transportProvider.handleRequest(null);
+        when(httpRequest.header(DubboMcpStreamableTransportProvider.SESSION_ID_HEADER))
+                .thenReturn("test-session-id");
+    }
+
+    private void verifyEmptyAcceptedResponse() {
+        verify(httpResponse).setStatus(HttpStatus.ACCEPTED.getCode());
+        verify(responseObserver, never()).onNext(any());
+        ArgumentCaptor<HttpResultPayloadException> payload = ArgumentCaptor.forClass(HttpResultPayloadException.class);
+        verify(responseObserver).onError(payload.capture());
+        HttpResult<?> result = payload.getValue().getResult();
+        assertEquals(202, result.getStatus());
+        assertNull(result.getBody());
+        assertEquals(Collections.emptyList(), result.getHeaders().get(HttpHeaderNames.CONTENT_TYPE.getName()));
+        verify(responseObserver).onCompleted();
     }
 
     @Test
