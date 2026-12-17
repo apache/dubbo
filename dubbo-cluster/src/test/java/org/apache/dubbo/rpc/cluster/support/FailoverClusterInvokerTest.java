@@ -21,6 +21,7 @@ import org.apache.dubbo.metrics.event.MetricsDispatcher;
 import org.apache.dubbo.rpc.AppResponse;
 import org.apache.dubbo.rpc.AsyncRpcResult;
 import org.apache.dubbo.rpc.Invocation;
+import org.apache.dubbo.rpc.InvokeMode;
 import org.apache.dubbo.rpc.Invoker;
 import org.apache.dubbo.rpc.Result;
 import org.apache.dubbo.rpc.RpcContext;
@@ -36,13 +37,18 @@ import org.apache.dubbo.rpc.protocol.AbstractInvoker;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.Callable;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
 import static org.mockito.BDDMockito.given;
@@ -308,6 +314,138 @@ class FailoverClusterInvokerTest {
 
         FailoverClusterInvoker<Demo> clusterInvoker = new FailoverClusterInvoker<>(dic);
         clusterInvoker.invoke(inv);
+    }
+
+    private void stubAsyncInvokers(org.mockito.stubbing.Answer<Result> answer) {
+        URL url1 = URL.valueOf("test://127.0.0.1:20880/test?retries=" + retries);
+        URL url2 = URL.valueOf("test://127.0.0.1:20881/test?retries=" + retries);
+        given(invoker1.isAvailable()).willReturn(true);
+        given(invoker1.getUrl()).willReturn(url1);
+        given(invoker1.getInterface()).willReturn(FailoverClusterInvokerTest.class);
+        given(invoker1.invoke(invocation)).willAnswer(answer);
+        given(invoker2.isAvailable()).willReturn(true);
+        given(invoker2.getUrl()).willReturn(url2);
+        given(invoker2.getInterface()).willReturn(FailoverClusterInvokerTest.class);
+        given(invoker2.invoke(invocation)).willAnswer(answer);
+        invocation.setInvokeMode(InvokeMode.ASYNC);
+    }
+
+    private AsyncRpcResult asyncResult(CompletableFuture<AppResponse> future) {
+        return new AsyncRpcResult(future, invocation);
+    }
+
+    private AsyncRpcResult asyncSuccess(Object value) {
+        AppResponse response = new AppResponse(invocation);
+        response.setValue(value);
+        return asyncResult(CompletableFuture.completedFuture(response));
+    }
+
+    @Test
+    void testAsyncFailureRetriesOnAnotherInvoker() throws Exception {
+        CompletableFuture<AppResponse> firstFuture = new CompletableFuture<>();
+        AtomicInteger calls = new AtomicInteger();
+        List<Object> calledInvokers = new ArrayList<>();
+        stubAsyncInvokers(mockInvocation -> {
+            calledInvokers.add(mockInvocation.getMock());
+            if (calls.incrementAndGet() == 1) {
+                return asyncResult(firstFuture);
+            }
+            return asyncSuccess("ok");
+        });
+
+        FailoverClusterInvoker<FailoverClusterInvokerTest> clusterInvoker = new FailoverClusterInvoker<>(dic);
+        Result result = clusterInvoker.invoke(invocation);
+        assertEquals(1, calls.get());
+
+        // In async mode the protocol invoker does not throw: the future completes exceptionally.
+        firstFuture.completeExceptionally(new RpcException(RpcException.TIMEOUT_EXCEPTION, "timeout"));
+
+        assertEquals("ok", result.get().getValue());
+        assertEquals(2, calls.get());
+        assertNotSame(calledInvokers.get(0), calledInvokers.get(1));
+    }
+
+    @Test
+    void testAsyncAlreadyFailedResultRetries() throws Exception {
+        AtomicInteger calls = new AtomicInteger();
+        stubAsyncInvokers(mockInvocation -> {
+            if (calls.incrementAndGet() == 1) {
+                CompletableFuture<AppResponse> failed = new CompletableFuture<>();
+                failed.completeExceptionally(new RpcException(RpcException.NETWORK_EXCEPTION, "broken pipe"));
+                return asyncResult(failed);
+            }
+            return asyncSuccess("ok");
+        });
+
+        FailoverClusterInvoker<FailoverClusterInvokerTest> clusterInvoker = new FailoverClusterInvoker<>(dic);
+        Result result = clusterInvoker.invoke(invocation);
+
+        assertEquals("ok", result.get().getValue());
+        assertEquals(2, calls.get());
+    }
+
+    @Test
+    void testAsyncFailuresExhaustRetries() {
+        URL oneRetryUrl = URL.valueOf("test://test:11/test?retries=1");
+        given(dic.getUrl()).willReturn(oneRetryUrl);
+        given(dic.getConsumerUrl()).willReturn(oneRetryUrl);
+        AtomicInteger calls = new AtomicInteger();
+        List<CompletableFuture<AppResponse>> futures = new ArrayList<>();
+        stubAsyncInvokers(mockInvocation -> {
+            calls.incrementAndGet();
+            CompletableFuture<AppResponse> future = new CompletableFuture<>();
+            futures.add(future);
+            return asyncResult(future);
+        });
+
+        FailoverClusterInvoker<FailoverClusterInvokerTest> clusterInvoker = new FailoverClusterInvoker<>(dic);
+        Result result = clusterInvoker.invoke(invocation);
+        futures.get(0).completeExceptionally(new RpcException(RpcException.TIMEOUT_EXCEPTION, "timeout"));
+        assertEquals(2, calls.get());
+        futures.get(1).completeExceptionally(new RpcException(RpcException.TIMEOUT_EXCEPTION, "timeout again"));
+
+        ExecutionException executionException = assertThrows(ExecutionException.class, result::get);
+        assertTrue(executionException.getCause() instanceof RpcException);
+        RpcException rpcException = (RpcException) executionException.getCause();
+        assertEquals(RpcException.TIMEOUT_EXCEPTION, rpcException.getCode());
+        assertTrue(rpcException.getMessage().contains("Tried 2 times"));
+        assertEquals(2, calls.get());
+    }
+
+    @Test
+    void testAsyncBizExceptionInResponseIsNotRetried() throws Exception {
+        AtomicInteger calls = new AtomicInteger();
+        RpcException bizException = new RpcException(RpcException.BIZ_EXCEPTION, "biz error");
+        stubAsyncInvokers(mockInvocation -> {
+            calls.incrementAndGet();
+            AppResponse response = new AppResponse(invocation);
+            response.setException(bizException);
+            return asyncResult(CompletableFuture.completedFuture(response));
+        });
+
+        FailoverClusterInvoker<FailoverClusterInvokerTest> clusterInvoker = new FailoverClusterInvoker<>(dic);
+        Result result = clusterInvoker.invoke(invocation);
+
+        assertSame(bizException, result.get().getException());
+        assertEquals(1, calls.get());
+    }
+
+    @Test
+    void testAsyncCancellationIsNotRetried() {
+        CompletableFuture<AppResponse> firstFuture = new CompletableFuture<>();
+        AtomicInteger calls = new AtomicInteger();
+        stubAsyncInvokers(mockInvocation -> {
+            calls.incrementAndGet();
+            return asyncResult(firstFuture);
+        });
+
+        FailoverClusterInvoker<FailoverClusterInvokerTest> clusterInvoker = new FailoverClusterInvoker<>(dic);
+        Result result = clusterInvoker.invoke(invocation);
+        CompletableFuture<AppResponse> resultFuture = ((AsyncRpcResult) result).getResponseFuture();
+        assertTrue(resultFuture.cancel(true));
+
+        assertTrue(resultFuture.isCancelled());
+        assertEquals(1, calls.get());
     }
 
     public interface Demo {}

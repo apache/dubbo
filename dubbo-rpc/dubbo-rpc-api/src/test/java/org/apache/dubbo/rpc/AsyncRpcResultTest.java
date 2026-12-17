@@ -73,4 +73,42 @@ class AsyncRpcResultTest {
             RpcContext.removeContext();
         }
     }
+
+    @Test
+    void composeWithContextExposesTheComposedFutureAndCancelsIt() throws Exception {
+        try {
+            RpcInvocation invocation = new RpcInvocation();
+            invocation.setInvokeMode(InvokeMode.ASYNC);
+            CompletableFuture<AppResponse> source = new CompletableFuture<>();
+            CompletableFuture<AppResponse> composed = new CompletableFuture<>();
+            AsyncRpcResult result = new AsyncRpcResult(source, invocation);
+            result.composeWithContext((response, error) -> {
+                assertNotNull(error);
+                return composed;
+            });
+            source.completeExceptionally(new RpcException(RpcException.TIMEOUT_EXCEPTION, "timeout"));
+            assertFalse(result.getResponseFuture().isDone());
+            assertTrue(result.getResponseFuture().cancel(true));
+            assertTrue(result.getResponseFuture().isCancelled());
+            assertTrue(composed.isCancelled());
+        } finally {
+            RpcContext.removeContext();
+        }
+    }
+
+    @Test
+    void composeWithContextCompletesWithTheComposedResponse() throws Exception {
+        try {
+            RpcInvocation invocation = new RpcInvocation();
+            invocation.setInvokeMode(InvokeMode.ASYNC);
+            CompletableFuture<AppResponse> source = new CompletableFuture<>();
+            AsyncRpcResult result = new AsyncRpcResult(source, invocation);
+            result.composeWithContext(
+                    (response, error) -> CompletableFuture.completedFuture(new AppResponse("recovered")));
+            source.completeExceptionally(new RpcException(RpcException.TIMEOUT_EXCEPTION, "timeout"));
+            assertEquals("recovered", result.get().getValue());
+        } finally {
+            RpcContext.removeContext();
+        }
+    }
 }

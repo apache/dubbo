@@ -20,6 +20,8 @@ import org.apache.dubbo.common.Version;
 import org.apache.dubbo.common.logger.ErrorTypeAwareLogger;
 import org.apache.dubbo.common.logger.LoggerFactory;
 import org.apache.dubbo.common.utils.NetUtils;
+import org.apache.dubbo.rpc.AppResponse;
+import org.apache.dubbo.rpc.AsyncRpcResult;
 import org.apache.dubbo.rpc.Invocation;
 import org.apache.dubbo.rpc.Invoker;
 import org.apache.dubbo.rpc.Result;
@@ -33,6 +35,10 @@ import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.ExecutionException;
 
 import static org.apache.dubbo.common.constants.CommonConstants.DEFAULT_RETRIES;
 import static org.apache.dubbo.common.constants.CommonConstants.RETRIES_KEY;
@@ -55,66 +61,159 @@ public class FailoverClusterInvoker<T> extends AbstractClusterInvoker<T> {
     }
 
     @Override
-    @SuppressWarnings({"unchecked", "rawtypes"})
     public Result doInvoke(Invocation invocation, final List<Invoker<T>> invokers, LoadBalance loadbalance)
             throws RpcException {
-        List<Invoker<T>> copyInvokers = invokers;
         String methodName = RpcUtils.getMethodName(invocation);
         int len = calculateInvokeTimes(methodName);
-        // retry loop.
-        RpcException le = null; // last exception.
-        List<Invoker<T>> invoked = new ArrayList<>(copyInvokers.size()); // invoked invokers.
+        List<Invoker<T>> invoked = new ArrayList<>(invokers.size()); // invoked invokers.
         Set<String> providers = new HashSet<>(len);
-        for (int i = 0; i < len; i++) {
-            // Reselect before retry to avoid a change of candidate `invokers`.
-            // NOTE: if `invokers` changed, then `invoked` also lose accuracy.
-            if (i > 0) {
-                checkWhetherDestroyed();
-                copyInvokers = list(invocation);
-                // check again
-                checkInvokers(copyInvokers, invocation);
+        return invokeAttempt(0, len, invocation, invokers, loadbalance, methodName, invoked, providers, null);
+    }
+
+    /**
+     * One failover attempt. A synchronous failure is retried immediately, exactly as the original
+     * retry loop did. In async mode the protocol invoker does not throw on failure: the result
+     * future completes exceptionally instead (for example on timeout or a broken connection), so
+     * the retry is chained onto that completion and the caller only sees the outcome of the last
+     * attempt. A business exception returned inside the response is passed through untouched,
+     * matching the synchronous behaviour, and an explicitly cancelled call stays cancelled.
+     */
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    private Result invokeAttempt(
+            int attempt,
+            int len,
+            Invocation invocation,
+            List<Invoker<T>> copyInvokers,
+            LoadBalance loadbalance,
+            String methodName,
+            List<Invoker<T>> invoked,
+            Set<String> providers,
+            RpcException lastException) {
+        // Reselect before retry to avoid a change of candidate `invokers`.
+        // NOTE: if `invokers` changed, then `invoked` also lose accuracy.
+        if (attempt > 0) {
+            checkWhetherDestroyed();
+            copyInvokers = list(invocation);
+            // check again
+            checkInvokers(copyInvokers, invocation);
+        }
+        final List<Invoker<T>> currentInvokers = copyInvokers;
+        Invoker<T> invoker = select(loadbalance, invocation, currentInvokers, invoked);
+        invoked.add(invoker);
+        RpcContext.getServiceContext().setInvokers((List) invoked);
+        Result result;
+        try {
+            result = invokeWithContext(invoker, invocation);
+        } catch (RpcException e) {
+            if (e.isBiz()) { // biz exception.
+                throw e;
             }
-            Invoker<T> invoker = select(loadbalance, invocation, copyInvokers, invoked);
-            invoked.add(invoker);
-            RpcContext.getServiceContext().setInvokers((List) invoked);
-            boolean success = false;
-            try {
-                Result result = invokeWithContext(invoker, invocation);
-                if (le != null && logger.isWarnEnabled()) {
-                    logger.warn(
-                            CLUSTER_FAILED_MULTIPLE_RETRIES,
-                            "failed to retry do invoke",
-                            "",
-                            "Although retry the method " + methodName
-                                    + " in the service " + getInterface().getName()
-                                    + " was successful by the provider "
-                                    + invoker.getUrl().getAddress()
-                                    + ", but there have been failed providers " + providers
-                                    + " (" + providers.size() + "/" + copyInvokers.size()
-                                    + ") from the registry "
-                                    + directory.getUrl().getAddress()
-                                    + " on the consumer " + NetUtils.getLocalHost()
-                                    + " using the dubbo version " + Version.getVersion() + ". Last error is: "
-                                    + le.getMessage(),
-                            le);
+            providers.add(invoker.getUrl().getAddress());
+            return retryOrThrow(
+                    attempt, len, invocation, currentInvokers, loadbalance, methodName, invoked, providers, e);
+        } catch (Throwable e) {
+            providers.add(invoker.getUrl().getAddress());
+            return retryOrThrow(
+                    attempt,
+                    len,
+                    invocation,
+                    currentInvokers,
+                    loadbalance,
+                    methodName,
+                    invoked,
+                    providers,
+                    new RpcException(e.getMessage(), e));
+        }
+
+        if (result instanceof AsyncRpcResult) {
+            AsyncRpcResult asyncResult = (AsyncRpcResult) result;
+            CompletableFuture<AppResponse> future = asyncResult.getResponseFuture();
+            if (future.isDone()) {
+                if (!future.isCompletedExceptionally()) {
+                    // Already completed normally: a successful sync call, or a business exception
+                    // carried inside the response. Nothing to recover, do not wrap the future.
+                    logSuccessAfterFailure(invoker, methodName, currentInvokers, providers, lastException);
+                    return result;
                 }
-                success = true;
-                return result;
-            } catch (RpcException e) {
-                if (e.isBiz()) { // biz exception.
-                    throw e;
+                Throwable cause = completedExceptionallyCause(future);
+                if (cause instanceof CancellationException) {
+                    return result;
                 }
-                le = e;
-            } catch (Throwable e) {
-                le = new RpcException(e.getMessage(), e);
-            } finally {
-                if (!success) {
-                    providers.add(invoker.getUrl().getAddress());
+                RpcException rpcException = toRpcException(cause);
+                if (rpcException.isBiz()) { // biz exception.
+                    throw rpcException;
                 }
+                providers.add(invoker.getUrl().getAddress());
+                return retryOrThrow(
+                        attempt,
+                        len,
+                        invocation,
+                        currentInvokers,
+                        loadbalance,
+                        methodName,
+                        invoked,
+                        providers,
+                        rpcException);
             }
+            asyncResult.composeWithContext((response, error) -> {
+                if (error == null) {
+                    logSuccessAfterFailure(invoker, methodName, currentInvokers, providers, lastException);
+                    return CompletableFuture.completedFuture(response);
+                }
+                Throwable cause = unwrap(error);
+                if (cause instanceof CancellationException) {
+                    // An explicitly cancelled call must stay cancelled: no retry, and the caller
+                    // keeps seeing CancellationException instead of a retry outcome.
+                    throw (CancellationException) cause;
+                }
+                RpcException rpcException = toRpcException(cause);
+                if (rpcException.isBiz()) { // biz exception.
+                    throw rpcException;
+                }
+                providers.add(invoker.getUrl().getAddress());
+                Result retryResult = retryOrThrow(
+                        attempt,
+                        len,
+                        invocation,
+                        currentInvokers,
+                        loadbalance,
+                        methodName,
+                        invoked,
+                        providers,
+                        rpcException);
+                return toResponseFuture(retryResult, invocation);
+            });
+            return asyncResult;
+        }
+
+        logSuccessAfterFailure(invoker, methodName, currentInvokers, providers, lastException);
+        return result;
+    }
+
+    private Result retryOrThrow(
+            int attempt,
+            int len,
+            Invocation invocation,
+            List<Invoker<T>> copyInvokers,
+            LoadBalance loadbalance,
+            String methodName,
+            List<Invoker<T>> invoked,
+            Set<String> providers,
+            RpcException lastException) {
+        if (attempt + 1 < len) {
+            return invokeAttempt(
+                    attempt + 1,
+                    len,
+                    invocation,
+                    copyInvokers,
+                    loadbalance,
+                    methodName,
+                    invoked,
+                    providers,
+                    lastException);
         }
         throw new RpcException(
-                le.getCode(),
+                lastException.getCode(),
                 "Failed to invoke the method "
                         + methodName + " in the service " + getInterface().getName()
                         + ". Tried " + len + " times of the providers " + providers
@@ -122,8 +221,69 @@ public class FailoverClusterInvoker<T> extends AbstractClusterInvoker<T> {
                         + ") from the registry " + directory.getUrl().getAddress()
                         + " on the consumer " + NetUtils.getLocalHost() + " using the dubbo version "
                         + Version.getVersion() + ". Last error is: "
-                        + le.getMessage(),
-                le.getCause() != null ? le.getCause() : le);
+                        + lastException.getMessage(),
+                lastException.getCause() != null ? lastException.getCause() : lastException);
+    }
+
+    private void logSuccessAfterFailure(
+            Invoker<T> invoker,
+            String methodName,
+            List<Invoker<T>> copyInvokers,
+            Set<String> providers,
+            RpcException lastException) {
+        if (lastException != null && logger.isWarnEnabled()) {
+            logger.warn(
+                    CLUSTER_FAILED_MULTIPLE_RETRIES,
+                    "failed to retry do invoke",
+                    "",
+                    "Although retry the method " + methodName
+                            + " in the service " + getInterface().getName()
+                            + " was successful by the provider "
+                            + invoker.getUrl().getAddress()
+                            + ", but there have been failed providers " + providers
+                            + " (" + providers.size() + "/" + copyInvokers.size()
+                            + ") from the registry "
+                            + directory.getUrl().getAddress()
+                            + " on the consumer " + NetUtils.getLocalHost()
+                            + " using the dubbo version " + Version.getVersion() + ". Last error is: "
+                            + lastException.getMessage(),
+                    lastException);
+        }
+    }
+
+    private CompletableFuture<AppResponse> toResponseFuture(Result result, Invocation invocation) {
+        if (result instanceof AsyncRpcResult) {
+            return ((AsyncRpcResult) result).getResponseFuture();
+        }
+        AppResponse response = result instanceof AppResponse ? (AppResponse) result : new AppResponse(invocation);
+        if (!(result instanceof AppResponse)) {
+            response.setValue(result.getValue());
+            response.setException(result.getException());
+            response.addObjectAttachments(result.getObjectAttachments());
+        }
+        return CompletableFuture.completedFuture(response);
+    }
+
+    private static Throwable completedExceptionallyCause(CompletableFuture<AppResponse> future) {
+        try {
+            future.join();
+            return null;
+        } catch (Throwable e) {
+            return unwrap(e);
+        }
+    }
+
+    private static RpcException toRpcException(Throwable cause) {
+        return cause instanceof RpcException ? (RpcException) cause : new RpcException(cause.getMessage(), cause);
+    }
+
+    private static Throwable unwrap(Throwable error) {
+        Throwable cause = error;
+        while ((cause instanceof CompletionException || cause instanceof ExecutionException)
+                && cause.getCause() != null) {
+            cause = cause.getCause();
+        }
+        return cause;
     }
 
     private int calculateInvokeTimes(String methodName) {
