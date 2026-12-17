@@ -54,6 +54,7 @@ public class ShutdownTelnet implements BaseCommand {
             try {
                 Thread.sleep(sleepMilliseconds);
             } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
                 return "Failed to invoke shutdown command, cause: " + e.getMessage();
             }
         }
