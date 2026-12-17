@@ -16,6 +16,7 @@
  */
 package org.apache.dubbo.common.url;
 
+import org.apache.dubbo.common.URL;
 import org.apache.dubbo.common.url.component.URLParam;
 import org.apache.dubbo.common.utils.CollectionUtils;
 
@@ -307,5 +308,52 @@ class URLParamTest {
         URLParam urlParam2 = URLParam.parse("methods=aaa&aaa.method1=aaa&bbb.method2=bbb");
         Assertions.assertEquals("aaa", urlParam2.getAnyMethodParameter("method1"));
         Assertions.assertNull(urlParam2.getAnyMethodParameter("method2"));
+    }
+
+    @Test
+    void testMethodParametersCopyOnWriteAndDottedKeys() {
+        URL original = URL.valueOf("dubbo://127.0.0.1:20880/DemoService?sayHello.timeout=1000&sayHi.timeout=2000");
+
+        URL updated = original.addParameter("sayHello.timeout", "5000");
+        Assertions.assertEquals("1000", original.getMethodParameter("sayHello", "timeout"));
+        Assertions.assertEquals("5000", updated.getMethodParameter("sayHello", "timeout"));
+        Assertions.assertEquals("2000", updated.getMethodParameter("sayHi", "timeout"));
+
+        URL added = original.addParameter("sayBye.timeout", "3000");
+        Assertions.assertNull(original.getMethodParameterStrict("sayBye", "timeout"));
+        Assertions.assertFalse(original.hasMethodParameter("sayBye"));
+        Assertions.assertEquals("3000", added.getMethodParameterStrict("sayBye", "timeout"));
+
+        URL removed = original.removeParameter("sayHello.timeout");
+        Assertions.assertEquals("1000", original.getMethodParameterStrict("sayHello", "timeout"));
+        Assertions.assertNull(removed.getMethodParameterStrict("sayHello", "timeout"));
+        Assertions.assertEquals("2000", removed.getMethodParameterStrict("sayHi", "timeout"));
+
+        URL base = URL.valueOf("dubbo://127.0.0.1:20880/DemoService");
+        URL withCallback = base.addParameter("sayHello.1.callback", "true");
+        Assertions.assertEquals("true", withCallback.getMethodParameter("sayHello", "1.callback"));
+
+        URL parsedWithCallback =
+                URL.valueOf("dubbo://127.0.0.1:20880/DemoService?methods=method1&method1.1.callback=true");
+        Assertions.assertEquals("true", parsedWithCallback.getMethodParameterStrict("method1", "1.callback"));
+
+        URL overwrittenCallback = parsedWithCallback.addParameter("method1.1.callback", "false");
+        Assertions.assertEquals("true", parsedWithCallback.getMethodParameterStrict("method1", "1.callback"));
+        Assertions.assertEquals("false", overwrittenCallback.getMethodParameterStrict("method1", "1.callback"));
+
+        URL removedCallback = parsedWithCallback.removeParameter("method1.1.callback");
+        Assertions.assertEquals("true", parsedWithCallback.getMethodParameterStrict("method1", "1.callback"));
+        Assertions.assertNull(removedCallback.getMethodParameterStrict("method1", "1.callback"));
+        Assertions.assertFalse(removedCallback.hasMethodParameter("method1"));
+
+        // Keys with three or more dots (e.g. a.b.c.d) should preserve everything after the first dot
+        URL multiDot = base.addParameter("method1.a.b.c", "v1");
+        Assertions.assertEquals("v1", multiDot.getMethodParameterStrict("method1", "a.b.c"));
+        URL multiDotUpdated = multiDot.addParameter("method1.a.b.c", "v2");
+        Assertions.assertEquals("v1", multiDot.getMethodParameterStrict("method1", "a.b.c"));
+        Assertions.assertEquals("v2", multiDotUpdated.getMethodParameterStrict("method1", "a.b.c"));
+        URL multiDotRemoved = multiDotUpdated.removeParameter("method1.a.b.c");
+        Assertions.assertEquals("v2", multiDotUpdated.getMethodParameterStrict("method1", "a.b.c"));
+        Assertions.assertNull(multiDotRemoved.getMethodParameterStrict("method1", "a.b.c"));
     }
 }
