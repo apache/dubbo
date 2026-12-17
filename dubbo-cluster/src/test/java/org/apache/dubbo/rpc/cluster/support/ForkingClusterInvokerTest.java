@@ -24,10 +24,14 @@ import org.apache.dubbo.rpc.RpcContext;
 import org.apache.dubbo.rpc.RpcException;
 import org.apache.dubbo.rpc.RpcInvocation;
 import org.apache.dubbo.rpc.cluster.Directory;
+import org.apache.dubbo.rpc.cluster.LoadBalance;
 
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
@@ -37,6 +41,8 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.BDDMockito.given;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 
 @SuppressWarnings("unchecked")
 class ForkingClusterInvokerTest {
@@ -99,6 +105,90 @@ class ForkingClusterInvokerTest {
         given(invoker3.getUrl()).willReturn(url);
         given(invoker3.isAvailable()).willReturn(true);
         given(invoker3.getInterface()).willReturn(ForkingClusterInvokerTest.class);
+    }
+
+    // Fail a spinning selector synchronously, without leaving a blocked invocation behind.
+    private LoadBalance firstCandidate() {
+        LoadBalance balance = mock(LoadBalance.class);
+        AtomicInteger attempts = new AtomicInteger();
+        given(balance.<ForkingClusterInvokerTest>select(any(), any(), any())).willAnswer(call -> {
+            Assertions.assertTrue(attempts.incrementAndGet() <= 8, "Fork selection made no progress");
+            List<Invoker<ForkingClusterInvokerTest>> candidates = call.getArgument(0);
+            return candidates.get(0);
+        });
+        return balance;
+    }
+
+    @Test
+    void testDispatchToOnlyAvailableProvider() {
+        resetInvokerToNoException();
+        given(invoker2.isAvailable()).willReturn(false);
+        given(invoker3.isAvailable()).willReturn(false);
+
+        ForkingClusterInvoker<ForkingClusterInvokerTest> cluster = new ForkingClusterInvoker<>(dic);
+        Assertions.assertSame(result, cluster.doInvoke(invocation, invokers, firstCandidate()));
+        Assertions.assertEquals(
+                Collections.singletonList(url), RpcContext.getServiceContext().getUrls());
+        verify(invoker1).invoke(any());
+        verify(invoker2, never()).invoke(any());
+        verify(invoker3, never()).invoke(any());
+    }
+
+    @Test
+    void testOnlyAvailableProviderFails() {
+        resetInvokerToException();
+        given(invoker2.isAvailable()).willReturn(false);
+        given(invoker3.isAvailable()).willReturn(false);
+        ForkingClusterInvoker<ForkingClusterInvokerTest> cluster = new ForkingClusterInvoker<>(dic);
+        LoadBalance balance = firstCandidate();
+
+        RpcException error =
+                Assertions.assertThrows(RpcException.class, () -> cluster.doInvoke(invocation, invokers, balance));
+        assertFalse(error.isTimeout());
+        verify(invoker1).invoke(any());
+    }
+
+    @Test
+    void testPeerBecomesAvailableAfterReselectionMissesIt() {
+        resetInvokerToNoException();
+        given(invoker2.isAvailable()).willReturn(false);
+        URL recovered = url.setPort(13);
+        given(invoker2.getUrl()).willReturn(url.setPort(12));
+        given(invoker3.getUrl()).willReturn(recovered);
+        given(invoker3.isAvailable()).willReturn(false, true);
+
+        ForkingClusterInvoker<ForkingClusterInvokerTest> cluster = new ForkingClusterInvoker<>(dic);
+        Assertions.assertSame(result, cluster.doInvoke(invocation, invokers, firstCandidate()));
+        Assertions.assertEquals(
+                Arrays.asList(url, recovered), RpcContext.getServiceContext().getUrls());
+        verify(invoker2, never()).invoke(any());
+    }
+
+    @Test
+    void testRepeatedProviderInDirectoryDoesNotBlockDispatch() {
+        resetInvokerToNoException();
+        List<Invoker<ForkingClusterInvokerTest>> duplicates = Collections.nCopies(3, invoker1);
+
+        ForkingClusterInvoker<ForkingClusterInvokerTest> cluster = new ForkingClusterInvoker<>(dic);
+        Assertions.assertSame(result, cluster.doInvoke(invocation, duplicates, firstCandidate()));
+        Assertions.assertEquals(
+                Collections.singletonList(url), RpcContext.getServiceContext().getUrls());
+        verify(invoker1).invoke(any());
+    }
+
+    @Test
+    void testLoadBalancerKeepsReturningSelectedProvider() {
+        resetInvokerToNoException();
+        LoadBalance balance = mock(LoadBalance.class);
+        given(balance.<ForkingClusterInvokerTest>select(any(), any(), any()))
+                .willReturn(invoker1, invoker1, invoker1, invoker1, invoker1)
+                .willThrow(new AssertionError("Unexpected retry after a repeated selection"));
+
+        ForkingClusterInvoker<ForkingClusterInvokerTest> cluster = new ForkingClusterInvoker<>(dic);
+        Assertions.assertSame(result, cluster.doInvoke(invocation, invokers, balance));
+        Assertions.assertEquals(
+                Collections.singletonList(url), RpcContext.getServiceContext().getUrls());
+        verify(invoker1).invoke(any());
     }
 
     @Test
