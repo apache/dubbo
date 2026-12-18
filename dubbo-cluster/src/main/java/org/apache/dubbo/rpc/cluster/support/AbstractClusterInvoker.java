@@ -171,6 +171,10 @@ public abstract class AbstractClusterInvoker<T> implements ClusterInvoker<T> {
         }
         // ignore concurrency problem
         if (sticky && stickyInvoker != null && (selected == null || !selected.contains(stickyInvoker))) {
+            // With cluster.availablecheck=false the sticky invoker is returned even if it has
+            // become unavailable: disabling the check means availability is not consulted at
+            // all, so affinity is kept until the directory drops the invoker (a retrying
+            // cluster reselects via the selected list and replaces the sticky invoker).
             if (!availableCheck || stickyInvoker.isAvailable()) {
                 RpcDiagnostics.stage(
                         invocation,

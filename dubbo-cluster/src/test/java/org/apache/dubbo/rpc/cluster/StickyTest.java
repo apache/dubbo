@@ -129,7 +129,36 @@ class StickyTest {
     }
 
     @Test
+    void testStickyKeepsUnavailableInvokerWhenAvailableCheckDisabled() {
+        // Pin the semantics: with cluster.availablecheck=false availability is not
+        // consulted at all, so a sticky invoker that becomes unavailable is still
+        // returned until the directory drops it.
+        StickyClusterInvoker<StickyTest> cluster = new StickyClusterInvoker<StickyTest>(
+                dic, url.addParameter(CLUSTER_AVAILABLE_CHECK_KEY, Boolean.FALSE.toString()));
+        given(invoker1.invoke(invocation)).willReturn(result);
+        given(invoker1.isAvailable()).willReturn(true);
+        given(invoker1.getUrl()).willReturn(url.setPort(1));
+        given(invoker1.getInterface()).willReturn(StickyTest.class);
+        given(invoker2.invoke(invocation)).willReturn(result);
+        given(invoker2.isAvailable()).willReturn(true);
+        given(invoker2.getUrl()).willReturn(url.setPort(2));
+        given(invoker2.getInterface()).willReturn(StickyTest.class);
+        invocation.setMethodName("stickyUnavailableAvailableCheckDisabled");
+
+        cluster.invoke(invocation);
+        Invoker<StickyTest> first = cluster.getSelectedInvoker();
+        if (first == invoker1) {
+            given(invoker1.isAvailable()).willReturn(false);
+        } else {
+            given(invoker2.isAvailable()).willReturn(false);
+        }
+        cluster.invoke(invocation);
+        Assertions.assertSame(first, cluster.getSelectedInvoker());
+    }
+
+    @Test
     void testStickyReselectsWhenUnavailableAndAvailableCheckEnabled() {
+        // clusterinvoker uses the default cluster.availablecheck=true.
         given(invoker1.invoke(invocation)).willReturn(result);
         given(invoker1.isAvailable()).willReturn(true);
         given(invoker1.getUrl()).willReturn(url.setPort(1));
