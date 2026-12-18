@@ -22,6 +22,7 @@ import org.apache.dubbo.common.logger.ErrorTypeAwareLogger;
 import org.apache.dubbo.common.logger.LoggerFactory;
 import org.apache.dubbo.mcp.JsonSchemaType;
 import org.apache.dubbo.mcp.McpConstant;
+import org.apache.dubbo.mcp.annotations.McpTool;
 import org.apache.dubbo.mcp.annotations.McpToolParam;
 import org.apache.dubbo.mcp.core.McpServiceFilter;
 import org.apache.dubbo.mcp.util.TypeSchemaUtils;
@@ -84,7 +85,6 @@ public class DubboServiceToolRegistry {
 
         try {
             URL url = statedURLs.get(0);
-            int registeredCount = 0;
             String serviceKey = getServiceKey(providerModel);
             Set<String> toolNames = new HashSet<>();
 
@@ -93,10 +93,8 @@ public class DubboServiceToolRegistry {
                 return 0;
             }
 
-            Method[] methods = serviceInterface.getDeclaredMethods();
-            boolean shouldRegisterServiceLevel = mcpServiceFilter.shouldExposeAsMcpTool(providerModel);
-
-            for (Method method : methods) {
+            boolean useOpenApiFallback = mcpServiceFilter.shouldExposeAsMcpTool(providerModel);
+            for (Method method : getToolCandidates(serviceInterface)) {
                 if (mcpServiceFilter.shouldExposeMethodAsMcpTool(providerModel, method)) {
                     McpServiceFilter.McpToolConfig toolConfig =
                             mcpServiceFilter.getMcpToolConfig(providerModel, method);
@@ -104,17 +102,19 @@ public class DubboServiceToolRegistry {
                     String toolName = registerMethodAsTool(providerModel, method, url, toolConfig);
                     if (toolName != null) {
                         toolNames.add(toolName);
-                        registeredCount++;
+                        // Inherited tools must not suppress existing OpenAPI tool names.
+                        if (method.getDeclaringClass() == serviceInterface) {
+                            useOpenApiFallback = false;
+                        }
                     }
                 }
             }
 
-            if (registeredCount == 0 && shouldRegisterServiceLevel) {
-                Set<String> serviceToolNames = registerServiceLevelTools(providerModel, url);
-                toolNames.addAll(serviceToolNames);
-                registeredCount = serviceToolNames.size();
+            if (useOpenApiFallback) {
+                toolNames.addAll(registerServiceLevelTools(providerModel, url));
             }
 
+            int registeredCount = toolNames.size();
             if (registeredCount > 0) {
                 serviceToToolsMapping.put(serviceKey, toolNames);
                 logger.info(
@@ -134,6 +134,19 @@ public class DubboServiceToolRegistry {
                     e);
             return 0;
         }
+    }
+
+    private static List<Method> getToolCandidates(Class<?> serviceInterface) {
+        // Keep declared tools first on name collisions. Only opt in inherited methods explicitly marked as tools.
+        List<Method> methods = new ArrayList<>(List.of(serviceInterface.getDeclaredMethods()));
+        for (Method method : serviceInterface.getMethods()) {
+            if (method.getDeclaringClass() != serviceInterface
+                    && !method.isSynthetic()
+                    && method.isAnnotationPresent(McpTool.class)) {
+                methods.add(method);
+            }
+        }
+        return methods;
     }
 
     public void unregisterService(ProviderModel providerModel) {
