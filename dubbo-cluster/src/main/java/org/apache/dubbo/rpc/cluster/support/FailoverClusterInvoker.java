@@ -77,6 +77,12 @@ public class FailoverClusterInvoker<T> extends AbstractClusterInvoker<T> {
      * the retry is chained onto that completion and the caller only sees the outcome of the last
      * attempt. A business exception returned inside the response is passed through untouched,
      * matching the synchronous behaviour, and an explicitly cancelled call stays cancelled.
+     * <p>
+     * Note on threading: an async retry runs on the thread that completes the previous
+     * attempt's future (usually a transport I/O thread), including reselection from the
+     * directory and dispatching the next attempt. This matches how other completion-chained
+     * cluster logic in Dubbo behaves; the next attempt itself is still dispatched through the
+     * protocol invoker, which hands the actual call to its own executor/transport as usual.
      */
     @SuppressWarnings({"unchecked", "rawtypes"})
     private Result invokeAttempt(

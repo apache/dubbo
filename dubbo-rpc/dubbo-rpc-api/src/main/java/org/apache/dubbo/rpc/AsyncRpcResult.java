@@ -342,6 +342,14 @@ public class AsyncRpcResult implements Result {
             }
             try {
                 CompletableFuture<AppResponse> next = fn.apply(response, error);
+                if (next == replacement) {
+                    // Composing this result onto its own future (for example a retry that
+                    // returns the very same AsyncRpcResult instance) would create a cycle
+                    // that never completes; fail fast instead of hanging silently.
+                    replacement.completeExceptionally(
+                            new IllegalStateException("composeWithContext function returned this result's own future"));
+                    return;
+                }
                 composed.set(next);
                 if (replacement.isCancelled()) {
                     next.cancel(true);
