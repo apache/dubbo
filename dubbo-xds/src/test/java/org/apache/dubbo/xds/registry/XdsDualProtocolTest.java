@@ -135,9 +135,12 @@ class XdsDualProtocolTest {
         NativeSecurityTestSupport.writeIdentity(certificates);
         try (Fixture f = new Fixture(false)) {
             XdsServiceDiscovery discovery = (XdsServiceDiscovery) f.registry.getServiceDiscovery();
+            long failures = discovery.inspectTargets().join().get(BINARY_KEY).getMetadataFailures();
             f.ads.clusterOverrides.put(BINARY, NativeSecurityTestSupport.cluster(BINARY, false));
             f.ads.send(XdsResourceType.CDS.getTypeUrl());
             await(() -> f.binaryDirectory.getAllInvokers().isEmpty());
+            // Withdrawal is published before the asynchronous metadata failure is recorded.
+            await(() -> discovery.inspectTargets().join().get(BINARY_KEY).getMetadataFailures() > failures);
             assertEquals(
                     "IllegalStateException",
                     discovery.inspectTargets().join().get(BINARY_KEY).getLastError());
