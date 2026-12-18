@@ -53,4 +53,13 @@ public interface Compressor extends MessageEncoding {
     byte[] compress(byte[] payloadByteArr);
 
     OutputStream decorate(OutputStream outputStream);
+
+    /**
+     * A stream that compresses what is written to it into {@code sink}. The caller owns the stream and must close it
+     * to finish the output. {@link #decorate} is for a stream that nobody closes, such as the server's response
+     * encoder, so a compressor whose output ends only on close overrides this method and not {@link #decorate}.
+     */
+    default OutputStream compressInto(OutputStream sink) {
+        return decorate(sink);
+    }
 }
