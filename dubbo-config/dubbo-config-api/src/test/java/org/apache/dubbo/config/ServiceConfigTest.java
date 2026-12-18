@@ -272,6 +272,68 @@ class ServiceConfigTest {
     }
 
     @Test
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    void testFailedRegistryDoesNotCloseOrReplaceExistingSharedExporter() {
+        service.setScope("remote");
+        RegistryConfig first = new RegistryConfig("mockprotocol2://127.0.0.1:29997");
+        first.setRegisterMode("interface");
+        service.setRegistry(first);
+        Registry firstRegistry = Mockito.mock(Registry.class);
+        Registry secondRegistry = Mockito.mock(Registry.class);
+        Registry thirdRegistry = Mockito.mock(Registry.class);
+        MockRegistryFactory2.registriesByPort.put(29997, firstRegistry);
+        MockRegistryFactory2.registriesByPort.put(29998, secondRegistry);
+        MockRegistryFactory2.registriesByPort.put(29999, thirdRegistry);
+        IllegalStateException rejection = new IllegalStateException("second registry rejects registration");
+        Mockito.doThrow(rejection).when(secondRegistry).register(any(URL.class));
+
+        Exporter<?> thirdExport = null;
+        try {
+            service.export();
+            Protocol registryProtocol =
+                    service.getScopeModel().getExtensionLoader(Protocol.class).getExtension("registry");
+            Invoker<DemoService> second = registryInvoker(29998);
+            assertSame(
+                    rejection, Assertions.assertThrows(RuntimeException.class, () -> registryProtocol.export(second)));
+            verify(firstRegistry).register(any(URL.class));
+            verify(secondRegistry).register(any(URL.class));
+            verify(secondRegistry).unregister(any(URL.class));
+            verify(firstRegistry, Mockito.never()).unregister(any(URL.class));
+            verify(exporter, Mockito.never()).unexport();
+            assertTrue(service.isExported());
+
+            thirdExport = registryProtocol.export(registryInvoker(29999));
+            verify(thirdRegistry).register(any(URL.class));
+            verify(protocolDelegate).export(any(Invoker.class));
+            thirdExport.unexport();
+            thirdExport = null;
+            verify(exporter, Mockito.never()).unexport();
+        } finally {
+            try {
+                if (thirdExport != null) {
+                    thirdExport.unexport();
+                }
+                service.unexport();
+            } finally {
+                MockRegistryFactory2.registriesByPort.clear();
+            }
+        }
+        verify(exporter).unexport();
+    }
+
+    @SuppressWarnings("unchecked")
+    private Invoker<DemoService> registryInvoker(int port) {
+        URL url = URL.valueOf("registry://127.0.0.1:" + port
+                        + "/org.apache.dubbo.registry.RegistryService?registry=mockprotocol2")
+                .putAttribute(EXPORT_KEY, service.toUrl())
+                .setScopeModel(service.getScopeModel());
+        Invoker<DemoService> invoker = Mockito.mock(Invoker.class);
+        Mockito.when(invoker.getUrl()).thenReturn(url);
+        Mockito.when(invoker.getInterface()).thenReturn(DemoService.class);
+        return invoker;
+    }
+
+    @Test
     void testInterfaceClass() throws Exception {
         ServiceConfig<Greeting> service = new ServiceConfig<>();
         service.setInterface(Greeting.class.getName());
