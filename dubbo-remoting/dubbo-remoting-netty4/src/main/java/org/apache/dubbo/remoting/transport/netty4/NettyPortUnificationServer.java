@@ -193,8 +193,10 @@ public class NettyPortUnificationServer extends AbstractPortUnificationServer {
                         // All-idle detection is required here: canHandleIdle() reports that this server
                         // closes its own idle connections, which suppresses HeaderExchangeServer's
                         // CloseTimerTask fallback. Without it, sockets that die without a TCP FIN (e.g. a
-                        // dropped network path) are never reclaimed. Mirrors NettyServer and the netty3
-                        // port unification server.
+                        // dropped network path) are never reclaimed. Before the protocol is detected,
+                        // NettyPortUnificationServerHandler closes an idle connection; afterwards the protocol's
+                        // handlers decide (a connection with a call in progress is not closed for being quiet),
+                        // and NettyServerHandler closes the connections they leave to it.
                         final ChannelPipeline p = ch.pipeline();
                         int closeTimeout = UrlUtils.getCloseTimeout(getUrl());
                         p.addLast("idle-state-handler", new IdleStateHandler(0, 0, closeTimeout, MILLISECONDS));
