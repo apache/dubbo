@@ -119,15 +119,23 @@ class InvocationDiagnosticsTest {
     @Test
     void asynchronousFailureCompletesTheDiagnosticOnlyWhenTheFutureCompletes() throws Exception {
         RpcInvocation invocation = invocation();
-        CompletableFuture<AppResponse> response = new CompletableFuture<>();
+        CompletableFuture<AppResponse> firstResponse = new CompletableFuture<>();
+        CompletableFuture<AppResponse> retryResponse = new CompletableFuture<>();
         Invoker<Object> provider = provider(url);
-        when(provider.invoke(invocation)).thenReturn(new AsyncRpcResult(response, invocation));
+        // retries=1: the async failure of the first attempt is retried, and each attempt
+        // must return its own AsyncRpcResult, as a real protocol invoker does.
+        when(provider.invoke(invocation))
+                .thenAnswer(ignored -> new AsyncRpcResult(firstResponse, invocation))
+                .thenAnswer(ignored -> new AsyncRpcResult(retryResponse, invocation));
         Result result = new FailoverClusterInvoker<>(directory(Collections.singletonList(provider))).invoke(invocation);
         assertTrue(events().isEmpty());
-        response.completeExceptionally(new RpcException(RpcException.TIMEOUT_EXCEPTION, "wait timeout"));
+        firstResponse.completeExceptionally(new RpcException(RpcException.TIMEOUT_EXCEPTION, "wait timeout"));
+        // The retry is still in flight, so the logical call has not completed yet.
+        assertTrue(events().stream().noneMatch(event -> "call.complete".equals(event.get("stage"))));
+        retryResponse.completeExceptionally(new RpcException(RpcException.TIMEOUT_EXCEPTION, "wait timeout"));
         assertThrows(Exception.class, () -> result.get(1, TimeUnit.SECONDS));
         assertEquals("TIMEOUT", event(events(), "call.complete").get("reason"));
-        assertEquals("1", details(event(events(), "call.complete")).get("attempts"));
+        assertEquals("2", details(event(events(), "call.complete")).get("attempts"));
     }
 
     @Test

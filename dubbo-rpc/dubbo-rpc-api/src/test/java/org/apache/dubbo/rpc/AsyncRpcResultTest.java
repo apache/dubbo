@@ -17,6 +17,7 @@
 package org.apache.dubbo.rpc;
 
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -69,6 +70,63 @@ class AsyncRpcResultTest {
             assertFalse(future.cancel(false));
             assertFalse(source.isCancelled());
             assertEquals("done", future.get(1, TimeUnit.SECONDS));
+        } finally {
+            RpcContext.removeContext();
+        }
+    }
+
+    @Test
+    void composeWithContextExposesTheComposedFutureAndCancelsIt() throws Exception {
+        try {
+            RpcInvocation invocation = new RpcInvocation();
+            invocation.setInvokeMode(InvokeMode.ASYNC);
+            CompletableFuture<AppResponse> source = new CompletableFuture<>();
+            CompletableFuture<AppResponse> composed = new CompletableFuture<>();
+            AsyncRpcResult result = new AsyncRpcResult(source, invocation);
+            result.composeWithContext((response, error) -> {
+                assertNotNull(error);
+                return composed;
+            });
+            source.completeExceptionally(new RpcException(RpcException.TIMEOUT_EXCEPTION, "timeout"));
+            assertFalse(result.getResponseFuture().isDone());
+            assertTrue(result.getResponseFuture().cancel(true));
+            assertTrue(result.getResponseFuture().isCancelled());
+            assertTrue(composed.isCancelled());
+        } finally {
+            RpcContext.removeContext();
+        }
+    }
+
+    @Test
+    void composeWithContextCompletesWithTheComposedResponse() throws Exception {
+        try {
+            RpcInvocation invocation = new RpcInvocation();
+            invocation.setInvokeMode(InvokeMode.ASYNC);
+            CompletableFuture<AppResponse> source = new CompletableFuture<>();
+            AsyncRpcResult result = new AsyncRpcResult(source, invocation);
+            result.composeWithContext(
+                    (response, error) -> CompletableFuture.completedFuture(new AppResponse("recovered")));
+            source.completeExceptionally(new RpcException(RpcException.TIMEOUT_EXCEPTION, "timeout"));
+            assertEquals("recovered", result.get().getValue());
+        } finally {
+            RpcContext.removeContext();
+        }
+    }
+
+    @Test
+    void composeWithContextFailsFastWhenFunctionReturnsOwnFuture() {
+        try {
+            RpcInvocation invocation = new RpcInvocation();
+            invocation.setInvokeMode(InvokeMode.ASYNC);
+            CompletableFuture<AppResponse> source = new CompletableFuture<>();
+            AsyncRpcResult result = new AsyncRpcResult(source, invocation);
+            // A follow-up call that returns this very result (so its future is the
+            // replacement future) would otherwise create a cycle that never completes.
+            result.composeWithContext((response, error) -> result.getResponseFuture());
+            source.completeExceptionally(new RpcException(RpcException.TIMEOUT_EXCEPTION, "timeout"));
+            assertTrue(result.getResponseFuture().isCompletedExceptionally());
+            ExecutionException thrown = assertThrows(ExecutionException.class, () -> result.get(1, TimeUnit.SECONDS));
+            assertTrue(thrown.getCause() instanceof IllegalStateException);
         } finally {
             RpcContext.removeContext();
         }
