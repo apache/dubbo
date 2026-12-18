@@ -25,6 +25,8 @@ import org.apache.dubbo.rpc.RpcException;
 import org.apache.dubbo.rpc.RpcInvocation;
 import org.apache.dubbo.rpc.cluster.Directory;
 import org.apache.dubbo.rpc.cluster.LoadBalance;
+import org.apache.dubbo.rpc.model.ApplicationModel;
+import org.apache.dubbo.rpc.model.FrameworkModel;
 
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -37,6 +39,8 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
+import static org.apache.dubbo.common.constants.CommonConstants.RESELECT_COUNT;
+import static org.apache.dubbo.rpc.cluster.Constants.CLUSTER_AVAILABLE_CHECK_KEY;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.BDDMockito.given;
@@ -162,6 +166,32 @@ class ForkingClusterInvokerTest {
         Assertions.assertEquals(
                 Arrays.asList(url, recovered), RpcContext.getServiceContext().getUrls());
         verify(invoker2, never()).invoke(any());
+    }
+
+    @Test
+    void testDuplicateSelectionRespectsDisabledAvailabilityCheck() {
+        FrameworkModel framework = new FrameworkModel();
+        try {
+            ApplicationModel application = framework.newApplication();
+            // An empty sample makes reselection return the first provider without relying on randomness.
+            application.modelEnvironment().updateAppConfigMap(Collections.singletonMap(RESELECT_COUNT, "0"));
+            URL consumer =
+                    url.addParameter(CLUSTER_AVAILABLE_CHECK_KEY, false).setScopeModel(application.getDefaultModule());
+            given(dic.getUrl()).willReturn(consumer);
+            given(dic.getConsumerUrl()).willReturn(consumer);
+            resetInvokerToNoException();
+            given(invoker1.invoke(any())).willThrow(new RpcException("First provider failed"));
+            given(invoker2.isAvailable()).willReturn(false);
+            given(invoker3.isAvailable()).willReturn(false);
+
+            ForkingClusterInvoker<ForkingClusterInvokerTest> cluster = new ForkingClusterInvoker<>(dic);
+            Assertions.assertSame(result, cluster.doInvoke(invocation, invokers, firstCandidate()));
+            verify(invoker2).invoke(any());
+            verify(invoker2, never()).isAvailable();
+            verify(invoker3, never()).isAvailable();
+        } finally {
+            framework.destroy();
+        }
     }
 
     @Test
