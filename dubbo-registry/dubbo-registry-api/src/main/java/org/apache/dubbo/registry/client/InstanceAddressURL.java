@@ -31,7 +31,6 @@ import org.apache.dubbo.rpc.model.ServiceModel;
 
 import java.util.HashMap;
 import java.util.Map;
-import java.util.Optional;
 import java.util.Set;
 
 import static org.apache.dubbo.common.constants.CommonConstants.CONSUMER;
@@ -623,9 +622,21 @@ public class InstanceAddressURL extends URL {
 
     @Override
     public ScopeModel getScopeModel() {
-        return Optional.ofNullable(RpcContext.getServiceContext().getConsumerUrl())
-                .map(URL::getScopeModel)
-                .orElse(super.getScopeModel());
+        URL consumerUrl = RpcContext.getServiceContext().getConsumerUrl();
+        if (consumerUrl != null) {
+            ScopeModel scopeModel = consumerUrl.getScopeModel();
+            if (scopeModel != null) {
+                return scopeModel;
+            }
+        }
+        ScopeModel scopeModel = super.getScopeModel();
+        if (scopeModel != null) {
+            return scopeModel;
+        }
+        // The RPC context is thread-local and is empty on transport threads (for example the Netty
+        // event loop that initializes connections). Fall back to the instance's own model so
+        // connection setup does not resolve extensions from FrameworkModel.defaultModel().
+        return instance == null ? null : instance.getApplicationModel();
     }
 
     @Override

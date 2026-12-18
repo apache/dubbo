@@ -22,7 +22,9 @@ import org.apache.dubbo.metadata.MetadataInfo;
 import org.apache.dubbo.registry.ProviderFirstParams;
 import org.apache.dubbo.rpc.RpcServiceContext;
 import org.apache.dubbo.rpc.model.ApplicationModel;
+import org.apache.dubbo.rpc.model.FrameworkModel;
 import org.apache.dubbo.rpc.model.ModuleModel;
+import org.apache.dubbo.rpc.model.ScopeModel;
 
 import java.util.Arrays;
 import java.util.Collections;
@@ -30,6 +32,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicReference;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
@@ -186,10 +189,37 @@ class InstanceAddressURLTest {
     @Test
     void test2() {
         RpcServiceContext.getServiceContext().setConsumerUrl(null);
-        Assertions.assertNull(instanceURL.getScopeModel());
+        Assertions.assertSame(ApplicationModel.defaultModel(), instanceURL.getScopeModel());
 
         ModuleModel moduleModel = Mockito.mock(ModuleModel.class);
         RpcServiceContext.getServiceContext().setConsumerUrl(URL.valueOf("").setScopeModel(moduleModel));
         Assertions.assertEquals(moduleModel, instanceURL.getScopeModel());
+    }
+
+    @Test
+    void scopeModelFallsBackToInstanceApplicationModelWithoutRpcContext() throws Exception {
+        RpcServiceContext.getServiceContext().setConsumerUrl(null);
+        FrameworkModel framework = new FrameworkModel();
+        try {
+            ApplicationModel application = framework.newApplication();
+            DefaultServiceInstance instance =
+                    new DefaultServiceInstance("demo-provider", "127.0.0.1", 8080, application);
+            InstanceAddressURL url = new InstanceAddressURL(instance, createMetaDataInfo(), "tri");
+            Assertions.assertSame(application, url.getScopeModel());
+
+            // Transport threads such as the Netty event loop have no RPC context.
+            AtomicReference<ScopeModel> transportThreadScope = new AtomicReference<>();
+            Thread thread = new Thread(() -> transportThreadScope.set(url.getScopeModel()));
+            thread.start();
+            thread.join();
+            Assertions.assertSame(application, transportThreadScope.get());
+
+            ModuleModel moduleModel = Mockito.mock(ModuleModel.class);
+            RpcServiceContext.getServiceContext().setConsumerUrl(URL.valueOf("").setScopeModel(moduleModel));
+            Assertions.assertSame(moduleModel, url.getScopeModel());
+        } finally {
+            RpcServiceContext.getServiceContext().setConsumerUrl(null);
+            framework.destroy();
+        }
     }
 }
