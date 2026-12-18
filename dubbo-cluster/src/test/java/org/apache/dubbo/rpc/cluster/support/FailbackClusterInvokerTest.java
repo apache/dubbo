@@ -22,6 +22,9 @@ import org.apache.dubbo.common.logger.Level;
 import org.apache.dubbo.common.utils.DubboAppender;
 import org.apache.dubbo.common.utils.LogUtil;
 import org.apache.dubbo.rpc.AppResponse;
+import org.apache.dubbo.rpc.AsyncRpcResult;
+import org.apache.dubbo.rpc.FutureContext;
+import org.apache.dubbo.rpc.InvokeMode;
 import org.apache.dubbo.rpc.Invoker;
 import org.apache.dubbo.rpc.Result;
 import org.apache.dubbo.rpc.RpcContext;
@@ -32,6 +35,8 @@ import org.apache.dubbo.rpc.cluster.Directory;
 import java.lang.reflect.Field;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
@@ -48,6 +53,8 @@ import static org.apache.dubbo.common.constants.CommonConstants.RETRIES_KEY;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.mockito.BDDMockito.given;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.timeout;
+import static org.mockito.Mockito.verify;
 
 /**
  * FailbackClusterInvokerTest
@@ -311,5 +318,127 @@ class FailbackClusterInvokerTest {
                 LogUtil.findMessage(
                         Level.INFO, "Attempt to retry to invoke method " + "testInvokeRetryTimesWithIllegalValue"),
                 "Must have three error message ");
+    }
+
+    private CompletableFuture<AppResponse> failedFuture() {
+        CompletableFuture<AppResponse> failed = new CompletableFuture<>();
+        failed.completeExceptionally(new RpcException(RpcException.NETWORK_EXCEPTION, "provider unavailable"));
+        return failed;
+    }
+
+    private FailbackClusterInvoker<FailbackClusterInvokerTest> newAsyncClusterInvoker(int retries) {
+        invocation.setInvokeMode(InvokeMode.ASYNC);
+        given(dic.getUrl()).willReturn(url.addParameter(RETRIES_KEY, retries));
+        given(invoker.getUrl()).willReturn(url);
+        given(invoker.getInterface()).willReturn(FailbackClusterInvokerTest.class);
+        FailbackClusterInvoker<FailbackClusterInvokerTest> clusterInvoker = new FailbackClusterInvoker<>(dic);
+        clusterInvoker.setRetryFailedPeriodMillis(50);
+        return clusterInvoker;
+    }
+
+    @Test
+    @Order(9)
+    void testAsyncFailureSchedulesBackgroundRetry() throws Exception {
+        invocation.setMethodName("testAsyncFailureSchedulesBackgroundRetry");
+        given(invoker.invoke(invocation)).willReturn(new AsyncRpcResult(failedFuture(), invocation));
+        FailbackClusterInvoker<FailbackClusterInvokerTest> clusterInvoker = newAsyncClusterInvoker(1);
+        try {
+            Result ret = clusterInvoker.invoke(invocation);
+            // Failback ignores the failure for the caller, like the synchronous path does.
+            Assertions.assertFalse(ret.hasException());
+            Assertions.assertNull(ret.getException());
+            // Both context futures expose the recovered result, not the original failed future.
+            Assertions.assertFalse(
+                    ((CompletableFuture<?>) RpcContext.getServiceContext().getFuture()).isCompletedExceptionally());
+            Assertions.assertFalse(
+                    FutureContext.getContext().getCompatibleCompletableFuture().isCompletedExceptionally());
+            Assertions.assertFalse(((AsyncRpcResult) ret).getResponseFuture().isCompletedExceptionally());
+            // The failed invocation is retried in the background.
+            verify(invoker, timeout(5000).times(2)).invoke(invocation);
+        } finally {
+            clusterInvoker.destroy();
+        }
+    }
+
+    @Test
+    @Order(10)
+    void testAsyncRetryChainRequeuesUntilRetryLimit() throws Exception {
+        invocation.setMethodName("testAsyncRetryChainRequeuesUntilRetryLimit");
+        // Every attempt, including background retries, fails asynchronously.
+        given(invoker.invoke(invocation))
+                .willAnswer(invocationOnMock -> new AsyncRpcResult(failedFuture(), invocation));
+        FailbackClusterInvoker<FailbackClusterInvokerTest> clusterInvoker = newAsyncClusterInvoker(2);
+        try {
+            Result ret = clusterInvoker.invoke(invocation);
+            Assertions.assertFalse(ret.hasException());
+            // Initial attempt + 2 background retries, then the chain stops at the limit.
+            verify(invoker, timeout(5000).times(3)).invoke(invocation);
+            Thread.sleep(400);
+            verify(invoker, org.mockito.Mockito.times(3)).invoke(invocation);
+        } finally {
+            clusterInvoker.destroy();
+        }
+    }
+
+    @Test
+    @Order(11)
+    void testAsyncCancellationDoesNotScheduleRetry() throws Exception {
+        invocation.setMethodName("testAsyncCancellationDoesNotScheduleRetry");
+        CompletableFuture<AppResponse> pending = new CompletableFuture<>();
+        given(invoker.invoke(invocation)).willReturn(new AsyncRpcResult(pending, invocation));
+        FailbackClusterInvoker<FailbackClusterInvokerTest> clusterInvoker = newAsyncClusterInvoker(2);
+        try {
+            clusterInvoker.invoke(invocation);
+            // Cancel through the recovered future exposed as the compatible future: cancelling it
+            // must cancel the original call and must not schedule a background retry. (The
+            // diagnostics stage wrapping the response future does not propagate cancellation
+            // unless a TimeoutCountDown is attached, which is pre-existing framework behaviour.)
+            CompletableFuture<AppResponse> future = FutureContext.getContext().getCompatibleCompletableFuture();
+            Assertions.assertTrue(future.cancel(true));
+            Assertions.assertTrue(future.isCancelled());
+            Assertions.assertThrows(CancellationException.class, future::join);
+            // A cancelled call is not retried in the background.
+            Thread.sleep(400);
+            verify(invoker, org.mockito.Mockito.times(1)).invoke(invocation);
+        } finally {
+            clusterInvoker.destroy();
+        }
+    }
+
+    @Test
+    @Order(12)
+    void testAsyncBusinessExceptionPassesThroughWithoutRetry() throws Exception {
+        invocation.setMethodName("testAsyncBusinessExceptionPassesThroughWithoutRetry");
+        AppResponse response = new AppResponse(invocation);
+        IllegalStateException businessException = new IllegalStateException("business failure");
+        response.setException(businessException);
+        given(invoker.invoke(invocation))
+                .willReturn(new AsyncRpcResult(CompletableFuture.completedFuture(response), invocation));
+        FailbackClusterInvoker<FailbackClusterInvokerTest> clusterInvoker = newAsyncClusterInvoker(2);
+        try {
+            Result ret = clusterInvoker.invoke(invocation);
+            Assertions.assertTrue(ret.hasException());
+            Assertions.assertSame(businessException, ret.getException());
+            Thread.sleep(400);
+            verify(invoker, org.mockito.Mockito.times(1)).invoke(invocation);
+        } finally {
+            clusterInvoker.destroy();
+        }
+    }
+
+    @Test
+    @Order(13)
+    void testAsyncFailureWithZeroRetriesDoesNotRetry() throws Exception {
+        invocation.setMethodName("testAsyncFailureWithZeroRetriesDoesNotRetry");
+        given(invoker.invoke(invocation)).willReturn(new AsyncRpcResult(failedFuture(), invocation));
+        FailbackClusterInvoker<FailbackClusterInvokerTest> clusterInvoker = newAsyncClusterInvoker(0);
+        try {
+            Result ret = clusterInvoker.invoke(invocation);
+            Assertions.assertFalse(ret.hasException());
+            Thread.sleep(400);
+            verify(invoker, org.mockito.Mockito.times(1)).invoke(invocation);
+        } finally {
+            clusterInvoker.destroy();
+        }
     }
 }
