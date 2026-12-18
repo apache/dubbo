@@ -32,6 +32,8 @@ import org.apache.dubbo.rpc.model.FrameworkModel;
 
 import java.util.Collection;
 import java.util.Optional;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
@@ -500,6 +502,52 @@ class ConfigManagerTest {
         Assertions.assertTrue(moduleConfigManager.getModule().isPresent());
         Assertions.assertFalse(moduleConfigManager.getProviders().isEmpty());
         Assertions.assertFalse(moduleConfigManager.getConsumers().isEmpty());
+    }
+
+    @Test
+    void concurrentRefreshAndAddConfigDoesNotCreateDuplicate() throws Exception {
+        PausingProtocolConfig paused = new PausingProtocolConfig("tri.default", ApplicationModel.defaultModel(), true);
+        configManager.addConfig(paused);
+        Thread refresher = new Thread(paused::refresh, "config-refresh");
+        refresher.start();
+        assertTrue(paused.entered.await(5, TimeUnit.SECONDS));
+
+        PausingProtocolConfig added = new PausingProtocolConfig("tri.default", ApplicationModel.defaultModel(), false);
+        Thread adder = new Thread(() -> configManager.addConfig(added), "config-add");
+        adder.start();
+        Thread.sleep(200);
+        paused.release.countDown();
+        refresher.join(5000);
+        adder.join(5000);
+
+        assertEquals(1, configManager.getProtocols().size());
+        assertTrue(configManager.getProtocol("tri.default").isPresent());
+    }
+
+    private static final class PausingProtocolConfig extends ProtocolConfig {
+        private final CountDownLatch entered = new CountDownLatch(1);
+        private final CountDownLatch release = new CountDownLatch(1);
+        private final boolean pause;
+
+        PausingProtocolConfig(String name, ApplicationModel applicationModel, boolean pause) {
+            super(name);
+            setScopeModel(applicationModel);
+            this.pause = pause;
+        }
+
+        @Override
+        protected void postProcessRefresh() {
+            super.postProcessRefresh();
+            if (!pause) {
+                return;
+            }
+            entered.countDown();
+            try {
+                release.await(5, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        }
     }
 
     public static class TestPreferSerializationProvider implements PreferSerializationProvider {
