@@ -29,6 +29,7 @@ import io.netty.channel.embedded.EmbeddedChannel;
 import io.netty.handler.codec.http2.DefaultHttp2Headers;
 import io.netty.handler.codec.http2.DefaultHttp2HeadersFrame;
 import io.netty.handler.codec.http2.DefaultHttp2PingFrame;
+import io.netty.handler.codec.http2.DefaultHttp2ResetFrame;
 import io.netty.handler.codec.http2.Http2ChannelDuplexHandler;
 import io.netty.handler.codec.http2.Http2Error;
 import io.netty.handler.codec.http2.Http2FrameCodec;
@@ -104,7 +105,7 @@ class TripleServerConnectionHandlerTest {
             channel = new EmbeddedChannel(Http2FrameCodecBuilder.forClient().build(), this);
         }
 
-        void openStream(EmbeddedChannel server) {
+        Http2FrameStream openStream(EmbeddedChannel server) {
             Http2FrameStream stream = newStream();
             channel.writeOutbound(new DefaultHttp2HeadersFrame(
                             new DefaultHttp2Headers()
@@ -113,6 +114,12 @@ class TripleServerConnectionHandlerTest {
                                     .path("/service/watch"),
                             false)
                     .stream(stream));
+            sendTo(server);
+            return stream;
+        }
+
+        void resetStream(EmbeddedChannel server, Http2FrameStream stream) {
+            channel.writeOutbound(new DefaultHttp2ResetFrame(Http2Error.CANCEL).stream(stream));
             sendTo(server);
         }
 
@@ -312,6 +319,48 @@ class TripleServerConnectionHandlerTest {
         ticker.advance(30, TimeUnit.SECONDS);
         channel.runScheduledPendingTasks();
         Assertions.assertFalse(channel.isOpen(), "a connection that does not answer the PING should be closed");
+
+        client.close();
+        channel.finishAndReleaseAll();
+        capture.releaseAll();
+    }
+
+    @Test
+    void testIdleConnectionWithTwoQuietStreamsIsKeptUntilBothEnd() {
+        FrameCapture capture = new FrameCapture();
+        IdleEventRecorder recorder = new IdleEventRecorder();
+        EmbeddedChannel channel = new EmbeddedChannel(
+                Http2FrameCodecBuilder.forServer().build(), capture, new TripleServerConnectionHandler(), recorder);
+        drainChannelOutbound(channel);
+        Client client = new Client();
+        Http2FrameStream first = client.openStream(channel);
+        Http2FrameStream second = client.openStream(channel);
+        drainChannelOutbound(channel);
+
+        // Two calls wait on the same connection: one PING for the connection, no close.
+        channel.pipeline().fireUserEventTriggered(IdleStateEvent.ALL_IDLE_STATE_EVENT);
+        Assertions.assertEquals(
+                TripleServerConnectionHandler.KEEPALIVE_PING, capture.pollPing().content());
+        Assertions.assertNull(capture.pollPing());
+        Assertions.assertNull(capture.pollGoAway());
+        client.ackPing(channel, TripleServerConnectionHandler.KEEPALIVE_PING);
+
+        // One call ends, the other one keeps the connection open.
+        client.resetStream(channel, first);
+        channel.pipeline().fireUserEventTriggered(IdleStateEvent.ALL_IDLE_STATE_EVENT);
+        Assertions.assertNotNull(capture.pollPing());
+        Assertions.assertNull(capture.pollGoAway());
+        Assertions.assertTrue(channel.isActive());
+        client.ackPing(channel, TripleServerConnectionHandler.KEEPALIVE_PING);
+
+        // Both calls ended: the idle connection is closed with GOAWAY.
+        client.resetStream(channel, second);
+        channel.pipeline().fireUserEventTriggered(IdleStateEvent.ALL_IDLE_STATE_EVENT);
+        Http2GoAwayFrame goAway = capture.pollGoAway();
+        Assertions.assertNotNull(goAway, "an idle connection without streams should be closed with GOAWAY");
+        Assertions.assertEquals(Http2Error.NO_ERROR.code(), goAway.errorCode());
+        goAway.release();
+        Assertions.assertTrue(recorder.events.isEmpty(), "the idle event must not reach NettyServerHandler");
 
         client.close();
         channel.finishAndReleaseAll();
