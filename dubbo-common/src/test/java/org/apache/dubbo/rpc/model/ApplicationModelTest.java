@@ -18,19 +18,28 @@ package org.apache.dubbo.rpc.model;
 
 import org.apache.dubbo.common.beans.factory.ScopeBeanFactory;
 import org.apache.dubbo.common.config.ConfigurationCache;
+import org.apache.dubbo.common.config.Environment;
+import org.apache.dubbo.common.deploy.ApplicationDeployer;
 import org.apache.dubbo.common.extension.ExtensionScope;
 import org.apache.dubbo.common.lang.ShutdownHookCallbacks;
 import org.apache.dubbo.common.status.reporter.FrameworkStatusReportService;
 import org.apache.dubbo.common.utils.StringUtils;
+import org.apache.dubbo.config.context.ConfigManager;
 import org.apache.dubbo.rpc.support.MockScopeModelDestroyListener;
 
+import java.lang.reflect.Field;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
 
 /**
  * {@link ApplicationModel}
@@ -146,6 +155,85 @@ class ApplicationModelTest {
         } catch (Exception e) {
             Assertions.assertEquals("ApplicationModel is destroyed", e.getMessage(), StringUtils.toString(e));
         }
+    }
+
+    @Test
+    void testOnDestroyContinuesCleanupAfterPreDestroyFailure() throws Exception {
+        FrameworkModel frameworkModel = new FrameworkModel();
+        ApplicationModel applicationModel = frameworkModel.newApplication();
+        ApplicationDeployer deployer = mock(ApplicationDeployer.class);
+        Environment environment = mock(Environment.class);
+        ConfigManager configManager = mock(ConfigManager.class);
+        ServiceRepository serviceRepository = mock(ServiceRepository.class);
+        IllegalStateException preFailure = new IllegalStateException("preDestroy");
+        IllegalStateException postFailure = new IllegalStateException("postDestroy");
+        IllegalStateException environmentFailure = new IllegalStateException("environment");
+        doThrow(preFailure).when(deployer).preDestroy();
+        doThrow(postFailure).when(deployer).postDestroy();
+        doThrow(environmentFailure).when(environment).destroy();
+        setField(applicationModel, "deployer", deployer);
+        setField(applicationModel, "environment", environment);
+        setField(applicationModel, "configManager", configManager);
+        setField(applicationModel, "serviceRepository", serviceRepository);
+        ((AtomicBoolean) getField(ScopeModel.class, applicationModel, "destroyed")).set(true);
+
+        IllegalStateException thrown =
+                Assertions.assertThrows(IllegalStateException.class, applicationModel::onDestroy);
+
+        Assertions.assertSame(preFailure, thrown);
+        Assertions.assertArrayEquals(new Throwable[] {postFailure, environmentFailure}, thrown.getSuppressed());
+        verify(deployer).preDestroy();
+        verify(deployer).postDestroy();
+        verify(environment).destroy();
+        verify(configManager).destroy();
+        verify(serviceRepository).destroy();
+        Assertions.assertNull(applicationModel.getApplicationServiceRepository());
+        Assertions.assertTrue(applicationModel.getInternalModule().isDestroyed());
+        frameworkModel.destroy();
+    }
+
+    @Test
+    void testOnDestroyDoesNotSelfSuppressSameFailureInstance() throws Exception {
+        FrameworkModel frameworkModel = new FrameworkModel();
+        ApplicationModel applicationModel = frameworkModel.newApplication();
+        ApplicationDeployer deployer = mock(ApplicationDeployer.class);
+        Environment environment = mock(Environment.class);
+        ConfigManager configManager = mock(ConfigManager.class);
+        ServiceRepository serviceRepository = mock(ServiceRepository.class);
+        IllegalStateException sharedFailure = new IllegalStateException("shared");
+        IllegalStateException environmentFailure = new IllegalStateException("environment");
+        doThrow(sharedFailure).when(deployer).preDestroy();
+        doThrow(sharedFailure).when(deployer).postDestroy();
+        doThrow(environmentFailure).when(environment).destroy();
+        setField(applicationModel, "deployer", deployer);
+        setField(applicationModel, "environment", environment);
+        setField(applicationModel, "configManager", configManager);
+        setField(applicationModel, "serviceRepository", serviceRepository);
+        ((AtomicBoolean) getField(ScopeModel.class, applicationModel, "destroyed")).set(true);
+
+        IllegalStateException thrown =
+                Assertions.assertThrows(IllegalStateException.class, applicationModel::onDestroy);
+
+        Assertions.assertSame(sharedFailure, thrown);
+        Assertions.assertArrayEquals(new Throwable[] {environmentFailure}, thrown.getSuppressed());
+        verify(deployer).preDestroy();
+        verify(deployer).postDestroy();
+        verify(environment).destroy();
+        verify(configManager).destroy();
+        verify(serviceRepository).destroy();
+        frameworkModel.destroy();
+    }
+
+    private static void setField(Object target, String name, Object value) throws Exception {
+        Field field = target.getClass().getDeclaredField(name);
+        field.setAccessible(true);
+        field.set(target, value);
+    }
+
+    private static Object getField(Class<?> clazz, Object target, String name) throws Exception {
+        Field field = clazz.getDeclaredField(name);
+        field.setAccessible(true);
+        return field.get(target);
     }
 
     @Test

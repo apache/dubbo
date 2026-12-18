@@ -80,14 +80,25 @@ public class ZookeeperServiceDiscovery extends AbstractServiceDiscovery {
 
     public ZookeeperServiceDiscovery(ApplicationModel applicationModel, URL registryURL) {
         super(applicationModel, registryURL);
+        CuratorFramework curatorFramework = null;
         try {
-            this.curatorFramework = buildCuratorFramework(registryURL, this);
+            curatorFramework = buildCuratorFramework(registryURL, this);
             this.rootPath = getRootPath(registryURL);
             this.serviceDiscovery = buildServiceDiscovery(curatorFramework, rootPath);
             this.serviceDiscovery.start();
         } catch (Exception e) {
+            if (curatorFramework != null) {
+                try {
+                    curatorFramework.close();
+                } catch (Throwable closeException) {
+                    if (closeException != e) {
+                        e.addSuppressed(closeException);
+                    }
+                }
+            }
             throw new IllegalStateException("Create zookeeper service discovery failed.", e);
         }
+        this.curatorFramework = curatorFramework;
     }
 
     @Override
