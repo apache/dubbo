@@ -26,6 +26,7 @@ import org.apache.dubbo.registry.client.ServiceDiscovery;
 import org.apache.dubbo.registry.client.ServiceInstance;
 import org.apache.dubbo.registry.client.event.ServiceInstancesChangedEvent;
 import org.apache.dubbo.registry.client.event.listener.ServiceInstancesChangedListener;
+import org.apache.dubbo.rpc.RpcException;
 import org.apache.dubbo.rpc.model.ApplicationModel;
 import org.apache.dubbo.rpc.model.ScopeModelUtil;
 
@@ -35,7 +36,9 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.LinkedList;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
@@ -61,14 +64,19 @@ import org.mockito.internal.util.collections.Sets;
 import static com.alibaba.nacos.api.common.Constants.DEFAULT_GROUP;
 import static org.apache.dubbo.registry.client.metadata.ServiceInstanceMetadataUtils.EXPORTED_SERVICES_REVISION_PROPERTY_NAME;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doNothing;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -353,5 +361,67 @@ class NacosServiceDiscoveryTest {
 
         assertNotNull(trace.get());
         assertNull(RegistryPushTrace.current());
+    }
+
+    @Test
+    void testIsAvailableReflectsConnectionStatusEvenWhenNoServicesExist() throws Exception {
+        when(namingServiceWrapper.getServerStatus()).thenReturn("STARTING");
+        assertFalse(nacosServiceDiscovery.isAvailable());
+
+        when(namingServiceWrapper.getServerStatus()).thenReturn("UP");
+        assertTrue(nacosServiceDiscovery.isAvailable());
+        verify(namingServiceWrapper, never()).getServicesOfServer(anyInt(), anyInt(), any());
+
+        nacosServiceDiscovery.destroy();
+        assertFalse(nacosServiceDiscovery.isAvailable());
+    }
+
+    @Test
+    void testAddServiceInstancesChangedListenerRollsBackOnPartialFailure() throws Exception {
+        Set<String> apps = new TreeSet<>(Arrays.asList("app1", "app2"));
+        List<String> receivedServices = new CopyOnWriteArrayList<>();
+        CountDownLatch delivered = new CountDownLatch(2);
+
+        ServiceInstancesChangedListener firstAttempt =
+                new ServiceInstancesChangedListener(apps, nacosServiceDiscovery) {
+                    @Override
+                    public void onEvent(ServiceInstancesChangedEvent event) {
+                        receivedServices.add(event.getServiceName());
+                    }
+                };
+
+        doThrow(new NacosException(-401, "Client not connected"))
+                .when(namingServiceWrapper)
+                .subscribe(eq("app2"), eq(group), any(EventListener.class));
+
+        assertThrows(RpcException.class, () -> nacosServiceDiscovery.addServiceInstancesChangedListener(firstAttempt));
+
+        // app1 must be unsubscribed and internal listener maps must be clean
+        verify(namingServiceWrapper, times(1)).unsubscribe(eq("app1"), eq(group), any(EventListener.class));
+        Field eventListenersField = NacosServiceDiscovery.class.getDeclaredField("eventListeners");
+        eventListenersField.setAccessible(true);
+        Map<?, ?> eventListeners = (Map<?, ?>) eventListenersField.get(nacosServiceDiscovery);
+        assertTrue(eventListeners.isEmpty());
+
+        // After recovery, re-subscribing must succeed for both apps without duplicate callbacks
+        doNothing().when(namingServiceWrapper).subscribe(eq("app2"), eq(group), any(EventListener.class));
+        ServiceInstancesChangedListener retryAttempt =
+                new ServiceInstancesChangedListener(apps, nacosServiceDiscovery) {
+                    @Override
+                    public void onEvent(ServiceInstancesChangedEvent event) {
+                        receivedServices.add(event.getServiceName());
+                        delivered.countDown();
+                    }
+                };
+        nacosServiceDiscovery.addServiceInstancesChangedListener(retryAttempt);
+        assertEquals(2, eventListeners.size());
+
+        for (Map.Entry<?, ?> entry : eventListeners.entrySet()) {
+            String app = (String) entry.getKey();
+            EventListener callback = (EventListener) entry.getValue();
+            callback.onEvent(namingEvent(app, 20880));
+        }
+        assertTrue(delivered.await(5, TimeUnit.SECONDS));
+        assertEquals(2, receivedServices.size());
     }
 }

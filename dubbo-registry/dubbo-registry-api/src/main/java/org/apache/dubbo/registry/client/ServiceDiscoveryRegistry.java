@@ -48,9 +48,11 @@ import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.stream.Collectors;
 
+import static org.apache.dubbo.common.constants.CommonConstants.CHECK_KEY;
 import static org.apache.dubbo.common.constants.CommonConstants.INTERFACE_KEY;
 import static org.apache.dubbo.common.constants.CommonConstants.PROVIDER_SIDE;
 import static org.apache.dubbo.common.constants.LoggerCodeConstants.INTERNAL_ERROR;
+import static org.apache.dubbo.common.constants.LoggerCodeConstants.REGISTRY_FAILED_NOTIFY_EVENT;
 import static org.apache.dubbo.common.constants.RegistryConstants.REGISTRY_CLUSTER_KEY;
 import static org.apache.dubbo.common.constants.RegistryConstants.REGISTRY_TYPE_KEY;
 import static org.apache.dubbo.common.constants.RegistryConstants.SERVICE_REGISTRY_TYPE;
@@ -201,7 +203,8 @@ public class ServiceDiscoveryRegistry extends FailbackRegistry {
         if (!shouldSubscribe(url)) { // Should Not Subscribe
             return;
         }
-        doSubscribe(url, listener);
+        url = addRegistryClusterKey(url);
+        super.subscribe(url, listener);
     }
 
     @Override
@@ -221,16 +224,26 @@ public class ServiceDiscoveryRegistry extends FailbackRegistry {
                 mappingLock.lock();
                 mappingByUrl = serviceNameMapping.getMapping(url);
                 try {
-                    DefaultMappingListener mappingListener = new DefaultMappingListener(url, mappingByUrl, listener);
-                    mappingByUrl = serviceNameMapping.getAndListen(this.getUrl(), url, mappingListener);
-                    // update the initial mapping apps we started to listen, to make sure it reflects the real value
-                    // used do subscription before any event.
-                    // it's protected by the mapping lock, so it won't override the event value.
-                    mappingListener.updateInitialApps(mappingByUrl);
-                    synchronized (mappingListeners) {
-                        ConcurrentHashMapUtils.computeIfAbsent(
-                                        mappingListeners, url.getProtocolServiceKey(), (k) -> new ConcurrentHashSet<>())
-                                .add(mappingListener);
+                    DefaultMappingListener mappingListener = findMappingListener(url, listener);
+                    if (mappingListener == null) {
+                        mappingListener = new DefaultMappingListener(url, mappingByUrl, listener);
+                        mappingByUrl = serviceNameMapping.getAndListen(this.getUrl(), url, mappingListener);
+                        // update the initial mapping apps we started to listen, to make sure it reflects the real value
+                        // used do subscription before any event.
+                        // it's protected by the mapping lock, so it won't override the event value.
+                        mappingListener.updateInitialApps(mappingByUrl);
+                        synchronized (mappingListeners) {
+                            ConcurrentHashMapUtils.computeIfAbsent(
+                                            mappingListeners,
+                                            url.getProtocolServiceKey(),
+                                            (k) -> new ConcurrentHashSet<>())
+                                    .add(mappingListener);
+                        }
+                    } else if (CollectionUtils.isEmpty(mappingByUrl)) {
+                        mappingByUrl = serviceNameMapping.getAndListen(this.getUrl(), url, mappingListener);
+                        mappingListener.updateInitialApps(mappingByUrl);
+                    } else {
+                        mappingListener.updateInitialApps(mappingByUrl);
                     }
                 } catch (Exception e) {
                     RegistryDiagnostics.record(
@@ -286,7 +299,12 @@ public class ServiceDiscoveryRegistry extends FailbackRegistry {
             return;
         }
         url = addRegistryClusterKey(url);
-        doUnsubscribe(url, listener);
+        super.unsubscribe(url, listener);
+    }
+
+    @Override
+    public List<URL> getCacheUrls(URL url) {
+        return Collections.emptyList();
     }
 
     private URL addRegistryClusterKey(URL url) {
@@ -353,6 +371,7 @@ public class ServiceDiscoveryRegistry extends FailbackRegistry {
 
     @Override
     public void destroy() {
+        super.destroy();
         registryManager.removeDestroyedRegistry(this);
         // stop ServiceDiscovery
         execute(serviceDiscovery::destroy);
@@ -392,36 +411,48 @@ public class ServiceDiscoveryRegistry extends FailbackRegistry {
             if (serviceInstancesChangedListener == null) {
                 serviceInstancesChangedListener = serviceDiscovery.createListener(serviceNames);
                 serviceListeners.put(serviceNamesKey, serviceInstancesChangedListener);
+                boolean initialized = false;
+                try {
+                    // Register the push callback BEFORE the initial pull, so any push arriving
+                    // during or right after the pull is delivered to our listener instead of
+                    // being swallowed by the discovery SDK's local cache. See DUBBO issue on
+                    // "instance push loss during initial subscribe".
+                    ServiceInstancesChangedListener listenerForRegister = serviceInstancesChangedListener;
+                    String serviceDiscoveryName =
+                            url.getParameter(RegistryConstants.REGISTRY_CLUSTER_KEY, url.getProtocol());
+                    MetricsEventBus.post(
+                            RegistryEvent.toSsEvent(
+                                    url.getApplicationModel(),
+                                    serviceKey,
+                                    Collections.singletonList(serviceDiscoveryName)),
+                            () -> {
+                                serviceDiscovery.addServiceInstancesChangedListener(listenerForRegister);
+                                return null;
+                            });
 
-                // Register the push callback BEFORE the initial pull, so any push arriving
-                // during or right after the pull is delivered to our listener instead of
-                // being swallowed by the discovery SDK's local cache. See DUBBO issue on
-                // "instance push loss during initial subscribe".
-                ServiceInstancesChangedListener listenerForRegister = serviceInstancesChangedListener;
-                String serviceDiscoveryName =
-                        url.getParameter(RegistryConstants.REGISTRY_CLUSTER_KEY, url.getProtocol());
-                MetricsEventBus.post(
-                        RegistryEvent.toSsEvent(
-                                url.getApplicationModel(), serviceKey, Collections.singletonList(serviceDiscoveryName)),
-                        () -> {
-                            serviceDiscovery.addServiceInstancesChangedListener(listenerForRegister);
-                            return null;
-                        });
-
-                for (String serviceName : serviceNames) {
-                    // Hold the same intrinsic lock as ServiceInstancesChangedListener.doOnEvent()
-                    // to serialize with any concurrent push callback. If a push has already
-                    // populated this serviceName, treat push as authoritative and skip the pull —
-                    // otherwise a stale pull result could overwrite fresher push data.
-                    synchronized (serviceInstancesChangedListener) {
-                        if (serviceInstancesChangedListener.getAllInstances().containsKey(serviceName)) {
-                            continue;
+                    for (String serviceName : serviceNames) {
+                        // Hold the same intrinsic lock as ServiceInstancesChangedListener.doOnEvent()
+                        // to serialize with any concurrent push callback. If a push has already
+                        // populated this serviceName, treat push as authoritative and skip the pull —
+                        // otherwise a stale pull result could overwrite fresher push data.
+                        synchronized (serviceInstancesChangedListener) {
+                            if (serviceInstancesChangedListener
+                                    .getAllInstances()
+                                    .containsKey(serviceName)) {
+                                continue;
+                            }
+                            List<ServiceInstance> serviceInstances = serviceDiscovery.getInstances(serviceName);
+                            if (CollectionUtils.isNotEmpty(serviceInstances)) {
+                                serviceInstancesChangedListener.onEvent(
+                                        new ServiceInstancesChangedEvent(serviceName, serviceInstances));
+                            }
                         }
-                        List<ServiceInstance> serviceInstances = serviceDiscovery.getInstances(serviceName);
-                        if (CollectionUtils.isNotEmpty(serviceInstances)) {
-                            serviceInstancesChangedListener.onEvent(
-                                    new ServiceInstancesChangedEvent(serviceName, serviceInstances));
-                        }
+                    }
+                    initialized = true;
+                } finally {
+                    if (!initialized) {
+                        serviceListeners.remove(serviceNamesKey, serviceInstancesChangedListener);
+                        serviceInstancesChangedListener.destroy();
                     }
                 }
             }
@@ -491,7 +522,7 @@ public class ServiceDiscoveryRegistry extends FailbackRegistry {
 
                 if (CollectionUtils.isEmpty(tempOldApps) && !newApps.isEmpty()) {
                     serviceNameMapping.putCachedMapping(ServiceNameMapping.buildMappingKey(url), newApps);
-                    subscribeURLs(url, listener, newApps);
+                    subscribeURLsWithFailback(url, listener, newApps);
                     oldApps = newApps;
                     return;
                 }
@@ -519,7 +550,7 @@ public class ServiceDiscoveryRegistry extends FailbackRegistry {
                             }
                         }
 
-                        subscribeURLs(url, listener, newApps);
+                        subscribeURLsWithFailback(url, listener, newApps);
                         oldApps = newApps;
                         return;
                     }
@@ -544,6 +575,43 @@ public class ServiceDiscoveryRegistry extends FailbackRegistry {
         @Override
         public void stop() {
             stopped = true;
+        }
+    }
+
+    private DefaultMappingListener findMappingListener(URL url, NotifyListener listener) {
+        synchronized (mappingListeners) {
+            Set<MappingListener> keyedListeners = mappingListeners.get(url.getProtocolServiceKey());
+            if (keyedListeners != null) {
+                for (MappingListener mappingListener : keyedListeners) {
+                    if (mappingListener instanceof DefaultMappingListener) {
+                        DefaultMappingListener defaultMappingListener = (DefaultMappingListener) mappingListener;
+                        if (!defaultMappingListener.stopped
+                                && Objects.equals(defaultMappingListener.getListener(), listener)) {
+                            return defaultMappingListener;
+                        }
+                    }
+                }
+            }
+            return null;
+        }
+    }
+
+    private void subscribeURLsWithFailback(URL url, NotifyListener listener, Set<String> serviceNames) {
+        try {
+            subscribeURLs(url, listener, serviceNames);
+            removeFailedSubscribed(url, listener);
+        } catch (Exception e) {
+            boolean check = getUrl().getParameter(CHECK_KEY, true) && url.getParameter(CHECK_KEY, true);
+            if (check) {
+                throw e;
+            }
+            logger.error(
+                    REGISTRY_FAILED_NOTIFY_EVENT,
+                    "",
+                    "",
+                    "Failed to subscribe " + url + ", waiting for retry, cause: " + e.getMessage(),
+                    e);
+            addFailedSubscribed(url, listener);
         }
     }
 

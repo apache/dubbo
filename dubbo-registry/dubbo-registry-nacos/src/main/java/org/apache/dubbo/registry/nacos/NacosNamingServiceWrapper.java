@@ -60,7 +60,7 @@ public class NacosNamingServiceWrapper {
     private final boolean isSupportBatchRegister;
 
     private final ConcurrentMap<InstanceId, InstancesInfo> registerStatus = new ConcurrentHashMap<>();
-    private final ConcurrentMap<SubscribeInfo, NamingService> subscribeStatus = new ConcurrentHashMap<>();
+    private final ConcurrentMap<SubscribeInfo, Subscription> subscribeStatus = new ConcurrentHashMap<>();
 
     public NacosNamingServiceWrapper(
             NacosConnectionManager nacosConnectionManager, int retryTimes, int sleepMsBetweenRetries) {
@@ -95,18 +95,62 @@ public class NacosNamingServiceWrapper {
     public void subscribe(String serviceName, String group, EventListener eventListener) throws NacosException {
         String nacosServiceName = handleInnerSymbol(serviceName);
         SubscribeInfo subscribeInfo = new SubscribeInfo(nacosServiceName, group, eventListener);
-        NamingService namingService = ConcurrentHashMapUtils.computeIfAbsent(
-                subscribeStatus, subscribeInfo, info -> nacosConnectionManager.getNamingService());
-        accept(() -> namingService.subscribe(nacosServiceName, group, eventListener));
+        while (true) {
+            Subscription subscription = ConcurrentHashMapUtils.computeIfAbsent(
+                    subscribeStatus,
+                    subscribeInfo,
+                    info -> new Subscription(nacosConnectionManager.getNamingService()));
+            synchronized (subscription) {
+                // A failed first attempt or unsubscribe may have removed this entry while we waited.
+                if (subscribeStatus.get(subscribeInfo) != subscription) {
+                    continue;
+                }
+                try {
+                    accept(() -> subscription.service.subscribe(nacosServiceName, group, eventListener));
+                    subscription.active = true;
+                    return;
+                } catch (Throwable failure) {
+                    if (!subscription.active) {
+                        try {
+                            subscription.service.unsubscribe(nacosServiceName, group, eventListener);
+                        } catch (Exception cleanupFailure) {
+                            if (cleanupFailure != failure) {
+                                failure.addSuppressed(cleanupFailure);
+                            }
+                        } finally {
+                            subscribeStatus.remove(subscribeInfo, subscription);
+                        }
+                    }
+                    throw failure;
+                }
+            }
+        }
     }
 
     public void unsubscribe(String serviceName, String group, EventListener eventListener) throws NacosException {
         String nacosServiceName = handleInnerSymbol(serviceName);
         SubscribeInfo subscribeInfo = new SubscribeInfo(nacosServiceName, group, eventListener);
-        NamingService namingService = subscribeStatus.get(subscribeInfo);
-        if (namingService != null) {
-            accept(() -> namingService.unsubscribe(nacosServiceName, group, eventListener));
-            subscribeStatus.remove(subscribeInfo);
+        Subscription subscription = subscribeStatus.get(subscribeInfo);
+        if (subscription != null) {
+            synchronized (subscription) {
+                if (subscribeStatus.get(subscribeInfo) != subscription) {
+                    return;
+                }
+                try {
+                    accept(() -> subscription.service.unsubscribe(nacosServiceName, group, eventListener));
+                } finally {
+                    subscribeStatus.remove(subscribeInfo, subscription);
+                }
+            }
+        }
+    }
+
+    private static final class Subscription {
+        private final NamingService service;
+        private boolean active;
+
+        private Subscription(NamingService service) {
+            this.service = service;
         }
     }
 

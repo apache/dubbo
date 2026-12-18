@@ -24,6 +24,8 @@ import java.util.Collections;
 import java.util.LinkedList;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import com.alibaba.nacos.api.exception.NacosException;
@@ -58,6 +60,81 @@ class NacosNamingServiceWrapperTest {
 
         nacosNamingServiceWrapper.unsubscribe("service_name", "mock", eventListener);
         Mockito.verify(namingService, Mockito.times(0)).unsubscribe("service_name", "mock", eventListener);
+    }
+
+    @Test
+    void testConcurrentSubscribeSurvivesInitialRollback() throws Exception {
+        NamingService service = Mockito.mock(NamingService.class);
+        EventListener listener = Mockito.mock(EventListener.class);
+        NacosNamingServiceWrapper wrapper = new NacosNamingServiceWrapper(new NacosConnectionManager(service), 0, 0);
+        CountDownLatch entered = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        Mockito.doAnswer(invocation -> {
+                    entered.countDown();
+                    Assertions.assertTrue(release.await(10, TimeUnit.SECONDS));
+                    throw new NacosException(-401, "First subscription failed");
+                })
+                .doNothing()
+                .when(service)
+                .subscribe("app", "group", listener);
+
+        FutureTask<NacosException> first = new FutureTask<>(
+                () -> Assertions.assertThrows(NacosException.class, () -> wrapper.subscribe("app", "group", listener)));
+        FutureTask<Void> second = new FutureTask<>(() -> {
+            wrapper.subscribe("app", "group", listener);
+            return null;
+        });
+        Thread contender = new Thread(second);
+        new Thread(first).start();
+        try {
+            Assertions.assertTrue(entered.await(5, TimeUnit.SECONDS));
+            contender.start();
+            org.awaitility.Awaitility.await()
+                    .atMost(5, TimeUnit.SECONDS)
+                    .until(() -> second.isDone() || contender.getState() == Thread.State.BLOCKED);
+        } finally {
+            release.countDown();
+        }
+        first.get(5, TimeUnit.SECONDS);
+        second.get(5, TimeUnit.SECONDS);
+        Mockito.verify(service).unsubscribe("app", "group", listener);
+        wrapper.unsubscribe("app", "group", listener);
+        Mockito.verify(service, Mockito.times(2)).unsubscribe("app", "group", listener);
+    }
+
+    @Test
+    void testSubscribeRollbackOnFailureAndCleanUnsubscribe() throws NacosException {
+        NacosConnectionManager connectionManager = Mockito.mock(NacosConnectionManager.class);
+        NamingService namingService1 = Mockito.mock(NamingService.class);
+        NamingService namingService2 = Mockito.mock(NamingService.class);
+        Mockito.when(connectionManager.getNamingService()).thenReturn(namingService1, namingService2);
+
+        EventListener eventListener = Mockito.mock(EventListener.class);
+        NacosException failure = new NacosException(-401, "Client not connected");
+        NacosException cleanup = new NacosException(-401, "Cleanup failed");
+        Mockito.doThrow(failure).when(namingService1).subscribe("service_name", "test", eventListener);
+        Mockito.doThrow(cleanup).when(namingService1).unsubscribe("service_name", "test", eventListener);
+
+        NacosNamingServiceWrapper wrapper = new NacosNamingServiceWrapper(connectionManager, 0, 0);
+
+        NacosException thrown = Assertions.assertThrows(
+                NacosException.class, () -> wrapper.subscribe("service_name", "test", eventListener));
+        Assertions.assertSame(failure, thrown);
+        Assertions.assertArrayEquals(new Throwable[] {cleanup}, thrown.getSuppressed());
+        // Failed initial subscribe must immediately roll back Nacos SDK local subscription state
+        Mockito.verify(namingService1, Mockito.times(1)).unsubscribe("service_name", "test", eventListener);
+
+        // Retry should obtain a fresh NamingService mapping because failed subscribeStatus entry was rolled back
+        wrapper.subscribe("service_name", "test", eventListener);
+        Mockito.verify(namingService2, Mockito.times(1)).subscribe("service_name", "test", eventListener);
+
+        // Even if unsubscribe throws, subscribeStatus entry must still be removed in finally
+        Mockito.doThrow(new NacosException(-401, "Disconnected on unsubscribe"))
+                .when(namingService2)
+                .unsubscribe("service_name", "test", eventListener);
+        Assertions.assertThrows(NacosException.class, () -> wrapper.unsubscribe("service_name", "test", eventListener));
+        wrapper.unsubscribe("service_name", "test", eventListener);
+        Mockito.verify(namingService2, Mockito.times(1)).unsubscribe("service_name", "test", eventListener);
     }
 
     @Test
