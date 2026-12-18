@@ -28,13 +28,16 @@ import org.apache.dubbo.rpc.service.Destroyable;
 
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.apache.dubbo.common.constants.LoggerCodeConstants.CONFIG_API_WRONG_USE;
+import static org.apache.dubbo.common.constants.LoggerCodeConstants.CONFIG_FAILED_DESTROY_INVOKER;
 
 /**
  * A simple util class for cache {@link ReferenceConfigBase}.
@@ -131,13 +134,23 @@ public class SimpleReferenceCache implements ReferenceCache {
         }
 
         if (proxy == null) {
-            List<ReferenceConfigBase<?>> referencesOfType = ConcurrentHashMapUtils.computeIfAbsent(
-                    referenceTypeMap, type, _t -> Collections.synchronizedList(new ArrayList<>()));
-            referencesOfType.add(rc);
-            List<ReferenceConfigBase<?>> referenceConfigList = ConcurrentHashMapUtils.computeIfAbsent(
-                    referenceKeyMap, key, _k -> Collections.synchronizedList(new ArrayList<>()));
-            referenceConfigList.add(rc);
+            // Refer first and only cache on success: if rc.get(check) throws (for example
+            // no provider is available with check=true), the failed ReferenceConfig must
+            // not stay in the cache, otherwise every later lookup and destroyAll() on
+            // shutdown would re-run the failed refer and abort destroying the rest.
             proxy = rc.get(check);
+            if (proxy != null) {
+                List<ReferenceConfigBase<?>> referencesOfType = ConcurrentHashMapUtils.computeIfAbsent(
+                        referenceTypeMap, type, _t -> Collections.synchronizedList(new ArrayList<>()));
+                if (!referencesOfType.contains(rc)) {
+                    referencesOfType.add(rc);
+                }
+                List<ReferenceConfigBase<?>> referenceConfigList = ConcurrentHashMapUtils.computeIfAbsent(
+                        referenceKeyMap, key, _k -> Collections.synchronizedList(new ArrayList<>()));
+                if (!referenceConfigList.contains(rc)) {
+                    referenceConfigList.add(rc);
+                }
+            }
         }
 
         return proxy;
@@ -240,11 +253,12 @@ public class SimpleReferenceCache implements ReferenceCache {
             return;
         }
         List<ReferenceConfigBase<?>> referencesOfType = referenceTypeMap.get(type);
-        if (CollectionUtils.isEmpty(referencesOfType)) {
-            return;
-        }
-        for (ReferenceConfigBase<?> rc : referencesOfKey) {
-            referencesOfType.remove(rc);
+        for (ReferenceConfigBase<?> rc : new ArrayList<>(referencesOfKey)) {
+            if (referencesOfType != null) {
+                referencesOfType.remove(rc);
+            }
+            // Destroy even if the type list is missing or does not contain rc: the key
+            // entry is already removed above, so returning early would leak the reference.
             destroyReference(rc);
         }
     }
@@ -252,9 +266,18 @@ public class SimpleReferenceCache implements ReferenceCache {
     @Override
     public void destroy(Class<?> type) {
         List<ReferenceConfigBase<?>> referencesOfType = referenceTypeMap.remove(type);
-        for (ReferenceConfigBase<?> rc : referencesOfType) {
+        if (CollectionUtils.isEmpty(referencesOfType)) {
+            return;
+        }
+        for (ReferenceConfigBase<?> rc : new ArrayList<>(referencesOfType)) {
             String key = generator.generateKey(rc);
-            referenceKeyMap.remove(key);
+            List<ReferenceConfigBase<?>> referencesOfKey = referenceKeyMap.get(key);
+            if (referencesOfKey != null) {
+                referencesOfKey.remove(rc);
+                if (referencesOfKey.isEmpty()) {
+                    referenceKeyMap.remove(key, referencesOfKey);
+                }
+            }
             destroyReference(rc);
         }
     }
@@ -276,26 +299,48 @@ public class SimpleReferenceCache implements ReferenceCache {
      */
     @Override
     public void destroyAll() {
-        if (CollectionUtils.isEmptyMap(referenceKeyMap)) {
-            return;
-        }
-
-        referenceKeyMap.forEach((_k, referencesOfKey) -> {
-            for (ReferenceConfigBase<?> rc : referencesOfKey) {
-                destroyReference(rc);
-            }
-        });
-
+        // Snapshot and clear first so a failing destroy cannot leave stale entries
+        // behind, then destroy each distinct reference; destroyReference isolates
+        // failures per reference so one broken reference cannot leak the rest.
+        Set<ReferenceConfigBase<?>> references =
+                Collections.newSetFromMap(new IdentityHashMap<ReferenceConfigBase<?>, Boolean>());
+        referenceKeyMap.values().forEach(references::addAll);
+        referenceTypeMap.values().forEach(references::addAll);
         referenceKeyMap.clear();
         referenceTypeMap.clear();
+        for (ReferenceConfigBase<?> rc : references) {
+            destroyReference(rc);
+        }
     }
 
     private void destroyReference(ReferenceConfigBase<?> rc) {
-        Destroyable proxy = (Destroyable) rc.get();
-        if (proxy != null) {
-            proxy.$destroy();
+        try {
+            // rc.get() re-runs the refer if it never succeeded and throws
+            // IllegalStateException if the config was already destroyed elsewhere;
+            // neither must prevent rc.destroy() or abort destroying other references.
+            Object proxy = rc.get();
+            if (proxy instanceof Destroyable) {
+                ((Destroyable) proxy).$destroy();
+            }
+        } catch (Throwable t) {
+            logger.warn(
+                    CONFIG_FAILED_DESTROY_INVOKER,
+                    "",
+                    "",
+                    "Failed to destroy the proxy of ReferenceConfig(" + rc.getInterface() + ") in ReferenceCache("
+                            + name + "), destroying the ReferenceConfig itself anyway.",
+                    t);
         }
-        rc.destroy();
+        try {
+            rc.destroy();
+        } catch (Throwable t) {
+            logger.warn(
+                    CONFIG_FAILED_DESTROY_INVOKER,
+                    "",
+                    "",
+                    "Failed to destroy ReferenceConfig(" + rc.getInterface() + ") in ReferenceCache(" + name + ").",
+                    t);
+        }
     }
 
     public Map<String, List<ReferenceConfigBase<?>>> getReferenceMap() {
