@@ -18,10 +18,13 @@ package org.apache.dubbo.config.utils;
 
 import org.apache.dubbo.common.config.ReferenceCache;
 import org.apache.dubbo.config.ApplicationConfig;
+import org.apache.dubbo.config.ReferenceConfigBase;
 import org.apache.dubbo.config.RegistryConfig;
 import org.apache.dubbo.config.SysProps;
 import org.apache.dubbo.config.bootstrap.DubboBootstrap;
 import org.apache.dubbo.config.utils.service.FooService;
+import org.apache.dubbo.config.utils.service.XxxService;
+import org.apache.dubbo.rpc.service.Destroyable;
 
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -29,7 +32,12 @@ import org.junit.jupiter.api.Test;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
+import static org.mockito.Mockito.withSettings;
 
 class ReferenceCacheTest {
 
@@ -153,6 +161,81 @@ class ReferenceCacheTest {
         assertTrue(config.isDestroyMethodRun());
         assertTrue(configCopy.isDestroyMethodRun());
         assertEquals(0, cache.getReferenceMap().size());
+    }
+
+    @Test
+    void testFailedReferIsNotCached() {
+        SimpleReferenceCache cache = SimpleReferenceCache.getCache();
+        ReferenceConfigBase<FooService> failing = mockReferenceConfig(FooService.class);
+        when(failing.get(true))
+                .thenThrow(new IllegalStateException("No provider available for the service FooService"));
+
+        assertThrows(IllegalStateException.class, () -> cache.get(failing));
+        // A reference whose refer failed must not stay in the cache: keeping it would make
+        // every later lookup (and destroyAll on shutdown) re-run the failed refer.
+        assertTrue(cache.getReferenceMap().isEmpty());
+        assertTrue(cache.getReferenceTypeMap().isEmpty());
+    }
+
+    @Test
+    void testDestroyAllContinuesWhenOneReferenceCannotBeFetchedForDestroy() {
+        SimpleReferenceCache cache = SimpleReferenceCache.getCache();
+        ReferenceConfigBase<FooService> broken = mockReferenceConfig(FooService.class);
+        FooService brokenProxy = mockProxy(FooService.class);
+        // First get() refers successfully; by destroy time the config has already been
+        // destroyed elsewhere, so fetching the proxy throws IllegalStateException.
+        when(broken.get(true)).thenReturn(brokenProxy);
+        when(broken.get())
+                .thenThrow(new IllegalStateException("The invoker of ReferenceConfig has already destroyed!"));
+        ReferenceConfigBase<XxxService> healthy = mockReferenceConfig(XxxService.class);
+        XxxService healthyProxy = mockProxy(XxxService.class);
+        when(healthy.get(true)).thenReturn(healthyProxy);
+        when(healthy.get()).thenReturn(healthyProxy);
+        cache.get(broken);
+        cache.get(healthy);
+
+        cache.destroyAll();
+
+        verify(broken).destroy();
+        verify(healthy).destroy();
+        verify((Destroyable) healthyProxy).$destroy();
+        assertTrue(cache.getReferenceMap().isEmpty());
+        assertTrue(cache.getReferenceTypeMap().isEmpty());
+    }
+
+    @Test
+    void testDestroyAbsentTypeDoesNotThrow() {
+        SimpleReferenceCache cache = SimpleReferenceCache.getCache();
+        cache.destroy(FooService.class);
+        cache.destroy("group1/org.apache.dubbo.config.utils.service.FooService:1.0.0", FooService.class);
+    }
+
+    @Test
+    void testDestroyByKeyStillDestroysWhenTypeDoesNotMatch() {
+        SimpleReferenceCache cache = SimpleReferenceCache.getCache();
+        ReferenceConfigBase<FooService> config = mockReferenceConfig(FooService.class);
+        when(config.get(true)).thenReturn(mockProxy(FooService.class));
+        cache.get(config);
+
+        cache.destroy("group1/org.apache.dubbo.config.utils.service.FooService:1.0.0", XxxService.class);
+
+        verify(config).destroy();
+        assertTrue(cache.getReferenceMap().isEmpty());
+    }
+
+    @SuppressWarnings("unchecked")
+    private <T> ReferenceConfigBase<T> mockReferenceConfig(Class<T> type) {
+        ReferenceConfigBase<T> config = mock(ReferenceConfigBase.class);
+        when(config.getInterface()).thenReturn(type.getName());
+        when(config.getInterfaceClass()).thenReturn((Class) type);
+        when(config.getGroup()).thenReturn("group1");
+        when(config.getVersion()).thenReturn("1.0.0");
+        when(config.getSingleton()).thenReturn(Boolean.TRUE);
+        return config;
+    }
+
+    private <T> T mockProxy(Class<T> type) {
+        return mock(type, withSettings().extraInterfaces(Destroyable.class));
     }
 
     private MockReferenceConfig buildMockReferenceConfig(String service, String group, String version) {
