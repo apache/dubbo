@@ -16,6 +16,8 @@
  */
 package org.apache.dubbo.rpc.protocol.tri.transport;
 
+import org.apache.dubbo.remoting.event.ReadOnlyEvent;
+
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
@@ -96,6 +98,36 @@ class TripleServerConnectionHandlerTest {
         Object msg;
         while ((msg = channel.readOutbound()) != null) {
             ReferenceCountUtil.release(msg);
+        }
+    }
+
+    @Test
+    void testReadOnlyEventSendsGoAwayAndDefersShutdownUntilClose() {
+        FrameCapture capture = new FrameCapture();
+        MockTicker ticker = Ticker.newMockTicker();
+        EmbeddedChannel channel = newChannel(new TripleServerConnectionHandler(), capture, ticker);
+        try {
+            channel.pipeline().fireUserEventTriggered(ReadOnlyEvent.INSTANCE);
+            channel.checkException();
+
+            Assertions.assertEquals(1, capture.frames.size(), "read-only mode should send only GOAWAY");
+            Http2GoAwayFrame goAway = Assertions.assertInstanceOf(Http2GoAwayFrame.class, capture.frames.get(0));
+            Assertions.assertEquals(Http2Error.NO_ERROR.code(), goAway.errorCode());
+            Assertions.assertEquals(Integer.MAX_VALUE, goAway.extraStreamIds());
+
+            // Let the full shutdown timeout elapse to catch a premature close without waiting in real time.
+            ticker.advance(1, TimeUnit.MINUTES);
+            channel.runScheduledPendingTasks();
+            channel.checkException();
+            Assertions.assertTrue(channel.isActive(), "existing streams need an open connection");
+            Assertions.assertEquals(1, capture.frames.size(), "read-only mode should not schedule a final GOAWAY");
+
+            channel.close();
+            channel.checkException();
+            Assertions.assertNotNull(capture.pollPing(), "explicit close should start the shutdown handshake");
+        } finally {
+            channel.finishAndReleaseAll();
+            capture.releaseAll();
         }
     }
 
