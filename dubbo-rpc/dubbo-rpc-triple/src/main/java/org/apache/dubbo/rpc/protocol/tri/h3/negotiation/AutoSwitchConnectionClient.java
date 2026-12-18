@@ -236,7 +236,7 @@ public class AutoSwitchConnectionClient extends AbstractConnectionClient {
 
     @Override
     protected Channel getChannel() {
-        throw new UnsupportedOperationException();
+        return getChannel(Boolean.FALSE);
     }
 
     @Override

@@ -31,6 +31,7 @@ import org.apache.dubbo.rpc.protocol.tri.call.ClientCall;
 import org.apache.dubbo.rpc.protocol.tri.call.TripleClientCall;
 import org.apache.dubbo.rpc.protocol.tri.compressor.Gzip;
 import org.apache.dubbo.rpc.protocol.tri.compressor.Identity;
+import org.apache.dubbo.rpc.protocol.tri.h3.negotiation.AutoSwitchConnectionClient;
 import org.apache.dubbo.rpc.protocol.tri.support.IGreeter;
 
 import java.lang.reflect.Field;
@@ -42,6 +43,7 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.mockito.Mockito;
 
+import static org.apache.dubbo.remoting.Constants.CHANNEL_ATTRIBUTE_READONLY_KEY;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.when;
@@ -76,6 +78,27 @@ class TripleInvokerTest {
         invoker.invokeUnary(echoMethod, invocation, call, new ThreadlessExecutor());
         invoker.destroy();
         Assertions.assertFalse(invoker.isAvailable());
+    }
+
+    @Test
+    void testAvailableWithHttp3Negotiation() {
+        URL url = URL.valueOf("tri://127.0.0.1:9103/" + IGreeter.class.getName());
+        org.apache.dubbo.remoting.Channel channel = Mockito.mock(org.apache.dubbo.remoting.Channel.class);
+        AbstractConnectionClient http2Client = Mockito.mock(AbstractConnectionClient.class);
+        when(http2Client.isConnected()).thenReturn(true);
+        when(http2Client.getChannel(false)).thenReturn(channel);
+        AutoSwitchConnectionClient connectionClient = new AutoSwitchConnectionClient(url, http2Client);
+        ExecutorService executorService = ExecutorRepository.getInstance(url.getOrDefaultApplicationModel())
+                .createExecutorIfAbsent(url);
+        TripleInvoker<IGreeter> invoker = new TripleInvoker<>(
+                IGreeter.class, url, Identity.MESSAGE_ENCODING, connectionClient, new HashSet<>(), executorService);
+
+        // HTTP/3 is not negotiated yet, so the HTTP/2 connection is used
+        Assertions.assertTrue(invoker.isAvailable());
+        when(channel.hasAttribute(CHANNEL_ATTRIBUTE_READONLY_KEY)).thenReturn(true);
+        Assertions.assertFalse(invoker.isAvailable());
+
+        invoker.destroy();
     }
 
     @Test
