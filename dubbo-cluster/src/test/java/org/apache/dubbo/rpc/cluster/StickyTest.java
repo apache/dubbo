@@ -32,6 +32,7 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
+import static org.apache.dubbo.rpc.cluster.Constants.CLUSTER_AVAILABLE_CHECK_KEY;
 import static org.apache.dubbo.rpc.cluster.Constants.CLUSTER_STICKY_KEY;
 import static org.mockito.BDDMockito.given;
 import static org.mockito.Mockito.mock;
@@ -99,6 +100,57 @@ class StickyTest {
             int count2 = testSticky("method2", true);
             Assertions.assertEquals(count1, count2);
         }
+    }
+
+    @Test
+    void testStickyWithAvailableCheckDisabled() {
+        // cluster.availablecheck=false must only skip the availability check of the sticky
+        // invoker, it must not disable sticky selection itself.
+        StickyClusterInvoker<StickyTest> cluster = new StickyClusterInvoker<StickyTest>(
+                dic, url.addParameter(CLUSTER_AVAILABLE_CHECK_KEY, Boolean.FALSE.toString()));
+        given(invoker1.invoke(invocation)).willReturn(result);
+        given(invoker1.isAvailable()).willReturn(true);
+        given(invoker1.getUrl()).willReturn(url.setPort(1));
+        given(invoker1.getInterface()).willReturn(StickyTest.class);
+        given(invoker2.invoke(invocation)).willReturn(result);
+        given(invoker2.isAvailable()).willReturn(true);
+        given(invoker2.getUrl()).willReturn(url.setPort(2));
+        given(invoker2.getInterface()).willReturn(StickyTest.class);
+        invocation.setMethodName("stickyAvailableCheckDisabled");
+
+        Invoker<StickyTest> first = null;
+        for (int i = 0; i < 10; i++) {
+            cluster.invoke(invocation);
+            if (first == null) {
+                first = cluster.getSelectedInvoker();
+            }
+            Assertions.assertSame(first, cluster.getSelectedInvoker());
+        }
+    }
+
+    @Test
+    void testStickyReselectsWhenUnavailableAndAvailableCheckEnabled() {
+        given(invoker1.invoke(invocation)).willReturn(result);
+        given(invoker1.isAvailable()).willReturn(true);
+        given(invoker1.getUrl()).willReturn(url.setPort(1));
+        given(invoker1.getInterface()).willReturn(StickyTest.class);
+        given(invoker2.invoke(invocation)).willReturn(result);
+        given(invoker2.isAvailable()).willReturn(true);
+        given(invoker2.getUrl()).willReturn(url.setPort(2));
+        given(invoker2.getInterface()).willReturn(StickyTest.class);
+        invocation.setMethodName("stickyReselectUnavailable");
+
+        clusterinvoker.invoke(invocation);
+        Invoker<StickyTest> first = clusterinvoker.getSelectedInvoker();
+        // Make the sticky invoker unavailable; with the availability check enabled
+        // (the default) the next call must reselect the other invoker.
+        if (first == invoker1) {
+            given(invoker1.isAvailable()).willReturn(false);
+        } else {
+            given(invoker2.isAvailable()).willReturn(false);
+        }
+        clusterinvoker.invoke(invocation);
+        Assertions.assertNotSame(first, clusterinvoker.getSelectedInvoker());
     }
 
     public int testSticky(String methodName, boolean check) {

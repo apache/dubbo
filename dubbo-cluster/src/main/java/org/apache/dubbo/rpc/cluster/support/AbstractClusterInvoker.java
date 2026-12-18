@@ -171,7 +171,7 @@ public abstract class AbstractClusterInvoker<T> implements ClusterInvoker<T> {
         }
         // ignore concurrency problem
         if (sticky && stickyInvoker != null && (selected == null || !selected.contains(stickyInvoker))) {
-            if (availableCheck && stickyInvoker.isAvailable()) {
+            if (!availableCheck || stickyInvoker.isAvailable()) {
                 RpcDiagnostics.stage(
                         invocation,
                         "loadbalance.select",
