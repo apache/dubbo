@@ -716,7 +716,7 @@ public abstract class AbstractConfig implements Serializable {
     /**
      * Dubbo config property override
      */
-    public synchronized void refresh() {
+    public void refresh() {
         if (needRefresh) {
             try {
                 // check and init before do refresh

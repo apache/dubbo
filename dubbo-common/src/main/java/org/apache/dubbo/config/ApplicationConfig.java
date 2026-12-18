@@ -825,7 +825,7 @@ public class ApplicationConfig extends AbstractConfig {
     }
 
     @Override
-    public synchronized void refresh() {
+    public void refresh() {
         super.refresh();
         appendEnvironmentProperties();
         if (StringUtils.isEmpty(getName())) {

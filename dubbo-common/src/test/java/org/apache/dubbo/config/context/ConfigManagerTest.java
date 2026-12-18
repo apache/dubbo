@@ -31,8 +31,9 @@ import org.apache.dubbo.rpc.model.ApplicationModel;
 import org.apache.dubbo.rpc.model.FrameworkModel;
 
 import java.util.Collection;
+import java.util.Map;
 import java.util.Optional;
-import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 
 import org.junit.jupiter.api.Assertions;
@@ -505,48 +506,103 @@ class ConfigManagerTest {
     }
 
     @Test
-    void concurrentRefreshAndAddConfigDoesNotCreateDuplicate() throws Exception {
-        PausingProtocolConfig paused = new PausingProtocolConfig("tri.default", ApplicationModel.defaultModel(), true);
-        configManager.addConfig(paused);
-        Thread refresher = new Thread(paused::refresh, "config-refresh");
-        refresher.start();
-        assertTrue(paused.entered.await(5, TimeUnit.SECONDS));
+    void concurrentGetOrAddProtocolReturnsSingleInitializedDefault() throws Exception {
+        ApplicationModel applicationModel = ApplicationModel.defaultModel();
+        Map<String, String> external = applicationModel.modelEnvironment().getAppExternalConfigMap();
+        external.put("dubbo.protocol.triple.max-concurrent-streams", "37");
 
-        PausingProtocolConfig added = new PausingProtocolConfig("tri.default", ApplicationModel.defaultModel(), false);
-        Thread adder = new Thread(() -> configManager.addConfig(added), "config-add");
-        adder.start();
-        Thread.sleep(200);
-        paused.release.countDown();
-        refresher.join(5000);
-        adder.join(5000);
+        FutureTask<ProtocolSnapshot> first =
+                new FutureTask<>(() -> new ProtocolSnapshot(configManager.getOrAddProtocol("tri")));
+        Thread firstThread = new Thread(first, "protocol-first");
+        FutureTask<ProtocolSnapshot> second =
+                new FutureTask<>(() -> new ProtocolSnapshot(configManager.getOrAddProtocol("tri")));
+        Thread secondThread = new Thread(second, "protocol-second");
 
-        assertEquals(1, configManager.getProtocols().size());
-        assertTrue(configManager.getProtocol("tri.default").isPresent());
-    }
-
-    private static final class PausingProtocolConfig extends ProtocolConfig {
-        private final CountDownLatch entered = new CountDownLatch(1);
-        private final CountDownLatch release = new CountDownLatch(1);
-        private final boolean pause;
-
-        PausingProtocolConfig(String name, ApplicationModel applicationModel, boolean pause) {
-            super(name);
-            setScopeModel(applicationModel);
-            this.pause = pause;
+        synchronized (external) {
+            firstThread.start();
+            awaitBlocked(firstThread, "ConfigurationUtils.hasSubProperties", 5000);
+            secondThread.start();
+            awaitDoneOrBlocked(second, secondThread, "ConfigManager.getOrAddProtocol", 5000);
         }
 
-        @Override
-        protected void postProcessRefresh() {
-            super.postProcessRefresh();
-            if (!pause) {
+        ProtocolSnapshot firstResult = first.get(5, TimeUnit.SECONDS);
+        ProtocolSnapshot secondResult = second.get(5, TimeUnit.SECONDS);
+        Assertions.assertSame(firstResult.config, secondResult.config);
+        assertTrue(firstResult.refreshed);
+        assertTrue(secondResult.refreshed);
+        assertEquals(37, firstResult.maxConcurrentStreams);
+        assertEquals(37, secondResult.maxConcurrentStreams);
+        assertEquals(1, configManager.getProtocols().size());
+    }
+
+    @Test
+    void failedDefaultProtocolInitializationCanRetry() {
+        FrameworkModel frameworkModel = new FrameworkModel();
+        try {
+            ApplicationModel applicationModel = frameworkModel.newApplication();
+            ConfigManager manager = applicationModel.getApplicationConfigManager();
+            Assertions.assertThrows(RuntimeException.class, () -> manager.getOrAddProtocol("tri"));
+            assertTrue(manager.getProtocols().isEmpty());
+
+            frameworkModel.getBeanFactory().registerBean(TestPreferSerializationProvider.class);
+            ProtocolConfig protocol = manager.getOrAddProtocol("tri");
+            assertTrue(protocol.isRefreshed());
+            assertEquals(1, manager.getProtocols().size());
+        } finally {
+            frameworkModel.destroy();
+        }
+    }
+
+    private static void awaitBlocked(Thread thread, String method, long timeoutMillis) throws InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMillis);
+        while (System.nanoTime() < deadline) {
+            if (thread.getState() == Thread.State.BLOCKED && stackContains(thread, method)) {
                 return;
             }
-            entered.countDown();
-            try {
-                release.await(5, TimeUnit.SECONDS);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
+            if (!thread.isAlive()) {
+                throw new AssertionError("Worker exited before blocking in " + method);
             }
+            Thread.sleep(10);
+        }
+        throw new AssertionError("Worker did not block in " + method + ", state=" + thread.getState());
+    }
+
+    private static void awaitDoneOrBlocked(FutureTask<?> task, Thread thread, String method, long timeoutMillis)
+            throws InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMillis);
+        while (System.nanoTime() < deadline) {
+            if (task.isDone()) {
+                return;
+            }
+            if (thread.getState() == Thread.State.BLOCKED && stackContains(thread, method)) {
+                return;
+            }
+            if (!thread.isAlive()) {
+                throw new AssertionError("Worker exited without completing");
+            }
+            Thread.sleep(10);
+        }
+        throw new AssertionError("Worker did not finish or block in " + method + ", state=" + thread.getState());
+    }
+
+    private static boolean stackContains(Thread thread, String method) {
+        for (StackTraceElement frame : thread.getStackTrace()) {
+            if ((frame.getClassName() + "." + frame.getMethodName()).contains(method)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static final class ProtocolSnapshot {
+        private final ProtocolConfig config;
+        private final boolean refreshed;
+        private final int maxConcurrentStreams;
+
+        private ProtocolSnapshot(ProtocolConfig config) {
+            this.config = config;
+            this.refreshed = config.isRefreshed();
+            this.maxConcurrentStreams = config.getTripleOrDefault().getMaxConcurrentStreamsOrDefault();
         }
     }
 

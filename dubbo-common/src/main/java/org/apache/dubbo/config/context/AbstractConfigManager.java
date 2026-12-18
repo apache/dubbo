@@ -170,10 +170,8 @@ public abstract class AbstractConfigManager extends LifecycleAdapter {
         // fast check duplicated equivalent config before write lock
         if (!(config instanceof ReferenceConfigBase || config instanceof ServiceConfigBase)) {
             for (AbstractConfig value : configsMap.values()) {
-                synchronized (value) {
-                    if (value.equals(config)) {
-                        return (T) value;
-                    }
+                if (value.equals(config)) {
+                    return (T) value;
                 }
             }
         }
@@ -397,20 +395,16 @@ public abstract class AbstractConfigManager extends LifecycleAdapter {
         if (oldOne.getClass() != newOne.getClass()) {
             return false;
         }
-        synchronized (oldOne) {
-            synchronized (newOne) {
-                // make both are refreshed or none is refreshed
-                if (oldOne.isRefreshed() || newOne.isRefreshed()) {
-                    if (!oldOne.isRefreshed()) {
-                        oldOne.refresh();
-                    }
-                    if (!newOne.isRefreshed()) {
-                        newOne.refresh();
-                    }
-                }
-                return oldOne.equals(newOne);
+        // make both are refreshed or none is refreshed
+        if (oldOne.isRefreshed() || newOne.isRefreshed()) {
+            if (!oldOne.isRefreshed()) {
+                oldOne.refresh();
+            }
+            if (!newOne.isRefreshed()) {
+                newOne.refresh();
             }
         }
+        return oldOne.equals(newOne);
     }
 
     protected <C extends AbstractConfig> String generateConfigId(C config) {
