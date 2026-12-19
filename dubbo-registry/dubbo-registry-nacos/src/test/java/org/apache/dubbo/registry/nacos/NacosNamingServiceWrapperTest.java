@@ -23,6 +23,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.LinkedList;
 import java.util.List;
+import java.util.concurrent.Callable;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
@@ -84,19 +85,7 @@ class NacosNamingServiceWrapperTest {
             wrapper.subscribe("app", "group", listener);
             return null;
         });
-        Thread contender = new Thread(second);
-        new Thread(first).start();
-        try {
-            Assertions.assertTrue(entered.await(5, TimeUnit.SECONDS));
-            contender.start();
-            org.awaitility.Awaitility.await()
-                    .atMost(5, TimeUnit.SECONDS)
-                    .until(() -> second.isDone() || contender.getState() == Thread.State.BLOCKED);
-        } finally {
-            release.countDown();
-        }
-        first.get(5, TimeUnit.SECONDS);
-        second.get(5, TimeUnit.SECONDS);
+        runOverlappingOperations(first, second, entered, release);
         Mockito.verify(service).unsubscribe("app", "group", listener);
         wrapper.unsubscribe("app", "group", listener);
         Mockito.verify(service, Mockito.times(2)).unsubscribe("app", "group", listener);
@@ -824,5 +813,60 @@ class NacosNamingServiceWrapperTest {
         } catch (NacosException e) {
             Assertions.fail(e);
         }
+    }
+
+    @Test
+    void testFailedRepeatSubscribePreservesActiveSubscription() throws Exception {
+        NamingService service = Mockito.mock(NamingService.class);
+        EventListener listener = Mockito.mock(EventListener.class);
+        NacosNamingServiceWrapper wrapper = new NacosNamingServiceWrapper(new NacosConnectionManager(service), 0, 0);
+        wrapper.subscribe("app", "group", listener);
+        Mockito.doThrow(new NacosException(-401, "Disconnected")).when(service).subscribe("app", "group", listener);
+        Assertions.assertThrows(NacosException.class, () -> wrapper.subscribe("app", "group", listener));
+        Mockito.verify(service, Mockito.never()).unsubscribe("app", "group", listener);
+        wrapper.unsubscribe("app", "group", listener);
+        Mockito.verify(service).unsubscribe("app", "group", listener);
+    }
+
+    @Test
+    void testConcurrentUnsubscribeRemovesSubscriptionOnlyOnce() throws Exception {
+        NamingService service = Mockito.mock(NamingService.class);
+        EventListener listener = Mockito.mock(EventListener.class);
+        NacosNamingServiceWrapper wrapper = new NacosNamingServiceWrapper(new NacosConnectionManager(service), 0, 0);
+        wrapper.subscribe("app", "group", listener);
+        CountDownLatch entered = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        Mockito.doAnswer(invocation -> {
+                    entered.countDown();
+                    Assertions.assertTrue(release.await(10, TimeUnit.SECONDS));
+                    return null;
+                })
+                .when(service)
+                .unsubscribe("app", "group", listener);
+
+        Callable<Void> cancel = () -> {
+            wrapper.unsubscribe("app", "group", listener);
+            return null;
+        };
+        runOverlappingOperations(new FutureTask<>(cancel), new FutureTask<>(cancel), entered, release);
+        Mockito.verify(service).unsubscribe("app", "group", listener);
+    }
+
+    private static void runOverlappingOperations(
+            FutureTask<?> first, FutureTask<?> second, CountDownLatch entered, CountDownLatch release)
+            throws Exception {
+        Thread contender = new Thread(second);
+        new Thread(first).start();
+        try {
+            Assertions.assertTrue(entered.await(5, TimeUnit.SECONDS));
+            contender.start();
+            org.awaitility.Awaitility.await()
+                    .atMost(5, TimeUnit.SECONDS)
+                    .until(() -> second.isDone() || contender.getState() == Thread.State.BLOCKED);
+        } finally {
+            release.countDown();
+        }
+        first.get(5, TimeUnit.SECONDS);
+        second.get(5, TimeUnit.SECONDS);
     }
 }

@@ -424,4 +424,26 @@ class NacosServiceDiscoveryTest {
         assertTrue(delivered.await(5, TimeUnit.SECONDS));
         assertEquals(2, receivedServices.size());
     }
+
+    @Test
+    void testSharedSubscriptionSurvivesUntilLastListenerAndCanBeRecreatedAfterCleanupFailure() throws Exception {
+        ServiceInstancesChangedListener first = mock(ServiceInstancesChangedListener.class);
+        ServiceInstancesChangedListener second = mock(ServiceInstancesChangedListener.class);
+        when(first.getServiceNames()).thenReturn(Collections.singleton(SERVICE_NAME));
+        when(second.getServiceNames()).thenReturn(Collections.singleton(SERVICE_NAME));
+
+        nacosServiceDiscovery.addServiceInstancesChangedListener(first);
+        nacosServiceDiscovery.addServiceInstancesChangedListener(second);
+        verify(namingServiceWrapper).subscribe(eq(SERVICE_NAME), eq(group), any(EventListener.class));
+        nacosServiceDiscovery.removeServiceInstancesChangedListener(first);
+        verify(namingServiceWrapper, never()).unsubscribe(eq(SERVICE_NAME), eq(group), any(EventListener.class));
+
+        doThrow(new NacosException(-401, "Disconnected"))
+                .when(namingServiceWrapper)
+                .unsubscribe(eq(SERVICE_NAME), eq(group), any(EventListener.class));
+        nacosServiceDiscovery.removeServiceInstancesChangedListener(second);
+        verify(namingServiceWrapper).unsubscribe(eq(SERVICE_NAME), eq(group), any(EventListener.class));
+        nacosServiceDiscovery.addServiceInstancesChangedListener(first);
+        verify(namingServiceWrapper, times(2)).subscribe(eq(SERVICE_NAME), eq(group), any(EventListener.class));
+    }
 }

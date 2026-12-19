@@ -19,6 +19,8 @@ package org.apache.dubbo.registry.client;
 import org.apache.dubbo.common.ProtocolServiceKey;
 import org.apache.dubbo.common.URL;
 import org.apache.dubbo.metadata.AbstractServiceNameMapping;
+import org.apache.dubbo.metadata.MappingChangedEvent;
+import org.apache.dubbo.metadata.MappingListener;
 import org.apache.dubbo.metadata.ServiceNameMapping;
 import org.apache.dubbo.registry.NotifyListener;
 import org.apache.dubbo.registry.client.event.listener.MockServiceInstancesChangedListener;
@@ -540,6 +542,86 @@ class ServiceDiscoveryRegistryTest {
             verify(retryMapping, times(1)).getAndListen(any(), any(), any());
         } finally {
             failbackRegistry.destroy();
+        }
+    }
+
+    @Test
+    void testLateMappingRetriesFailedPullWithSameMappingListener() throws Exception {
+        AbstractServiceNameMapping source = mock(AbstractServiceNameMapping.class);
+        when(source.getMappingLock(any())).thenReturn(new ReentrantLock());
+        Set<String> apps = Collections.singleton(APP_NAME1);
+        when(source.getAndListen(any(), any(), any()))
+                .thenReturn(Collections.emptySet())
+                .thenReturn(apps);
+        when(serviceDiscovery.isAvailable()).thenReturn(true);
+        when(serviceDiscovery.getInstances(APP_NAME1))
+                .thenThrow(new IllegalStateException("temporarily unavailable"))
+                .thenReturn(instanceList1);
+        MockServiceInstancesChangedListener recovered =
+                spy(new MockServiceInstancesChangedListener(apps, serviceDiscovery));
+        when(serviceDiscovery.createListener(apps)).thenReturn(instanceListener, recovered);
+        NotifyListener listener = mock(NotifyListener.class);
+        when(listener.getConsumerUrl()).thenReturn(url);
+        List<URL> addresses = Collections.singletonList(URL.valueOf("dubbo://127.0.0.1:20880/TestService1"));
+        doReturn(addresses).when(recovered).getAddresses(any(), any());
+        CountDownLatch delivered = new CountDownLatch(1);
+        doAnswer(inv -> {
+                    delivered.countDown();
+                    return null;
+                })
+                .when(listener)
+                .notify(addresses);
+        URL registry = registryURL.addParameter(CHECK_KEY, false).addParameter(REGISTRY_RETRY_PERIOD_KEY, 50);
+        ServiceDiscoveryRegistry discovery = new ServiceDiscoveryRegistry(registry, serviceDiscovery, source);
+        try {
+            discovery.subscribe(url, listener);
+            ArgumentCaptor<MappingListener> mappingCallback = ArgumentCaptor.forClass(MappingListener.class);
+            verify(source).getAndListen(any(), any(), mappingCallback.capture());
+            MappingListener callback = mappingCallback.getValue();
+            callback.onEvent(new MappingChangedEvent(ServiceNameMapping.buildMappingKey(url), apps));
+            assertTrue(delivered.await(5, TimeUnit.SECONDS));
+            verify(source, times(2)).getAndListen(any(), any(), eq(callback));
+            verify(instanceListener).destroy();
+            verify(recovered).onEvent(any());
+        } finally {
+            discovery.destroy();
+        }
+    }
+
+    @Test
+    void testMappingChangeRespectsEachConsumersCheckSetting() {
+        AbstractServiceNameMapping source = mock(AbstractServiceNameMapping.class);
+        when(source.getMappingLock(any())).thenReturn(new ReentrantLock());
+        when(source.getAndListen(any(), any(), any())).thenReturn(Collections.emptySet());
+        when(serviceDiscovery.createListener(any()))
+                .thenAnswer(inv -> new MockServiceInstancesChangedListener(inv.getArgument(0), serviceDiscovery));
+        URL strict = url.addParameter(CHECK_KEY, true);
+        NotifyListener listener = mock(NotifyListener.class);
+        when(listener.getConsumerUrl()).thenReturn(strict);
+        ServiceDiscoveryRegistry discovery =
+                new ServiceDiscoveryRegistry(registryURL.addParameter(CHECK_KEY, true), serviceDiscovery, source);
+        try {
+            discovery.subscribe(strict, listener);
+            NotifyListener lenient = mock(NotifyListener.class);
+            when(lenient.getConsumerUrl()).thenReturn(url);
+            discovery.subscribe(url, lenient);
+            ArgumentCaptor<MappingListener> callback = ArgumentCaptor.forClass(MappingListener.class);
+            verify(source, times(2)).getAndListen(any(), any(), callback.capture());
+            MappingListener strictCallback = callback.getAllValues().get(0);
+            MappingListener lenientCallback = callback.getAllValues().get(1);
+            String key = ServiceNameMapping.buildMappingKey(strict);
+            strictCallback.onEvent(new MappingChangedEvent(key, Collections.singleton(APP_NAME1)));
+            verify(serviceDiscovery).getInstances(APP_NAME1);
+            strictCallback.onEvent(new MappingChangedEvent(key, Collections.singleton(APP_NAME2)));
+            verify(serviceDiscovery).getInstances(APP_NAME2);
+            IllegalStateException failure = new IllegalStateException("third app unavailable");
+            when(serviceDiscovery.getInstances(APP_NAME3)).thenThrow(failure);
+            MappingChangedEvent change = new MappingChangedEvent(key, Collections.singleton(APP_NAME3));
+            assertSame(failure, assertThrows(IllegalStateException.class, () -> strictCallback.onEvent(change)));
+            assertDoesNotThrow(() -> lenientCallback.onEvent(change));
+            verify(serviceDiscovery, times(2)).getInstances(APP_NAME3);
+        } finally {
+            discovery.destroy();
         }
     }
 }
