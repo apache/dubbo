@@ -25,6 +25,7 @@ import org.apache.dubbo.rpc.Exporter;
 import org.apache.dubbo.rpc.Invoker;
 import org.apache.dubbo.rpc.Protocol;
 import org.apache.dubbo.rpc.ProxyFactory;
+import org.apache.dubbo.rpc.TriRpcStatus;
 import org.apache.dubbo.rpc.model.ApplicationModel;
 import org.apache.dubbo.rpc.model.ConsumerModel;
 import org.apache.dubbo.rpc.model.FrameworkModel;
@@ -38,8 +39,30 @@ import org.apache.dubbo.rpc.protocol.tri.support.MockStreamObserver;
 import org.apache.dubbo.rpc.service.EchoService;
 
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 
+import com.google.protobuf.StringValue;
+import io.netty.bootstrap.Bootstrap;
+import io.netty.buffer.Unpooled;
+import io.netty.channel.Channel;
+import io.netty.channel.ChannelFuture;
+import io.netty.channel.ChannelHandlerContext;
+import io.netty.channel.ChannelInitializer;
+import io.netty.channel.SimpleChannelInboundHandler;
+import io.netty.channel.nio.NioEventLoopGroup;
+import io.netty.channel.socket.SocketChannel;
+import io.netty.channel.socket.nio.NioSocketChannel;
+import io.netty.handler.codec.http2.DefaultHttp2DataFrame;
+import io.netty.handler.codec.http2.DefaultHttp2Headers;
+import io.netty.handler.codec.http2.DefaultHttp2HeadersFrame;
+import io.netty.handler.codec.http2.Http2FrameCodecBuilder;
+import io.netty.handler.codec.http2.Http2Headers;
+import io.netty.handler.codec.http2.Http2HeadersFrame;
+import io.netty.handler.codec.http2.Http2MultiplexHandler;
+import io.netty.handler.codec.http2.Http2StreamChannel;
+import io.netty.handler.codec.http2.Http2StreamChannelBootstrap;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
@@ -52,6 +75,105 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class TripleProtocolTest {
+
+    public interface FailingUnary {
+        StringValue call(StringValue value);
+    }
+
+    @Test
+    void sendsHttpOkWithGrpcStatusForTrailersOnlyErrorOnTheWire() throws Exception {
+        int port = NetUtils.getAvailablePort();
+        FrameworkModel framework = new FrameworkModel();
+        ApplicationModel application = framework.defaultApplication();
+        ModuleServiceRepository services = application.getDefaultModule().getServiceRepository();
+        ServiceDescriptor descriptor = services.registerService(FailingUnary.class);
+        URL url = URL.valueOf("tri://127.0.0.1:" + port + "/" + FailingUnary.class.getName())
+                .addParameter("bind.ip", "127.0.0.1")
+                .setScopeModel(application.getDefaultModule());
+        AtomicReference<String> requestValue = new AtomicReference<>();
+        FailingUnary implementation = value -> {
+            requestValue.set(value.getValue());
+            throw TriRpcStatus.NOT_FOUND.withDescription("item not found").asException();
+        };
+        ProviderModel provider = new ProviderModel(
+                url.getServiceKey(),
+                implementation,
+                descriptor,
+                new ServiceMetadata(),
+                FailingUnary.class.getClassLoader());
+        services.registerProvider(provider);
+        ProxyFactory proxy = application.getExtensionLoader(ProxyFactory.class).getAdaptiveExtension();
+        TripleProtocol protocol = new TripleProtocol(framework);
+        NioEventLoopGroup eventLoop = new NioEventLoopGroup(1);
+        Channel connection = null;
+        try {
+            protocol.export(proxy.getInvoker(implementation, FailingUnary.class, url.setServiceModel(provider)));
+            ChannelFuture connected = new Bootstrap()
+                    .group(eventLoop)
+                    .channel(NioSocketChannel.class)
+                    .handler(new ChannelInitializer<SocketChannel>() {
+                        @Override
+                        protected void initChannel(SocketChannel channel) {
+                            channel.pipeline()
+                                    .addLast(
+                                            Http2FrameCodecBuilder.forClient().build(),
+                                            new Http2MultiplexHandler(new ChannelInitializer<Http2StreamChannel>() {
+                                                @Override
+                                                protected void initChannel(Http2StreamChannel stream) {
+                                                    stream.close();
+                                                }
+                                            }));
+                        }
+                    })
+                    .connect("127.0.0.1", port);
+            connected.get(5, TimeUnit.SECONDS);
+            connection = connected.channel();
+            CompletableFuture<Http2HeadersFrame> response = new CompletableFuture<>();
+            Http2StreamChannel stream = new Http2StreamChannelBootstrap(connection)
+                    .handler(new SimpleChannelInboundHandler<Http2HeadersFrame>() {
+                        @Override
+                        protected void channelRead0(ChannelHandlerContext ctx, Http2HeadersFrame frame) {
+                            response.complete(frame);
+                        }
+                    })
+                    .open()
+                    .get(5, TimeUnit.SECONDS);
+            Http2Headers request = new DefaultHttp2Headers()
+                    .method("POST")
+                    .path("/" + FailingUnary.class.getName() + "/call")
+                    .scheme("http")
+                    .authority("127.0.0.1:" + port);
+            request.set("content-type", "application/grpc");
+            request.set("te", "trailers");
+            stream.write(new DefaultHttp2HeadersFrame(request));
+            byte[] payload = StringValue.of("item").toByteArray();
+            stream.writeAndFlush(new DefaultHttp2DataFrame(
+                            Unpooled.buffer(5 + payload.length)
+                                    .writeByte(0)
+                                    .writeInt(payload.length)
+                                    .writeBytes(payload),
+                            true))
+                    .get(5, TimeUnit.SECONDS);
+            Http2HeadersFrame first = response.get(5, TimeUnit.SECONDS);
+            assertEquals("item", requestValue.get());
+            assertEquals("200", String.valueOf(first.headers().status()));
+            assertEquals("5", String.valueOf(first.headers().get("grpc-status")));
+            assertTrue(first.isEndStream(), "the first headers frame should contain the final gRPC status");
+        } finally {
+            if (connection != null) {
+                connection.close().awaitUninterruptibly();
+            }
+            try {
+                protocol.destroy();
+            } finally {
+                try {
+                    framework.destroy();
+                } finally {
+                    eventLoop.shutdownGracefully(0, 5, TimeUnit.SECONDS).awaitUninterruptibly();
+                }
+            }
+        }
+    }
 
     @Test
     void testDemoProtocol() throws Exception {
