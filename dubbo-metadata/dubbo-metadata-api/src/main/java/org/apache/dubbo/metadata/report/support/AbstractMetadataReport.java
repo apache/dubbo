@@ -104,6 +104,7 @@ public abstract class AbstractMetadataReport implements MetadataReport {
     // Local disk cache file
     File file;
     private AtomicBoolean initialized = new AtomicBoolean(false);
+    private final Object retryLock = new Object();
     public MetadataReportRetry metadataReportRetry;
     private ScheduledExecutorService reportTimerScheduler;
 
@@ -317,7 +318,7 @@ public abstract class AbstractMetadataReport implements MetadataReport {
                     } catch (Exception e) {
                         // retry again. If failed again, throw exception.
                         failedReports.put(providerMetadataIdentifier, serviceDefinition);
-                        metadataReportRetry.startRetryTask();
+                        startRetryTask();
                         logger.error(
                                 PROXY_FAILED_EXPORT_SERVICE,
                                 "",
@@ -359,7 +360,7 @@ public abstract class AbstractMetadataReport implements MetadataReport {
         } catch (Exception e) {
             // retry again. If failed again, throw exception.
             failedReports.put(consumerMetadataIdentifier, serviceParameterMap);
-            metadataReportRetry.startRetryTask();
+            startRetryTask();
             logger.error(
                     PROXY_FAILED_EXPORT_SERVICE,
                     "",
@@ -370,17 +371,28 @@ public abstract class AbstractMetadataReport implements MetadataReport {
         }
     }
 
+    private void startRetryTask() {
+        // A pending report can fail after the report executor has been shut down.
+        synchronized (retryLock) {
+            if (metadataReportRetry != null) {
+                metadataReportRetry.startRetryTask();
+            }
+        }
+    }
+
     @Override
     public void destroy() {
+        synchronized (retryLock) {
+            if (metadataReportRetry != null) {
+                metadataReportRetry.destroy();
+                metadataReportRetry = null;
+            }
+        }
         if (reportCacheExecutor != null) {
             reportCacheExecutor.shutdown();
         }
         if (reportTimerScheduler != null) {
             reportTimerScheduler.shutdown();
-        }
-        if (metadataReportRetry != null) {
-            metadataReportRetry.destroy();
-            metadataReportRetry = null;
         }
     }
 
