@@ -377,13 +377,13 @@ public abstract class AbstractServiceDiscovery implements ServiceDiscovery {
      */
     protected void doUpdate(ServiceInstance oldServiceInstance, ServiceInstance newServiceInstance) {
         this.doUnregister(oldServiceInstance);
-
-        this.serviceInstance = newServiceInstance;
+        this.serviceInstance = null;
 
         if (!EMPTY_REVISION.equals(getExportedServicesRevision(newServiceInstance))) {
             reportMetadata(newServiceInstance.getServiceMetadata());
             this.doRegister(newServiceInstance);
         }
+        this.serviceInstance = newServiceInstance;
     }
 
     @Override
@@ -406,11 +406,11 @@ public abstract class AbstractServiceDiscovery implements ServiceDiscovery {
     }
 
     protected boolean calOrUpdateInstanceRevision(ServiceInstance instance) {
-        String existingInstanceRevision = getExportedServicesRevision(instance);
+        String existingInstanceRevision = instance.getMetadata(EXPORTED_SERVICES_REVISION_PROPERTY_NAME);
         MetadataInfo metadataInfo = instance.getServiceMetadata();
         String newRevision = metadataInfo.calAndGetRevision();
         if (!newRevision.equals(existingInstanceRevision)) {
-            instance.getMetadata().put(EXPORTED_SERVICES_REVISION_PROPERTY_NAME, metadataInfo.getRevision());
+            instance.getMetadata().put(EXPORTED_SERVICES_REVISION_PROPERTY_NAME, newRevision);
             return true;
         }
         return false;

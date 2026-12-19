@@ -44,11 +44,13 @@ import java.util.Map;
 import java.util.Optional;
 
 import static org.apache.dubbo.common.constants.CommonConstants.APPLICATION_KEY;
+import static org.apache.dubbo.common.constants.CommonConstants.CHECK_KEY;
 import static org.apache.dubbo.common.constants.CommonConstants.DEFAULT_METADATA_STORAGE_TYPE;
 import static org.apache.dubbo.common.constants.CommonConstants.GROUP_KEY;
 import static org.apache.dubbo.common.constants.CommonConstants.PORT_KEY;
 import static org.apache.dubbo.common.constants.CommonConstants.PROTOCOL_KEY;
 import static org.apache.dubbo.common.constants.CommonConstants.TIMESTAMP_KEY;
+import static org.apache.dubbo.common.constants.LoggerCodeConstants.REGISTRY_UNEXPECTED_EXCEPTION;
 import static org.apache.dubbo.common.constants.RegistryConstants.REGISTRY_KEY;
 import static org.apache.dubbo.common.utils.StringUtils.isBlank;
 import static org.apache.dubbo.registry.integration.InterfaceCompatibleRegistryProtocol.DEFAULT_REGISTER_PROVIDER_KEYS;
@@ -212,31 +214,80 @@ public class ServiceInstanceMetadataUtils {
         if (CollectionUtils.isNotEmpty(registryManager.getServiceDiscoveries())) {
             LOGGER.info("[METADATA_REGISTER] Start registering instance address to registry.");
             List<ServiceDiscovery> serviceDiscoveries = registryManager.getServiceDiscoveries();
+            RuntimeException firstCheckException = null;
             for (ServiceDiscovery serviceDiscovery : serviceDiscoveries) {
-                MetricsEventBus.post(
-                        RegistryEvent.toRegisterEvent(
-                                applicationModel, Collections.singletonList(getServiceDiscoveryName(serviceDiscovery))),
-                        () -> {
-                            // register service instance
-                            serviceDiscovery.register();
-                            return null;
-                        });
+                try {
+                    MetricsEventBus.post(
+                            RegistryEvent.toRegisterEvent(
+                                    applicationModel,
+                                    Collections.singletonList(getServiceDiscoveryName(serviceDiscovery))),
+                            () -> {
+                                // register service instance
+                                serviceDiscovery.register();
+                                return null;
+                            });
+                } catch (RuntimeException e) {
+                    firstCheckException =
+                            handleServiceDiscoveryException(serviceDiscovery, "register", firstCheckException, e);
+                }
+            }
+            if (firstCheckException != null) {
+                throw firstCheckException;
             }
         }
     }
 
     private static String getServiceDiscoveryName(ServiceDiscovery serviceDiscovery) {
-        return serviceDiscovery
-                .getUrl()
-                .getParameter(
-                        RegistryConstants.REGISTRY_CLUSTER_KEY,
-                        serviceDiscovery.getUrl().getParameter(REGISTRY_KEY));
+        URL url = serviceDiscovery.getUrl();
+        if (url == null) {
+            return "";
+        }
+        return url.getParameter(RegistryConstants.REGISTRY_CLUSTER_KEY, url.getParameter(REGISTRY_KEY));
     }
 
     public static void refreshMetadataAndInstance(ApplicationModel applicationModel) {
         RegistryManager registryManager = applicationModel.getBeanFactory().getBean(RegistryManager.class);
         // update service instance revision
-        registryManager.getServiceDiscoveries().forEach(ServiceDiscovery::update);
+        RuntimeException firstCheckException = null;
+        for (ServiceDiscovery serviceDiscovery : registryManager.getServiceDiscoveries()) {
+            try {
+                serviceDiscovery.update();
+            } catch (RuntimeException e) {
+                firstCheckException =
+                        handleServiceDiscoveryException(serviceDiscovery, "refresh", firstCheckException, e);
+            }
+        }
+        if (firstCheckException != null) {
+            throw firstCheckException;
+        }
+    }
+
+    private static boolean isCheck(ServiceDiscovery serviceDiscovery) {
+        URL url = serviceDiscovery.getUrl();
+        return url == null || url.getParameter(CHECK_KEY, true);
+    }
+
+    private static RuntimeException handleServiceDiscoveryException(
+            ServiceDiscovery serviceDiscovery,
+            String operation,
+            RuntimeException firstCheckException,
+            RuntimeException e) {
+        String registryDesc = serviceDiscovery.getUrl() != null
+                ? serviceDiscovery.getUrl().toString()
+                : String.valueOf(serviceDiscovery);
+        LOGGER.error(
+                REGISTRY_UNEXPECTED_EXCEPTION,
+                "",
+                "",
+                "Failed to " + operation + " service instance to registry " + registryDesc,
+                e);
+        if (isCheck(serviceDiscovery)) {
+            if (firstCheckException == null) {
+                return e;
+            }
+            firstCheckException.addSuppressed(e);
+        }
+        return firstCheckException;
     }
 
     public static void unregisterMetadataAndInstance(ApplicationModel applicationModel) {
