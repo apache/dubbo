@@ -19,7 +19,10 @@ package org.apache.dubbo.rpc.cluster.support.wrapper;
 import org.apache.dubbo.common.URL;
 import org.apache.dubbo.common.extension.ExtensionLoader;
 import org.apache.dubbo.metrics.event.MetricsDispatcher;
+import org.apache.dubbo.rpc.AppResponse;
+import org.apache.dubbo.rpc.AsyncRpcResult;
 import org.apache.dubbo.rpc.Invocation;
+import org.apache.dubbo.rpc.InvokeMode;
 import org.apache.dubbo.rpc.Invoker;
 import org.apache.dubbo.rpc.Protocol;
 import org.apache.dubbo.rpc.ProxyFactory;
@@ -37,6 +40,8 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.function.Supplier;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
@@ -748,6 +753,139 @@ class MockClusterInvokerTest {
         } catch (RpcException e) {
             Assertions.assertTrue(e.isTimeout());
         }
+    }
+
+    @Test
+    void testFailMockWhenAsyncInvocationFails() throws Exception {
+        CompletableFuture<AppResponse> providerFuture = new CompletableFuture<>();
+        RpcInvocation invocation = asyncInvocation();
+        Invoker<IHelloService> cluster = getAsyncClusterInvoker(() -> new AsyncRpcResult(providerFuture, invocation));
+
+        Result ret = cluster.invoke(invocation);
+        CompletableFuture<AppResponse> resultFuture = ((AsyncRpcResult) ret).getResponseFuture();
+        Assertions.assertFalse(resultFuture.isDone());
+
+        providerFuture.completeExceptionally(new RpcException(RpcException.TIMEOUT_EXCEPTION, "provider timeout"));
+
+        Assertions.assertEquals("aa", resultFuture.get(5, TimeUnit.SECONDS).getValue());
+    }
+
+    @Test
+    void testFailMockWhenAsyncResultAlreadyFailed() throws Exception {
+        CompletableFuture<AppResponse> providerFuture = new CompletableFuture<>();
+        providerFuture.completeExceptionally(new RpcException(RpcException.TIMEOUT_EXCEPTION, "provider timeout"));
+        RpcInvocation invocation = asyncInvocation();
+        Invoker<IHelloService> cluster = getAsyncClusterInvoker(() -> new AsyncRpcResult(providerFuture, invocation));
+
+        Result ret = cluster.invoke(invocation);
+
+        Assertions.assertEquals(
+                "aa",
+                ((AsyncRpcResult) ret)
+                        .getResponseFuture()
+                        .get(5, TimeUnit.SECONDS)
+                        .getValue());
+    }
+
+    @Test
+    void testFailMockWhenAsyncResponseCarriesRpcException() throws Exception {
+        CompletableFuture<AppResponse> providerFuture = new CompletableFuture<>();
+        RpcInvocation invocation = asyncInvocation();
+        Invoker<IHelloService> cluster = getAsyncClusterInvoker(() -> new AsyncRpcResult(providerFuture, invocation));
+
+        Result ret = cluster.invoke(invocation);
+        AppResponse response = new AppResponse(invocation);
+        response.setException(new RpcException(RpcException.TIMEOUT_EXCEPTION, "provider timeout"));
+        providerFuture.complete(response);
+
+        Assertions.assertEquals(
+                "aa",
+                ((AsyncRpcResult) ret)
+                        .getResponseFuture()
+                        .get(5, TimeUnit.SECONDS)
+                        .getValue());
+    }
+
+    @Test
+    void testNoFailMockWhenAsyncInvocationSucceeds() throws Exception {
+        CompletableFuture<AppResponse> providerFuture = new CompletableFuture<>();
+        RpcInvocation invocation = asyncInvocation();
+        Invoker<IHelloService> cluster = getAsyncClusterInvoker(() -> new AsyncRpcResult(providerFuture, invocation));
+
+        Result ret = cluster.invoke(invocation);
+        AppResponse response = new AppResponse(invocation);
+        response.setValue("something");
+        providerFuture.complete(response);
+
+        Assertions.assertEquals(
+                "something",
+                ((AsyncRpcResult) ret)
+                        .getResponseFuture()
+                        .get(5, TimeUnit.SECONDS)
+                        .getValue());
+    }
+
+    @Test
+    void testNoFailMockWhenAsyncResponseCarriesBusinessException() throws Exception {
+        CompletableFuture<AppResponse> providerFuture = new CompletableFuture<>();
+        RpcInvocation invocation = asyncInvocation();
+        Invoker<IHelloService> cluster = getAsyncClusterInvoker(() -> new AsyncRpcResult(providerFuture, invocation));
+
+        Result ret = cluster.invoke(invocation);
+        RpcException businessException = new RpcException(RpcException.BIZ_EXCEPTION, "business failure");
+        AppResponse response = new AppResponse(invocation);
+        response.setException(businessException);
+        providerFuture.complete(response);
+
+        Assertions.assertSame(
+                businessException,
+                ((AsyncRpcResult) ret)
+                        .getResponseFuture()
+                        .get(5, TimeUnit.SECONDS)
+                        .getException());
+    }
+
+    @Test
+    void testNoFailMockWhenAsyncInvocationCancelled() {
+        CompletableFuture<AppResponse> providerFuture = new CompletableFuture<>();
+        RpcInvocation invocation = asyncInvocation();
+        Invoker<IHelloService> cluster = getAsyncClusterInvoker(() -> new AsyncRpcResult(providerFuture, invocation));
+
+        Result ret = cluster.invoke(invocation);
+        CompletableFuture<AppResponse> resultFuture = ((AsyncRpcResult) ret).getResponseFuture();
+
+        Assertions.assertTrue(resultFuture.cancel(true));
+        Assertions.assertTrue(resultFuture.isCancelled());
+    }
+
+    private RpcInvocation asyncInvocation() {
+        RpcInvocation invocation = new RpcInvocation();
+        invocation.setMethodName("getSomething");
+        invocation.setInvokeMode(InvokeMode.ASYNC);
+        return invocation;
+    }
+
+    private Invoker<IHelloService> getAsyncClusterInvoker(Supplier<Result> resultSupplier) {
+        URL url = URL.valueOf("remote://1.2.3.4/" + IHelloService.class.getName())
+                .addParameter(
+                        REFER_KEY,
+                        URL.encode(
+                                PATH_KEY + "=" + IHelloService.class.getName() + "&getSomething.mock=fail:return aa"))
+                .addParameter("proxy", "jdk");
+        invokers.clear();
+        ProxyFactory proxy =
+                ExtensionLoader.getExtensionLoader(ProxyFactory.class).getExtension("jdk");
+        invokers.add(proxy.getInvoker(new HelloService(), IHelloService.class, url));
+        StaticDirectory<IHelloService> dic = new StaticDirectory<IHelloService>(url, invokers, null);
+        dic.buildRouterChain();
+        AbstractClusterInvoker<IHelloService> cluster = new AbstractClusterInvoker(dic) {
+            @Override
+            protected Result doInvoke(Invocation invocation, List invokers, LoadBalance loadbalance)
+                    throws RpcException {
+                return resultSupplier.get();
+            }
+        };
+        return new MockClusterInvoker<IHelloService>(dic, cluster);
     }
 
     private Invoker<IHelloService> getClusterInvokerMock(URL url, Invoker<IHelloService> mockInvoker) {
