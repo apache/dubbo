@@ -742,9 +742,17 @@ public abstract class AbstractTripleClientStream extends AbstractStream implemen
                 handleH2TransportError(TriRpcStatus.INTERNAL.withDescription("headers not received before payload"));
                 return;
             }
-            // Use ByteBufInputStream to adapt ByteBuf to InputStream
-            // The second parameter 'true' means release ByteBuf after reading
-            deframer.decode(new ByteBufInputStream(data, true));
+            // ByteBufInputStream(data, true) releases the ByteBuf when the stream is closed. The deframer
+            // owns the stream after decode() and closes it on consumption or disposal, so do not close it here.
+            try {
+                deframer.decode(new ByteBufInputStream(data, true));
+            } catch (Throwable t) {
+                // handleH2TransportError disposes the deframer (releasing any buffered ByteBuf)
+                // and notifies the caller instead of leaving it to wait for the request timeout.
+                handleH2TransportError(TriRpcStatus.INTERNAL
+                        .withDescription("Failed to decode triple response data: " + t.getMessage())
+                        .withCause(t));
+            }
         }
 
         @Override
