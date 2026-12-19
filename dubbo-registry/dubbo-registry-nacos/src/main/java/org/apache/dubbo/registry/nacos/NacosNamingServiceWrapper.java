@@ -118,8 +118,9 @@ public class NacosNamingServiceWrapper {
 
     public void registerInstance(String serviceName, String group, Instance instance) throws NacosException {
         String nacosServiceName = handleInnerSymbol(serviceName);
-        InstancesInfo instancesInfo = ConcurrentHashMapUtils.computeIfAbsent(
-                registerStatus, new InstanceId(nacosServiceName, group), id -> new InstancesInfo());
+        InstanceId instanceId = new InstanceId(nacosServiceName, group);
+        InstancesInfo instancesInfo =
+                ConcurrentHashMapUtils.computeIfAbsent(registerStatus, instanceId, id -> new InstancesInfo());
 
         try {
             instancesInfo.lock();
@@ -130,7 +131,13 @@ public class NacosNamingServiceWrapper {
             if (instancesInfo.getInstances().isEmpty()) {
                 // directly register
                 NamingService namingService = nacosConnectionManager.getNamingService();
-                accept(() -> namingService.registerInstance(nacosServiceName, group, instance));
+                try {
+                    accept(() -> namingService.registerInstance(nacosServiceName, group, instance));
+                } catch (NacosException e) {
+                    rollbackRegisterInstance(namingService, nacosServiceName, group, instance);
+                    cleanupEmptyInstancesInfo(instanceId, instancesInfo);
+                    throw e;
+                }
                 instancesInfo.getInstances().add(new InstanceInfo(instance, namingService));
                 return;
             }
@@ -151,19 +158,24 @@ public class NacosNamingServiceWrapper {
                 } catch (NacosException e) {
                     logger.info("Failed to batch register to nacos. Service Name: " + serviceName
                             + ". Maybe nacos server not support. Will fallback to multi connection register.");
-                    // ignore
+                    rollback(
+                            nacosServiceName,
+                            group,
+                            () -> namingService.registerInstance(nacosServiceName, group, previous.getInstance()));
                 }
             }
 
             if (instancesInfo.isBatchRegistered()) {
                 NamingService namingService =
                         instancesInfo.getInstances().get(0).getNamingService();
-                List<Instance> instanceListToRegister = new ArrayList<>();
-                for (InstanceInfo instanceInfo : instancesInfo.getInstances()) {
-                    instanceListToRegister.add(instanceInfo.getInstance());
-                }
+                List<Instance> instanceListToRegister = registeredInstances(instancesInfo);
                 instanceListToRegister.add(instance);
-                accept(() -> namingService.batchRegisterInstance(nacosServiceName, group, instanceListToRegister));
+                try {
+                    accept(() -> namingService.batchRegisterInstance(nacosServiceName, group, instanceListToRegister));
+                } catch (NacosException e) {
+                    restoreBatch(nacosServiceName, group, instancesInfo, namingService);
+                    throw e;
+                }
                 instancesInfo.getInstances().add(new InstanceInfo(instance, namingService));
                 return;
             }
@@ -173,7 +185,12 @@ public class NacosNamingServiceWrapper {
                     .map(InstanceInfo::getNamingService)
                     .collect(Collectors.toSet());
             NamingService namingService = nacosConnectionManager.getNamingService(selectedNamingServices);
-            accept(() -> namingService.registerInstance(nacosServiceName, group, instance));
+            try {
+                accept(() -> namingService.registerInstance(nacosServiceName, group, instance));
+            } catch (NacosException e) {
+                rollbackRegisterInstance(namingService, nacosServiceName, group, instance);
+                throw e;
+            }
             instancesInfo.getInstances().add(new InstanceInfo(instance, namingService));
         } finally {
             instancesInfo.unlock();
@@ -183,8 +200,10 @@ public class NacosNamingServiceWrapper {
     public void updateInstance(String serviceName, String group, Instance oldInstance, Instance newInstance)
             throws NacosException {
         String nacosServiceName = handleInnerSymbol(serviceName);
-        InstancesInfo instancesInfo = ConcurrentHashMapUtils.computeIfAbsent(
-                registerStatus, new InstanceId(nacosServiceName, group), id -> new InstancesInfo());
+        InstancesInfo instancesInfo = registerStatus.get(new InstanceId(nacosServiceName, group));
+        if (instancesInfo == null) {
+            throw new IllegalArgumentException(serviceName + " has not been registered to nacos.");
+        }
 
         try {
             instancesInfo.lock();
@@ -201,21 +220,33 @@ public class NacosNamingServiceWrapper {
             }
 
             InstanceInfo oldInstanceInfo = optional.get();
-            instancesInfo.getInstances().remove(oldInstanceInfo);
-            instancesInfo.getInstances().add(new InstanceInfo(newInstance, oldInstanceInfo.getNamingService()));
+            InstanceInfo newInstanceInfo = new InstanceInfo(newInstance, oldInstanceInfo.getNamingService());
 
+            NamingService namingService = oldInstanceInfo.getNamingService();
             if (isSupportBatchRegister && instancesInfo.isBatchRegistered()) {
-                NamingService namingService = oldInstanceInfo.getNamingService();
-                List<Instance> instanceListToRegister = instancesInfo.getInstances().stream()
-                        .map(InstanceInfo::getInstance)
+                List<Instance> updated = instancesInfo.getInstances().stream()
+                        .map(info -> info == oldInstanceInfo ? newInstance : info.getInstance())
                         .collect(Collectors.toList());
-
-                accept(() -> namingService.batchRegisterInstance(nacosServiceName, group, instanceListToRegister));
-                return;
+                try {
+                    accept(() -> namingService.batchRegisterInstance(nacosServiceName, group, updated));
+                } catch (NacosException e) {
+                    restoreBatch(nacosServiceName, group, instancesInfo, namingService);
+                    throw e;
+                }
+            } else {
+                try {
+                    accept(() -> namingService.registerInstance(nacosServiceName, group, newInstance));
+                } catch (NacosException e) {
+                    rollback(
+                            nacosServiceName,
+                            group,
+                            () -> namingService.registerInstance(
+                                    nacosServiceName, group, oldInstanceInfo.getInstance()));
+                    throw e;
+                }
             }
-
-            // fallback to register one by one
-            accept(() -> oldInstanceInfo.getNamingService().registerInstance(nacosServiceName, group, newInstance));
+            instancesInfo.getInstances().remove(oldInstanceInfo);
+            instancesInfo.getInstances().add(newInstanceInfo);
         } finally {
             instancesInfo.unlock();
         }
@@ -223,8 +254,10 @@ public class NacosNamingServiceWrapper {
 
     public void deregisterInstance(String serviceName, String group, String ip, int port) throws NacosException {
         String nacosServiceName = handleInnerSymbol(serviceName);
-        InstancesInfo instancesInfo = ConcurrentHashMapUtils.computeIfAbsent(
-                registerStatus, new InstanceId(nacosServiceName, group), id -> new InstancesInfo());
+        InstancesInfo instancesInfo = registerStatus.get(new InstanceId(nacosServiceName, group));
+        if (instancesInfo == null) {
+            return;
+        }
 
         try {
             instancesInfo.lock();
@@ -243,8 +276,10 @@ public class NacosNamingServiceWrapper {
 
     public void deregisterInstance(String serviceName, String group, Instance instance) throws NacosException {
         String nacosServiceName = handleInnerSymbol(serviceName);
-        InstancesInfo instancesInfo = ConcurrentHashMapUtils.computeIfAbsent(
-                registerStatus, new InstanceId(nacosServiceName, group), id -> new InstancesInfo());
+        InstancesInfo instancesInfo = registerStatus.get(new InstanceId(nacosServiceName, group));
+        if (instancesInfo == null) {
+            return;
+        }
 
         try {
             instancesInfo.lock();
@@ -285,6 +320,50 @@ public class NacosNamingServiceWrapper {
             }
         } finally {
             instancesInfo.unlock();
+        }
+    }
+
+    private List<Instance> registeredInstances(InstancesInfo instancesInfo) {
+        return instancesInfo.getInstances().stream()
+                .map(InstanceInfo::getInstance)
+                .collect(Collectors.toCollection(ArrayList::new));
+    }
+
+    private void restoreBatch(
+            String serviceName, String group, InstancesInfo instancesInfo, NamingService namingService) {
+        rollback(
+                serviceName,
+                group,
+                () -> namingService.batchRegisterInstance(serviceName, group, registeredInstances(instancesInfo)));
+    }
+
+    private void rollbackRegisterInstance(
+            NamingService namingService, String nacosServiceName, String group, Instance instance) {
+        if (instance != null) {
+            rollback(
+                    nacosServiceName, group, () -> namingService.deregisterInstance(nacosServiceName, group, instance));
+        }
+    }
+
+    // Nacos caches the requested registration before the RPC. Restore the previous redo data even
+    // when the server is unreachable, without retrying the compensation or hiding the original error.
+    private void rollback(String serviceName, String group, NacosConsumer restore) {
+        try {
+            restore.accept();
+        } catch (NacosException | RuntimeException ex) {
+            logger.warn(
+                    LoggerCodeConstants.REGISTRY_NACOS_EXCEPTION,
+                    "",
+                    "",
+                    "Failed to restore nacos registration. Service Name: " + serviceName + ", Group: " + group,
+                    ex);
+        }
+    }
+
+    private void cleanupEmptyInstancesInfo(InstanceId instanceId, InstancesInfo instancesInfo) {
+        if (instancesInfo.getInstances().isEmpty()) {
+            registerStatus.remove(instanceId, instancesInfo);
+            instancesInfo.setValid(false);
         }
     }
 
