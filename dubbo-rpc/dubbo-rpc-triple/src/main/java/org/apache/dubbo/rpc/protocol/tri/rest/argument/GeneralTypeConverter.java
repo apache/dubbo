@@ -400,7 +400,7 @@ public class GeneralTypeConverter implements TypeConverter {
                     return date.getTime();
                 case "java.lang.Integer":
                 case "int":
-                    return (int) (date.getTime() / 1000);
+                    return Math.toIntExact(date.getTime() / 1000);
                 case "java.util.Calendar":
                     Calendar cal = Calendar.getInstance();
                     cal.setTimeInMillis(date.getTime());
