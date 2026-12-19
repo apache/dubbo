@@ -81,7 +81,10 @@ public class ConsistentHashLoadBalance extends AbstractLoadBalance {
             this.virtualInvokers = new TreeMap<>();
             this.identityHashCode = identityHashCode;
             URL url = invokers.get(0).getUrl();
-            this.replicaNumber = url.getMethodParameter(methodName, HASH_NODES, 160);
+            int hashNodes = url.getMethodParameter(methodName, HASH_NODES, 160);
+            // A non-positive hash.nodes value is invalid; fall back to the default instead of
+            // building an empty ring that fails every selection.
+            this.replicaNumber = hashNodes > 0 ? hashNodes : 160;
             String[] index = COMMA_SPLIT_PATTERN.split(url.getMethodParameter(methodName, HASH_ARGUMENTS, "0"));
             argumentIndex = new int[index.length];
             for (int i = 0; i < index.length; i++) {
@@ -89,11 +92,16 @@ public class ConsistentHashLoadBalance extends AbstractLoadBalance {
             }
             for (Invoker<T> invoker : invokers) {
                 String address = invoker.getUrl().getAddress();
-                for (int i = 0; i < replicaNumber / 4; i++) {
+                // Each MD5 digest yields 4 virtual nodes. Generate exactly replicaNumber
+                // virtual nodes: values below 4 (or not a multiple of 4) must not be
+                // rounded down to fewer nodes than configured.
+                int generated = 0;
+                for (int i = 0; generated < replicaNumber; i++) {
                     byte[] digest = Bytes.getMD5(address + i);
-                    for (int h = 0; h < 4; h++) {
+                    for (int h = 0; h < 4 && generated < replicaNumber; h++) {
                         long m = hash(digest, h);
                         virtualInvokers.put(m, invoker);
+                        generated++;
                     }
                 }
             }
