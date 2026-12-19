@@ -22,8 +22,15 @@ import org.apache.dubbo.test.check.exception.DubboTestException;
 import org.apache.dubbo.test.check.registrycenter.Processor;
 import org.apache.dubbo.test.check.registrycenter.context.ZookeeperWindowsContext;
 
+import java.io.IOException;
+import java.net.InetSocketAddress;
+import java.net.Socket;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.util.LinkedHashMap;
+import java.util.Map;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 
 import org.apache.commons.exec.CommandLine;
@@ -36,6 +43,12 @@ import org.apache.commons.exec.Executor;
 public class StartZookeeperWindowsProcessor extends ZookeeperWindowsProcessor {
 
     private static final Logger logger = LoggerFactory.getLogger(StartZookeeperWindowsProcessor.class);
+
+    private static final long STARTUP_TIMEOUT_MILLIS = TimeUnit.SECONDS.toMillis(30);
+
+    private static final long POLL_INTERVAL_MILLIS = 100;
+
+    private static final int SOCKET_CONNECT_TIMEOUT_MILLIS = 200;
 
     /**
      * The {@link Processor} to find the pid of zookeeper instance.
@@ -53,6 +66,7 @@ public class StartZookeeperWindowsProcessor extends ZookeeperWindowsProcessor {
         this.findPidProcessor.process(context);
         // kill pid of zookeeper instance if exists
         this.killPidProcessor.process(context);
+        Map<Integer, Future<Integer>> futures = new LinkedHashMap<>();
         for (int clientPort : context.getClientPorts()) {
             logger.info(String.format("The zookeeper-%d is starting...", clientPort));
             Path zookeeperBin = Paths.get(
@@ -68,17 +82,59 @@ public class StartZookeeperWindowsProcessor extends ZookeeperWindowsProcessor {
             cmdLine.addArgument(Paths.get(zookeeperBin.toString(), "zkServer.cmd")
                     .toAbsolutePath()
                     .toString());
-            context.getExecutorService().submit(() -> executor.execute(cmdLine));
+            futures.put(clientPort, context.getExecutorService().submit(() -> executor.execute(cmdLine)));
         }
-        try {
-            // TODO: Help me to optimize the ugly sleep.
-            // sleep to wait all of zookeeper instances are started successfully.
-            // The best way is to check the output log with the specified keywords,
-            // however, there maybe keep waiting for check when any exception occurred,
-            // because the output stream will be blocked to wait for continuous data without any break
-            TimeUnit.SECONDS.sleep(3);
-        } catch (InterruptedException e) {
-            // ignored
+        for (Map.Entry<Integer, Future<Integer>> entry : futures.entrySet()) {
+            this.awaitZookeeperReady(entry.getKey(), entry.getValue(), STARTUP_TIMEOUT_MILLIS);
+        }
+    }
+
+    /**
+     * Wait until the zookeeper instance on the given port is accepting connections, or fail fast if its process exits.
+     *
+     * @param clientPort    the client port of zookeeper instance.
+     * @param future        the future of the started zookeeper process.
+     * @param timeoutMillis the maximum time to wait in milliseconds.
+     * @throws DubboTestException if the process exits prematurely, times out, or is interrupted.
+     */
+    void awaitZookeeperReady(int clientPort, Future<?> future, long timeoutMillis) throws DubboTestException {
+        long deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMillis);
+        while (System.nanoTime() < deadlineNanos) {
+            if (this.isPortReady(clientPort)) {
+                return;
+            }
+            if (future.isDone()) {
+                try {
+                    future.get();
+                } catch (ExecutionException e) {
+                    throw new DubboTestException(
+                            String.format("Failed to start zookeeper-%d", clientPort), e.getCause());
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new DubboTestException(
+                            String.format("Interrupted while starting zookeeper-%d", clientPort), e);
+                }
+                throw new DubboTestException(
+                        String.format("Failed to start zookeeper-%d, process exited unexpectedly", clientPort));
+            }
+            try {
+                TimeUnit.MILLISECONDS.sleep(POLL_INTERVAL_MILLIS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new DubboTestException(
+                        String.format("Interrupted while waiting for zookeeper-%d to start", clientPort), e);
+            }
+        }
+        throw new DubboTestException(
+                String.format("Timed out waiting for zookeeper-%d to start within %d ms", clientPort, timeoutMillis));
+    }
+
+    private boolean isPortReady(int clientPort) {
+        try (Socket socket = new Socket()) {
+            socket.connect(new InetSocketAddress("127.0.0.1", clientPort), SOCKET_CONNECT_TIMEOUT_MILLIS);
+            return true;
+        } catch (IOException e) {
+            return false;
         }
     }
 }
