@@ -24,6 +24,7 @@ import org.apache.dubbo.common.utils.CollectionUtils;
 import org.apache.dubbo.common.utils.ConfigUtils;
 import org.apache.dubbo.common.utils.StringUtils;
 import org.apache.dubbo.common.utils.SystemPropertyConfigUtils;
+import org.apache.dubbo.rpc.AppResponse;
 import org.apache.dubbo.rpc.AsyncRpcResult;
 import org.apache.dubbo.rpc.Invocation;
 import org.apache.dubbo.rpc.InvokeMode;
@@ -39,6 +40,10 @@ import org.apache.dubbo.rpc.support.MockInvoker;
 import org.apache.dubbo.rpc.support.RpcUtils;
 
 import java.util.List;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.ExecutionException;
 
 import static org.apache.dubbo.common.constants.LoggerCodeConstants.CLUSTER_FAILED_MOCK_REQUEST;
 import static org.apache.dubbo.rpc.Constants.MOCK_KEY;
@@ -121,8 +126,10 @@ public class MockClusterInvoker<T> implements ClusterInvoker<T> {
             try {
                 result = this.invoker.invoke(invocation);
 
-                // fix:#4585
-                if (result.getException() != null && result.getException() instanceof RpcException) {
+                if (isAsyncPendingOrFailed(result)) {
+                    result = handleAsyncFailure((AsyncRpcResult) result, invocation);
+                } else if (result.getException() != null && result.getException() instanceof RpcException) {
+                    // fix:#4585
                     RpcException rpcException = (RpcException) result.getException();
                     if (rpcException.isBiz()) {
                         throw rpcException;
@@ -136,19 +143,87 @@ public class MockClusterInvoker<T> implements ClusterInvoker<T> {
                     throw e;
                 }
 
-                if (logger.isWarnEnabled()) {
-                    logger.warn(
-                            CLUSTER_FAILED_MOCK_REQUEST,
-                            "failed to mock invoke",
-                            "",
-                            "fail-mock: " + RpcUtils.getMethodName(invocation) + " fail-mock enabled , url : "
-                                    + getUrl(),
-                            e);
-                }
+                logFailMock(invocation, e);
                 result = doMockInvoke(invocation, e);
             }
         }
         return result;
+    }
+
+    private boolean isAsyncPendingOrFailed(Result result) {
+        if (!(result instanceof AsyncRpcResult)) {
+            return false;
+        }
+        CompletableFuture<AppResponse> future = ((AsyncRpcResult) result).getResponseFuture();
+        return !future.isDone() || future.isCompletedExceptionally();
+    }
+
+    /**
+     * In async mode the protocol invoker does not throw on failure: the result future completes
+     * exceptionally instead (for example on timeout or a broken connection), or completes normally
+     * carrying an {@link RpcException} in the response. Checking {@link Result#getException()} right
+     * after invoke only sees a pending future, so the fail-mock downgrade never triggered and the
+     * caller received the provider failure. Chain the mock decision onto the future completion
+     * instead, with the same semantics as the synchronous path: a business exception is passed
+     * through untouched, cancellation stays cancelled, and any other failure is downgraded to the
+     * mock result.
+     */
+    private Result handleAsyncFailure(AsyncRpcResult asyncResult, Invocation invocation) {
+        asyncResult.composeWithContext((response, error) -> {
+            if (error != null) {
+                Throwable cause = unwrap(error);
+                if (cause instanceof CancellationException) {
+                    throw (CancellationException) cause;
+                }
+                if (cause instanceof RpcException && ((RpcException) cause).isBiz()) {
+                    throw (RpcException) cause;
+                }
+                RpcException rpcException =
+                        cause instanceof RpcException ? (RpcException) cause : new RpcException(cause);
+                logFailMock(invocation, rpcException);
+                return mockFuture(invocation, rpcException);
+            }
+            if (response.getException() instanceof RpcException) {
+                RpcException rpcException = (RpcException) response.getException();
+                if (!rpcException.isBiz()) {
+                    logFailMock(invocation, rpcException);
+                    return mockFuture(invocation, rpcException);
+                }
+            }
+            return CompletableFuture.completedFuture(response);
+        });
+        return asyncResult;
+    }
+
+    private CompletableFuture<AppResponse> mockFuture(Invocation invocation, RpcException e) {
+        Result mockResult = doMockInvoke(invocation, e);
+        if (mockResult instanceof AsyncRpcResult) {
+            return ((AsyncRpcResult) mockResult).getResponseFuture();
+        }
+        AppResponse response = new AppResponse(invocation);
+        response.setValue(mockResult.getValue());
+        response.setException(mockResult.getException());
+        return CompletableFuture.completedFuture(response);
+    }
+
+    private void logFailMock(Invocation invocation, RpcException e) {
+        if (logger.isWarnEnabled()) {
+            logger.warn(
+                    CLUSTER_FAILED_MOCK_REQUEST,
+                    "failed to mock invoke",
+                    "",
+                    "fail-mock: " + RpcUtils.getMethodName(invocation) + " fail-mock enabled , url : " + getUrl(),
+                    e);
+        }
+    }
+
+    private static Throwable unwrap(Throwable error) {
+        Throwable cause = error;
+        while ((cause instanceof CompletionException || cause instanceof ExecutionException)
+                && cause.getCause() != null) {
+            cause = cause.getCause();
+        }
+        return cause;
     }
 
     @SuppressWarnings({"unchecked", "rawtypes"})

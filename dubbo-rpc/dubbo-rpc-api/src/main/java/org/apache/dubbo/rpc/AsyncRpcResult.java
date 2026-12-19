@@ -32,7 +32,9 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
+import java.util.function.BiFunction;
 import java.util.function.Function;
 
 import static org.apache.dubbo.common.constants.CommonConstants.PROVIDER_ASYNC_KEY;
@@ -301,6 +303,76 @@ public class AsyncRpcResult implements Result {
             RpcContext.getServiceContext().setFuture(new FutureAdapter<>(this.responseFuture));
         }
 
+        return this;
+    }
+
+    /**
+     * Replace the response future with one produced by {@code fn} when the original future
+     * completes, restoring the stored context before {@code fn} runs. This lets a caller chain a
+     * follow-up asynchronous call onto an exceptional completion (for example a fail-mock
+     * downgrade after a provider failure) without mutating {@link #responseFuture} from outside: future replacement,
+     * cancellation propagation and the context/compatible-future updates stay owned here. If
+     * {@code fn} throws, the replacement future completes exceptionally with that throwable, so
+     * throwing a {@link CancellationException} preserves cancellation semantics. Cancelling the
+     * replacement future cancels the original future, or the future returned by {@code fn} if it
+     * has already been produced.
+     *
+     * @param fn receives the response (or {@code null} on exceptional completion) and the error
+     *           (or {@code null} on normal completion), and returns the future to expose
+     * @return this result, with {@link #getResponseFuture()} returning the replacement future
+     */
+    public Result composeWithContext(BiFunction<AppResponse, Throwable, CompletableFuture<AppResponse>> fn) {
+        CompletableFuture<AppResponse> original = this.responseFuture;
+        AtomicReference<CompletableFuture<AppResponse>> composed = new AtomicReference<>();
+        // CompletionStage dependents do not propagate cancellation to their source.
+        CompletableFuture<AppResponse> replacement = new CompletableFuture<AppResponse>() {
+            @Override
+            public boolean cancel(boolean mayInterruptIfRunning) {
+                if (isDone()) {
+                    return false;
+                }
+                CompletableFuture<AppResponse> current = composed.get();
+                boolean cancelled = (current != null ? current : original).cancel(mayInterruptIfRunning);
+                return super.cancel(mayInterruptIfRunning) || cancelled;
+            }
+        };
+        original.whenComplete((response, error) -> {
+            if (async) {
+                RpcContext.restoreContext(storedContext);
+            }
+            try {
+                CompletableFuture<AppResponse> next = fn.apply(response, error);
+                if (next == replacement) {
+                    // Composing this result onto its own future (for example a retry that
+                    // returns the very same AsyncRpcResult instance) would create a cycle
+                    // that never completes; fail fast instead of hanging silently.
+                    replacement.completeExceptionally(
+                            new IllegalStateException("composeWithContext function returned this result's own future"));
+                    return;
+                }
+                composed.set(next);
+                if (replacement.isCancelled()) {
+                    next.cancel(true);
+                    return;
+                }
+                next.whenComplete((nextResponse, nextError) -> {
+                    if (nextError == null) {
+                        replacement.complete(nextResponse);
+                    } else {
+                        replacement.completeExceptionally(nextError);
+                    }
+                });
+            } catch (Throwable t) {
+                replacement.completeExceptionally(t);
+            }
+        });
+        this.responseFuture = replacement;
+        if (setFutureWhenSync || ((RpcInvocation) invocation).getInvokeMode() != InvokeMode.SYNC) {
+            // Necessary! update future in context, see https://github.com/apache/dubbo/issues/9461
+            // setCompatibleFuture also updates the context future, so the deprecated compatible
+            // future cannot keep pointing at the original (possibly failed) future.
+            FutureContext.getContext().setCompatibleFuture(replacement);
+        }
         return this;
     }
 
