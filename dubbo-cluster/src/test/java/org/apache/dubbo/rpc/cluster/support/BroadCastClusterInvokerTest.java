@@ -17,19 +17,28 @@
 package org.apache.dubbo.rpc.cluster.support;
 
 import org.apache.dubbo.common.URL;
+import org.apache.dubbo.rpc.AppResponse;
+import org.apache.dubbo.rpc.AsyncRpcResult;
+import org.apache.dubbo.rpc.FutureContext;
 import org.apache.dubbo.rpc.Invocation;
+import org.apache.dubbo.rpc.InvokeMode;
 import org.apache.dubbo.rpc.Invoker;
 import org.apache.dubbo.rpc.Result;
+import org.apache.dubbo.rpc.RpcContext;
 import org.apache.dubbo.rpc.RpcException;
 import org.apache.dubbo.rpc.RpcInvocation;
 import org.apache.dubbo.rpc.cluster.Directory;
 import org.apache.dubbo.rpc.cluster.filter.DemoService;
+import org.apache.dubbo.rpc.protocol.dubbo.FutureAdapter;
 
 import java.util.Arrays;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -65,6 +74,7 @@ class BroadCastClusterInvokerTest {
         given(dic.getConsumerUrl()).willReturn(url);
         given(dic.getInterface()).willReturn(DemoService.class);
 
+        RpcContext.removeServiceContext();
         invocation = new RpcInvocation();
         invocation.setMethodName("test");
 
@@ -148,6 +158,151 @@ class BroadCastClusterInvokerTest {
         assertTrue(invoker2.isInvoked());
         assertFalse(invoker3.isInvoked());
         assertFalse(invoker4.isInvoked());
+    }
+
+    @Test
+    void testAsyncFailureOfNonLastInvokerIsNotLost() {
+        invocation.setInvokeMode(InvokeMode.ASYNC);
+        AsyncMockInvoker failing = new AsyncMockInvoker();
+        AsyncMockInvoker succeeding = new AsyncMockInvoker();
+        given(dic.list(invocation)).willReturn(Arrays.asList(failing, succeeding));
+
+        Result result = clusterInvoker.invoke(invocation);
+        CompletableFuture<AppResponse> future = ((AsyncRpcResult) result).getResponseFuture();
+        // The broadcast is not complete until every provider has answered.
+        assertFalse(future.isDone());
+
+        succeeding.complete("ok");
+        assertFalse(future.isDone());
+        failing.completeExceptionally(new RpcException("provider down"));
+
+        ExecutionException exception = assertThrows(ExecutionException.class, future::get);
+        assertTrue(exception.getCause() instanceof RpcException);
+        assertEquals("provider down", exception.getCause().getMessage());
+    }
+
+    @Test
+    void testAsyncAllSucceedCompletesWithLastResult() throws Exception {
+        invocation.setInvokeMode(InvokeMode.ASYNC);
+        AsyncMockInvoker first = new AsyncMockInvoker();
+        AsyncMockInvoker last = new AsyncMockInvoker();
+        given(dic.list(invocation)).willReturn(Arrays.asList(first, last));
+
+        Result result = clusterInvoker.invoke(invocation);
+        CompletableFuture<AppResponse> future = ((AsyncRpcResult) result).getResponseFuture();
+        last.complete("last");
+        assertFalse(future.isDone());
+        first.complete("first");
+
+        assertEquals("last", future.get().getValue());
+        // RpcContext must expose the combined broadcast future, not the last provider's future.
+        CompletableFuture<AppResponse> compatible = FutureContext.getContext().getCompatibleCompletableFuture();
+        assertFalse(compatible == last.future);
+        assertEquals("last", compatible.get().getValue());
+        assertTrue(RpcContext.getServiceContext().getFuture() instanceof FutureAdapter);
+        assertEquals("last", RpcContext.getServiceContext().getFuture().get());
+    }
+
+    @Test
+    void testAsyncBusinessExceptionIsABroadcastFailure() {
+        invocation.setInvokeMode(InvokeMode.ASYNC);
+        AsyncMockInvoker business = new AsyncMockInvoker();
+        AsyncMockInvoker succeeding = new AsyncMockInvoker();
+        given(dic.list(invocation)).willReturn(Arrays.asList(business, succeeding));
+
+        Result result = clusterInvoker.invoke(invocation);
+        CompletableFuture<AppResponse> future = ((AsyncRpcResult) result).getResponseFuture();
+        business.completeWithException(new IllegalStateException("business error"));
+        succeeding.complete("ok");
+
+        ExecutionException exception = assertThrows(ExecutionException.class, future::get);
+        assertEquals("business error", exception.getCause().getMessage());
+    }
+
+    @Test
+    void testAsyncCancellationCancelsPendingProviders() {
+        invocation.setInvokeMode(InvokeMode.ASYNC);
+        AsyncMockInvoker first = new AsyncMockInvoker();
+        AsyncMockInvoker second = new AsyncMockInvoker();
+        given(dic.list(invocation)).willReturn(Arrays.asList(first, second));
+
+        Result result = clusterInvoker.invoke(invocation);
+        CompletableFuture<AppResponse> future = ((AsyncRpcResult) result).getResponseFuture();
+        // The combined broadcast future is the one exposed through RpcContext; cancelling it
+        // cancels the broadcast instead of completing it with a provider result.
+        CompletableFuture<AppResponse> combined = FutureContext.getContext().getCompatibleCompletableFuture();
+
+        assertTrue(combined.cancel(true));
+        assertTrue(combined.isCancelled());
+        assertTrue(future.isCompletedExceptionally());
+    }
+
+    @Test
+    void testAsyncSyncFailureStopsAtThresholdAndWaitsForPending() {
+        invocation.setInvokeMode(InvokeMode.ASYNC);
+        url = url.addParameter("broadcast.fail.percent", 0);
+        given(dic.getConsumerUrl()).willReturn(url);
+        AsyncMockInvoker pending = new AsyncMockInvoker();
+        MockInvoker throwing = new MockInvoker();
+        throwing.invokeThrowEx();
+        AsyncMockInvoker neverCalled = new AsyncMockInvoker();
+        given(dic.list(invocation)).willReturn(Arrays.asList(pending, throwing, neverCalled));
+
+        Result result = clusterInvoker.invoke(invocation);
+        CompletableFuture<AppResponse> future = ((AsyncRpcResult) result).getResponseFuture();
+        assertTrue(throwing.isInvoked());
+        assertFalse(neverCalled.invoked);
+        // The already-started async call is still in flight, so the broadcast cannot complete yet.
+        assertFalse(future.isDone());
+
+        pending.complete("ok");
+        assertTrue(future.isCompletedExceptionally());
+    }
+}
+
+class AsyncMockInvoker implements Invoker<DemoService> {
+    private final URL url = URL.valueOf("test://127.0.0.1:8080/test");
+    final CompletableFuture<AppResponse> future = new CompletableFuture<>();
+    boolean invoked = false;
+
+    @Override
+    public URL getUrl() {
+        return url;
+    }
+
+    @Override
+    public boolean isAvailable() {
+        return true;
+    }
+
+    @Override
+    public void destroy() {}
+
+    @Override
+    public Class<DemoService> getInterface() {
+        return DemoService.class;
+    }
+
+    @Override
+    public Result invoke(Invocation invocation) throws RpcException {
+        invoked = true;
+        return new AsyncRpcResult(future, invocation);
+    }
+
+    void complete(Object value) {
+        AppResponse response = new AppResponse();
+        response.setValue(value);
+        future.complete(response);
+    }
+
+    void completeWithException(Throwable exception) {
+        AppResponse response = new AppResponse();
+        response.setException(exception);
+        future.complete(response);
+    }
+
+    void completeExceptionally(Throwable exception) {
+        future.completeExceptionally(exception);
     }
 }
 
