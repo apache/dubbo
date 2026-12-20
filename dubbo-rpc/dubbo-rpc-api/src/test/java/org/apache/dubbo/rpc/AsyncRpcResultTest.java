@@ -73,4 +73,40 @@ class AsyncRpcResultTest {
             RpcContext.removeContext();
         }
     }
+
+    @Test
+    void composeWithContextExposesTheComposedFuture() throws Exception {
+        try {
+            RpcInvocation invocation = new RpcInvocation();
+            invocation.setInvokeMode(InvokeMode.ASYNC);
+            CompletableFuture<AppResponse> source = new CompletableFuture<>();
+            AsyncRpcResult result = new AsyncRpcResult(source, invocation);
+            result.composeWithContext((response, error) -> {
+                assertNotNull(error);
+                return CompletableFuture.completedFuture(new AppResponse("recovered"));
+            });
+            source.completeExceptionally(new RpcException("provider failure"));
+            assertEquals(
+                    "recovered",
+                    result.getResponseFuture().get(1, TimeUnit.SECONDS).getValue());
+        } finally {
+            RpcContext.removeContext();
+        }
+    }
+
+    @Test
+    void composeWithContextCancellationCancelsTheSource() {
+        try {
+            RpcInvocation invocation = new RpcInvocation();
+            invocation.setInvokeMode(InvokeMode.ASYNC);
+            CompletableFuture<AppResponse> source = new CompletableFuture<>();
+            AsyncRpcResult result = new AsyncRpcResult(source, invocation);
+            result.composeWithContext((response, error) -> new CompletableFuture<>());
+            assertTrue(result.getResponseFuture().cancel(true));
+            assertTrue(result.getResponseFuture().isCancelled());
+            assertTrue(source.isCancelled());
+        } finally {
+            RpcContext.removeContext();
+        }
+    }
 }
