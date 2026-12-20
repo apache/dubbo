@@ -22,14 +22,19 @@ import org.apache.dubbo.cache.support.jcache.JCacheFactory;
 import org.apache.dubbo.cache.support.lru.LruCacheFactory;
 import org.apache.dubbo.cache.support.threadlocal.ThreadLocalCacheFactory;
 import org.apache.dubbo.common.URL;
+import org.apache.dubbo.rpc.AppResponse;
 import org.apache.dubbo.rpc.AsyncRpcResult;
 import org.apache.dubbo.rpc.Invoker;
 import org.apache.dubbo.rpc.Result;
+import org.apache.dubbo.rpc.RpcException;
 import org.apache.dubbo.rpc.RpcInvocation;
 
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Stream;
 
 import org.junit.jupiter.api.Assertions;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
@@ -137,5 +142,136 @@ class CacheFilterTest {
         Result result2 = cacheFilter.invoke(invoker2, invocation);
         Assertions.assertNull(result1.getValue());
         Assertions.assertNull(result2.getValue());
+    }
+
+    private RpcInvocation asyncInvocation(String methodName, String argument) {
+        RpcInvocation asyncInvocation = new RpcInvocation();
+        asyncInvocation.setMethodName(methodName);
+        asyncInvocation.setParameterTypes(new Class<?>[] {String.class});
+        asyncInvocation.setArguments(new Object[] {argument});
+        return asyncInvocation;
+    }
+
+    @Test
+    public void testAsyncResultIsCachedOnlyAfterCompletion() {
+        CacheFilter filter = new CacheFilter();
+        filter.setCacheFactory(new ThreadLocalCacheFactory());
+        RpcInvocation asyncInvocation = asyncInvocation("echoAsync", "asyncValueArg");
+        URL url = URL.valueOf("test://test:11/test?cache=threadlocal");
+        CompletableFuture<AppResponse> future = new CompletableFuture<>();
+        AtomicInteger downstreamCalls = new AtomicInteger();
+        Invoker<?> asyncInvoker = mock(Invoker.class);
+        given(asyncInvoker.getUrl()).willReturn(url);
+        given(asyncInvoker.invoke(asyncInvocation)).willAnswer(call -> {
+            downstreamCalls.incrementAndGet();
+            return new AsyncRpcResult(future, asyncInvocation);
+        });
+
+        filter.invoke(asyncInvoker, asyncInvocation);
+        // The first call is still in flight, so nothing may be served from the cache yet.
+        filter.invoke(asyncInvoker, asyncInvocation);
+        Assertions.assertEquals(2, downstreamCalls.get());
+
+        future.complete(new AppResponse("asyncValue"));
+
+        Result cached = filter.invoke(asyncInvoker, asyncInvocation);
+        Assertions.assertEquals(2, downstreamCalls.get());
+        Assertions.assertEquals("asyncValue", cached.getValue());
+    }
+
+    @Test
+    public void testAsyncExceptionResultIsNotCached() {
+        CacheFilter filter = new CacheFilter();
+        filter.setCacheFactory(new ThreadLocalCacheFactory());
+        RpcInvocation asyncInvocation = asyncInvocation("echoAsyncException", "asyncExceptionArg");
+        URL url = URL.valueOf("test://test:11/test?cache=threadlocal");
+        CompletableFuture<AppResponse> future = new CompletableFuture<>();
+        AtomicInteger downstreamCalls = new AtomicInteger();
+        Invoker<?> asyncInvoker = mock(Invoker.class);
+        given(asyncInvoker.getUrl()).willReturn(url);
+        given(asyncInvoker.invoke(asyncInvocation)).willAnswer(call -> {
+            if (downstreamCalls.incrementAndGet() == 1) {
+                return new AsyncRpcResult(future, asyncInvocation);
+            }
+            return AsyncRpcResult.newDefaultAsyncResult("recoveredValue", asyncInvocation);
+        });
+
+        filter.invoke(asyncInvoker, asyncInvocation);
+        future.complete(new AppResponse((Throwable) new RuntimeException("provider failure")));
+
+        Result result = filter.invoke(asyncInvoker, asyncInvocation);
+        Assertions.assertEquals(2, downstreamCalls.get());
+        Assertions.assertEquals("recoveredValue", result.getValue());
+    }
+
+    @Test
+    public void testAsyncExceptionalCompletionIsNotCached() {
+        CacheFilter filter = new CacheFilter();
+        filter.setCacheFactory(new ThreadLocalCacheFactory());
+        RpcInvocation asyncInvocation = asyncInvocation("echoAsyncFailure", "asyncFailureArg");
+        URL url = URL.valueOf("test://test:11/test?cache=threadlocal");
+        CompletableFuture<AppResponse> future = new CompletableFuture<>();
+        AtomicInteger downstreamCalls = new AtomicInteger();
+        Invoker<?> asyncInvoker = mock(Invoker.class);
+        given(asyncInvoker.getUrl()).willReturn(url);
+        given(asyncInvoker.invoke(asyncInvocation)).willAnswer(call -> {
+            if (downstreamCalls.incrementAndGet() == 1) {
+                return new AsyncRpcResult(future, asyncInvocation);
+            }
+            return AsyncRpcResult.newDefaultAsyncResult("recoveredValue", asyncInvocation);
+        });
+
+        filter.invoke(asyncInvoker, asyncInvocation);
+        future.completeExceptionally(new RpcException("provider unavailable"));
+
+        Result result = filter.invoke(asyncInvoker, asyncInvocation);
+        Assertions.assertEquals(2, downstreamCalls.get());
+        Assertions.assertEquals("recoveredValue", result.getValue());
+    }
+
+    @Test
+    public void testAsyncCancellationIsNotCached() {
+        CacheFilter filter = new CacheFilter();
+        filter.setCacheFactory(new ThreadLocalCacheFactory());
+        RpcInvocation asyncInvocation = asyncInvocation("echoAsyncCancel", "asyncCancelArg");
+        URL url = URL.valueOf("test://test:11/test?cache=threadlocal");
+        CompletableFuture<AppResponse> future = new CompletableFuture<>();
+        AtomicInteger downstreamCalls = new AtomicInteger();
+        Invoker<?> asyncInvoker = mock(Invoker.class);
+        given(asyncInvoker.getUrl()).willReturn(url);
+        given(asyncInvoker.invoke(asyncInvocation)).willAnswer(call -> {
+            if (downstreamCalls.incrementAndGet() == 1) {
+                return new AsyncRpcResult(future, asyncInvocation);
+            }
+            return AsyncRpcResult.newDefaultAsyncResult("recoveredValue", asyncInvocation);
+        });
+
+        filter.invoke(asyncInvoker, asyncInvocation);
+        future.cancel(true);
+
+        Result result = filter.invoke(asyncInvoker, asyncInvocation);
+        Assertions.assertEquals(2, downstreamCalls.get());
+        Assertions.assertEquals("recoveredValue", result.getValue());
+    }
+
+    @Test
+    public void testSynchronousAppResponseIsStillCached() {
+        CacheFilter filter = new CacheFilter();
+        filter.setCacheFactory(new ThreadLocalCacheFactory());
+        RpcInvocation syncInvocation = asyncInvocation("echoSync", "syncArg");
+        URL url = URL.valueOf("test://test:11/test?cache=threadlocal");
+        AtomicInteger downstreamCalls = new AtomicInteger();
+        Invoker<?> syncInvoker = mock(Invoker.class);
+        given(syncInvoker.getUrl()).willReturn(url);
+        given(syncInvoker.invoke(syncInvocation)).willAnswer(call -> {
+            downstreamCalls.incrementAndGet();
+            return new AppResponse("syncValue");
+        });
+
+        Assertions.assertEquals(
+                "syncValue", filter.invoke(syncInvoker, syncInvocation).getValue());
+        Assertions.assertEquals(
+                "syncValue", filter.invoke(syncInvoker, syncInvocation).getValue());
+        Assertions.assertEquals(1, downstreamCalls.get());
     }
 }
