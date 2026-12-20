@@ -82,9 +82,24 @@ public class TripleServerConnectionHandler extends Http2ChannelDuplexHandler {
     }
 
     @Override
+    protected void handlerAdded0(ChannelHandlerContext ctx) throws Exception {
+        super.handlerAdded0(ctx);
+        // The port unification server adds this handler once the protocol is detected, when the channel is
+        // already active, so channelActive is never called for it.
+        if (ctx.channel().isActive()) {
+            scheduleMaxConnectionAge(ctx);
+        }
+    }
+
+    @Override
     public void channelActive(ChannelHandlerContext ctx) throws Exception {
         super.channelActive(ctx);
-        if (maxConnectionAge > 0) {
+        scheduleMaxConnectionAge(ctx);
+    }
+
+    private void scheduleMaxConnectionAge(ChannelHandlerContext ctx) {
+        // A handler added while the channel is being registered can see both handlerAdded and channelActive.
+        if (maxConnectionAge > 0 && maxConnectionAgeFuture == null) {
             // Apply +/-10% jitter (same as gRPC-java) to avoid mass simultaneous
             // reconnections when many connections are established at the same time.
             long jitteredAge = maxConnectionAge
