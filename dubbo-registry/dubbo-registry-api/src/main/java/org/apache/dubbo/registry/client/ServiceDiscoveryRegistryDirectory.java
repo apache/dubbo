@@ -82,6 +82,8 @@ import static org.apache.dubbo.common.constants.CommonConstants.SIDE_KEY;
 import static org.apache.dubbo.common.constants.LoggerCodeConstants.PROTOCOL_FAILED_DESTROY_INVOKER;
 import static org.apache.dubbo.common.constants.LoggerCodeConstants.PROTOCOL_FAILED_REFER_INVOKER;
 import static org.apache.dubbo.common.constants.LoggerCodeConstants.PROTOCOL_UNSUPPORTED;
+import static org.apache.dubbo.common.constants.LoggerCodeConstants.REGISTRY_FAILED_REFRESH_ADDRESS;
+import static org.apache.dubbo.common.constants.LoggerCodeConstants.REGISTRY_INSTANCES_DISABLED;
 import static org.apache.dubbo.common.constants.RegistryConstants.DEFAULT_HASHMAP_LOAD_FACTOR;
 import static org.apache.dubbo.common.constants.RegistryConstants.EMPTY_PROTOCOL;
 import static org.apache.dubbo.common.constants.RegistryConstants.REGISTER_MODE_KEY;
@@ -101,6 +103,14 @@ public class ServiceDiscoveryRegistryDirectory<T> extends DynamicDirectory<T> {
      * The initial value is null and the midway may be assigned to null, please use the local variable reference
      */
     private volatile Map<ProtocolServiceKeyWithAddress, Invoker<T>> urlInvokerMap;
+
+    /**
+     * Whether the directory is empty because every matched instance was explicitly disabled,
+     * as opposed to no provider having been discovered at all. A deliberate disable keeps the
+     * {@code FORBIDDEN_EXCEPTION} raised for {@link #forbidden} (see {@link #doList}); it must
+     * not be reclassified as a plain "no provider discovered" failure. Package-private for tests.
+     */
+    volatile boolean allMatchedInstancesDisabled;
 
     private volatile ReferenceConfigurationListener referenceConfigurationListener;
     private volatile boolean enableConfigurationListen = true;
@@ -158,6 +168,7 @@ public class ServiceDiscoveryRegistryDirectory<T> extends DynamicDirectory<T> {
                     && "dubbo".equals(reference.getParameter(PROTOCOL_KEY, reference.getProtocol()))
                     && error.isForbidden()
                     && forbidden
+                    && !allMatchedInstancesDisabled
                     && isEmpty()) {
                 // Binary discovery keeps its ordinary Cluster policy. Classify only the directory
                 // failure before dispatch; a provider authorization failure is never caught here.
@@ -425,12 +436,10 @@ public class ServiceDiscoveryRegistryDirectory<T> extends DynamicDirectory<T> {
                     String.format(
                             "Received url with EMPTY protocol from registry %s, will clear all available addresses.",
                             this));
-            refreshRouter(
-                    BitList.emptyList(), () -> this.forbidden = true // Forbid to access
-                    );
-            destroyAllInvokers(); // Close all invokers
+            clearAllInvokersAndForbid(false);
         } else {
             this.forbidden = false; // Allow accessing
+            this.allMatchedInstancesDisabled = false;
             if (CollectionUtils.isEmpty(invokerUrls)) {
                 diagnostics.rejected("EMPTY_PROTECTION", 0);
                 logger.warn(
@@ -466,29 +475,43 @@ public class ServiceDiscoveryRegistryDirectory<T> extends DynamicDirectory<T> {
                 localUrlInvokerMap.forEach(oldUrlInvokerMap::put);
             }
             long conversionStarted = System.nanoTime();
-            // matchedCount[0]: instances matching the consumer; matchedCount[1]: of those, explicitly disabled.
-            int[] matchedCount = new int[2];
+            ConversionStats stats = new ConversionStats();
             Map<ProtocolServiceKeyWithAddress, Invoker<T>> newUrlInvokerMap =
-                    toInvokers(oldUrlInvokerMap, invokerUrls, matchedCount); // Translate url list to Invoker map
+                    toInvokers(oldUrlInvokerMap, invokerUrls, stats); // Translate url list to Invoker map
             diagnostics.converted(invokerUrls.size(), newUrlInvokerMap.size(), conversionStarted);
             logger.info(String.format("Refreshed invoker size %s from registry %s", newUrlInvokerMap.size(), this));
 
             if (CollectionUtils.isEmptyMap(newUrlInvokerMap)) {
-                if (matchedCount[0] > 0 && matchedCount[1] == matchedCount[0]) {
-                    // Every matched instance is explicitly disabled (e.g. via a governance
-                    // configurator). This is a deliberate disable, not an unsupported-protocol
-                    // notification, so clear the invokers instead of keeping the stale ones.
+                if (stats.disabledKeyCount > 0) {
+                    // At least one matched instance is explicitly disabled (e.g. via a governance
+                    // configurator). A disabled instance must not stay routable, so this is not an
+                    // unsupported-protocol notification to be ignored for protection purposes.
+                    boolean allMatchedDisabled = stats.allMatchedDisabled();
+                    diagnostics.rejected(
+                            allMatchedDisabled ? "ALL_INSTANCES_DISABLED" : "DISABLED_INSTANCES_REMOVED",
+                            invokerUrls.size());
                     logger.warn(
-                            PROTOCOL_UNSUPPORTED,
+                            REGISTRY_INSTANCES_DISABLED,
                             "",
                             "",
                             String.format(
-                                    "All matched instances are disabled from registry %s, will clear all available addresses.",
-                                    this));
-                    refreshRouter(
-                            BitList.emptyList(), () -> this.forbidden = true // Forbid to access
-                            );
-                    destroyAllInvokers(); // Close all invokers
+                                    allMatchedDisabled
+                                            ? "All matched instances are disabled from registry %s, will clear all available addresses."
+                                            : "Disabled instances from registry %s will be removed, but %s enabled instance key(s) could not be referred.",
+                                    this,
+                                    stats.failedKeyCount));
+                    if (allMatchedDisabled) {
+                        // Deliberate disable of every provider: forbid access, so callers see
+                        // FORBIDDEN_EXCEPTION (as with an EMPTY-protocol notification) rather
+                        // than a plain no-provider failure. See doList for the native xDS case.
+                        clearAllInvokersAndForbid(true);
+                    } else {
+                        // Some enabled instance exists but could not be referred. Remove only the
+                        // disabled invokers and keep any other stale invokers under the usual
+                        // empty-notification protection; forbidden stays false, so an empty
+                        // directory here is a no-provider failure, not a deliberate disable.
+                        removeDisabledInvokers(stats.disabledKeys);
+                    }
                 } else {
                     diagnostics.rejected("NO_INVOKER_CREATED", invokerUrls.size());
                     logger.error(
@@ -532,14 +555,22 @@ public class ServiceDiscoveryRegistryDirectory<T> extends DynamicDirectory<T> {
 
     /**
      * Turn urls into invokers, and if url has been refer, will not re-reference.
-     * the items that will be put into newUrlInvokeMap will be removed from oldUrlInvokerMap.
+     * <p>
+     * Invariant: an invoker carried into the returned map is removed from
+     * {@code oldUrlInvokerMap}; anything left in {@code oldUrlInvokerMap} after this method
+     * returns is unused and is destroyed by the caller (see {@code destroyUnusedInvokers}).
+     * The one exception is a disabled instance in a notification that produced no new
+     * invokers at all: the caller removes and destroys those invokers explicitly, using
+     * {@link ConversionStats#disabledKeys}.
      *
      * @param oldUrlInvokerMap it might be modified during the process.
-     * @param urls
+     * @param urls notified instance urls
+     * @param stats conversion counters, updated in place; counts are per matched
+     *              (protocol service key, instance address) pair, not per instance
      * @return invokers
      */
     private Map<ProtocolServiceKeyWithAddress, Invoker<T>> toInvokers(
-            Map<ProtocolServiceKeyWithAddress, Invoker<T>> oldUrlInvokerMap, List<URL> urls, int[] matchedCount) {
+            Map<ProtocolServiceKeyWithAddress, Invoker<T>> oldUrlInvokerMap, List<URL> urls, ConversionStats stats) {
         Map<ProtocolServiceKeyWithAddress, Invoker<T>> newUrlInvokerMap =
                 new ConcurrentHashMap<>(urls == null ? 1 : (int) (urls.size() / 0.75f + 1));
         if (urls == null || urls.isEmpty()) {
@@ -594,20 +625,31 @@ public class ServiceDiscoveryRegistryDirectory<T> extends DynamicDirectory<T> {
                     || !consumerProtocolServiceKey.isSameWith(matchedProtocolServiceKeys.get(0));
 
             for (ProtocolServiceKey matchedProtocolServiceKey : matchedProtocolServiceKeys) {
-                matchedCount[0]++;
+                stats.matchedKeyCount++;
                 ProtocolServiceKeyWithAddress protocolServiceKeyWithAddress = new ProtocolServiceKeyWithAddress(
                         matchedProtocolServiceKey,
                         instanceAddressURL.getInstance().getAddressIdentity());
                 Invoker<T> invoker =
                         oldUrlInvokerMap == null ? null : oldUrlInvokerMap.get(protocolServiceKeyWithAddress);
                 boolean enabled;
-                if (instanceAddressURL.hasParameter(DISABLED_KEY)) {
-                    enabled = !instanceAddressURL.getParameter(DISABLED_KEY, false);
-                } else {
-                    enabled = instanceAddressURL.getParameter(ENABLED_KEY, true);
+                try {
+                    enabled = isEnabled(instanceAddressURL);
+                } catch (Throwable t) {
+                    // A broken parameter lookup on one instance must not abort the whole
+                    // notification; skip only this (key, address) pair.
+                    stats.failedKeyCount++;
+                    logger.error(
+                            REGISTRY_FAILED_REFRESH_ADDRESS,
+                            "",
+                            "",
+                            "Failed to check whether instance is enabled for interface:" + serviceType + ",url:("
+                                    + instanceAddressURL + ")" + t.getMessage(),
+                            t);
+                    continue;
                 }
                 if (!enabled) {
-                    matchedCount[1]++;
+                    stats.disabledKeyCount++;
+                    stats.disabledKeys.add(protocolServiceKeyWithAddress);
                     // A disabled instance must not stay routable: do not carry the previous
                     // invoker into the new map. It stays in oldUrlInvokerMap, so
                     // destroyUnusedInvokers destroys it as unused.
@@ -641,6 +683,9 @@ public class ServiceDiscoveryRegistryDirectory<T> extends DynamicDirectory<T> {
                                 "Failed to refer invoker for interface:" + serviceType + ",url:(" + instanceAddressURL
                                         + ")" + t.getMessage(),
                                 t);
+                        if (invoker == null) {
+                            stats.failedKeyCount++;
+                        }
                         if (invoker != null && oldUrlInvokerMap != null) {
                             // Re-refer failed: keep the previous invoker as a fallback. Remove it
                             // from oldUrlInvokerMap so destroyUnusedInvokers does not destroy the
@@ -658,6 +703,93 @@ public class ServiceDiscoveryRegistryDirectory<T> extends DynamicDirectory<T> {
             }
         }
         return newUrlInvokerMap;
+    }
+
+    private static boolean isEnabled(InstanceAddressURL instanceAddressURL) {
+        if (instanceAddressURL.hasParameter(DISABLED_KEY)) {
+            return !instanceAddressURL.getParameter(DISABLED_KEY, false);
+        }
+        return instanceAddressURL.getParameter(ENABLED_KEY, true);
+    }
+
+    /**
+     * Clear every invoker and forbid access, as for an EMPTY-protocol notification.
+     *
+     * @param allInstancesDisabled whether the clear is a deliberate disable of every matched
+     *                             instance, which keeps {@code FORBIDDEN_EXCEPTION} semantics
+     *                             instead of a no-provider failure (see {@link #doList})
+     */
+    private void clearAllInvokersAndForbid(boolean allInstancesDisabled) {
+        refreshRouter(BitList.emptyList(), () -> {
+            this.forbidden = true; // Forbid to access
+            this.allMatchedInstancesDisabled = allInstancesDisabled;
+        });
+        destroyAllInvokers(); // Close all invokers
+    }
+
+    /**
+     * Remove and destroy only the invokers of explicitly disabled instances, keeping every
+     * other currently installed invoker. Used when a notification produced no new invokers
+     * because its enabled instances could not be referred: the disabled instances must still
+     * stop being routable, while the rest stays under empty-notification protection.
+     */
+    private void removeDisabledInvokers(Set<ProtocolServiceKeyWithAddress> disabledKeys) {
+        Map<ProtocolServiceKeyWithAddress, Invoker<T>> localUrlInvokerMap = this.urlInvokerMap;
+        Map<ProtocolServiceKeyWithAddress, Invoker<T>> remainingUrlInvokerMap = new LinkedHashMap<>();
+        List<Invoker<T>> removedInvokers = new ArrayList<>();
+        if (localUrlInvokerMap != null) {
+            remainingUrlInvokerMap.putAll(localUrlInvokerMap);
+            for (ProtocolServiceKeyWithAddress disabledKey : disabledKeys) {
+                Invoker<T> removed = remainingUrlInvokerMap.remove(disabledKey);
+                if (removed != null && !containsIdentity(removedInvokers, removed)) {
+                    removedInvokers.add(removed);
+                }
+            }
+            // Never destroy an invoker that is still installed under another key.
+            removedInvokers.removeIf(removed -> containsIdentity(remainingUrlInvokerMap.values(), removed));
+        }
+        List<Invoker<T>> remainingInvokers =
+                Collections.unmodifiableList(new ArrayList<>(remainingUrlInvokerMap.values()));
+        BitList<Invoker<T>> finalInvokers =
+                multiGroup ? new BitList<>(toMergeInvokerList(remainingInvokers)) : new BitList<>(remainingInvokers);
+        refreshRouter(finalInvokers.clone(), () -> this.setInvokers(finalInvokers));
+        this.urlInvokerMap = remainingUrlInvokerMap;
+        for (Invoker<T> removed : removedInvokers) {
+            try {
+                removed.destroy();
+            } catch (Throwable t) {
+                logger.warn(
+                        PROTOCOL_FAILED_DESTROY_INVOKER,
+                        "",
+                        "",
+                        "Failed to destroy disabled invoker " + removed.getUrl(),
+                        t);
+            }
+        }
+    }
+
+    private static boolean containsIdentity(Iterable<?> candidates, Object target) {
+        for (Object candidate : candidates) {
+            if (candidate == target) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Counters for one {@link #toInvokers} conversion. Counts are per matched
+     * (protocol service key, instance address) pair: one instance can match several keys.
+     */
+    private static final class ConversionStats {
+        private int matchedKeyCount;
+        private int disabledKeyCount;
+        private int failedKeyCount;
+        private final Set<ProtocolServiceKeyWithAddress> disabledKeys = new HashSet<>();
+
+        private boolean allMatchedDisabled() {
+            return matchedKeyCount > 0 && disabledKeyCount == matchedKeyCount;
+        }
     }
 
     private List<ProtocolServiceKey> getMatchedProtocolServiceKeys(

@@ -44,11 +44,23 @@ class ServiceDiscoveryDirectoryStatusTest {
     }
 
     @Test
+    void nativeBinaryAllInstancesDisabledKeepsForbiddenStatus() {
+        // A deliberate disable of every provider is not "no provider discovered",
+        // so it must not be reclassified as a network/unavailable failure.
+        assertEmptyStatus("xds", "dubbo", RpcException.FORBIDDEN_EXCEPTION, true);
+    }
+
+    @Test
     void nativeTripleStillUsesItsClusterLevelEmptyAddressTranslation() {
         assertEmptyStatus("xds", "tri", RpcException.FORBIDDEN_EXCEPTION);
     }
 
     private static void assertEmptyStatus(String registryProtocol, String protocol, int expected) {
+        assertEmptyStatus(registryProtocol, protocol, expected, false);
+    }
+
+    private static void assertEmptyStatus(
+            String registryProtocol, String protocol, int expected, boolean allInstancesDisabled) {
         FrameworkModel framework = new FrameworkModel();
         ApplicationModel application = framework.newApplication();
         application.getApplicationConfigManager().setApplication(new ApplicationConfig("directory-status-test"));
@@ -61,7 +73,7 @@ class ServiceDiscoveryDirectoryStatusTest {
                     .addParameterAndEncoded("refer", reference.toParameterString())
                     .setScopeModel(application.getInternalModule());
             if ("registry".equals(registryProtocol)) registry = registry.addParameter("registry", "xds");
-            directory = new EmptyDirectory(registry);
+            directory = new EmptyDirectory(registry, allInstancesDisabled);
             URL consumer = reference.setScopeModel(application.getInternalModule());
             directory.buildRouterChain(consumer);
             Registry registryMock = mock(Registry.class);
@@ -80,9 +92,10 @@ class ServiceDiscoveryDirectoryStatusTest {
     }
 
     private static final class EmptyDirectory extends ServiceDiscoveryRegistryDirectory<Runnable> {
-        EmptyDirectory(URL url) {
+        EmptyDirectory(URL url, boolean allInstancesDisabled) {
             super(Runnable.class, url);
             forbidden = true;
+            this.allMatchedInstancesDisabled = allInstancesDisabled;
         }
     }
 }
