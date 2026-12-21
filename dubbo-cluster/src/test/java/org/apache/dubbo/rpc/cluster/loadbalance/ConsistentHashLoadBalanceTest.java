@@ -23,6 +23,8 @@ import org.apache.dubbo.rpc.cluster.LoadBalance;
 import org.apache.dubbo.rpc.cluster.RouterChain;
 import org.apache.dubbo.rpc.cluster.router.state.BitList;
 
+import java.lang.reflect.Field;
+import java.time.Duration;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
@@ -151,6 +153,88 @@ class ConsistentHashLoadBalanceTest extends LoadBalanceBaseTest {
         for (int hashNodes : new int[] {0, -1}) {
             assertSelectWorks(hashNodes);
         }
+    }
+
+    @Test
+    void testVirtualNodeCountMatchesHashNodes() throws Exception {
+        // Selection alone does not prove the ring size: with hash.nodes=6 the old code built
+        // only 4 virtual nodes per invoker (6 / 4 groups of 4) and selection still worked.
+        // Assert the actual number of virtual nodes per invoker, including values that are
+        // not a multiple of 4.
+        for (int hashNodes : new int[] {1, 2, 3, 5, 6}) {
+            List<Invoker<LoadBalanceBaseTest>> ringInvokers = Arrays.asList(
+                    mockInvoker("test://127.0.0.1:18081/DemoService?hash.nodes=" + hashNodes),
+                    mockInvoker("test://127.0.0.1:18082/DemoService?hash.nodes=" + hashNodes),
+                    mockInvoker("test://127.0.0.1:18083/DemoService?hash.nodes=" + hashNodes));
+            Map<Invoker<LoadBalanceBaseTest>, Integer> counts = virtualNodeCounts(ringInvokers);
+
+            Assertions.assertEquals(ringInvokers.size(), counts.size(), "hash.nodes=" + hashNodes);
+            for (Invoker<LoadBalanceBaseTest> invoker : ringInvokers) {
+                Assertions.assertEquals(
+                        hashNodes,
+                        counts.get(invoker).intValue(),
+                        "virtual nodes per invoker for hash.nodes=" + hashNodes);
+            }
+        }
+    }
+
+    @Test
+    void testHugeHashNodesIsCapped() throws Exception {
+        // A huge hash.nodes value must not make ring generation effectively unbounded; it is
+        // clamped to MAX_HASH_NODES virtual nodes per invoker.
+        List<Invoker<LoadBalanceBaseTest>> ringInvokers = Arrays.asList(
+                mockInvoker("test://127.0.0.1:18081/DemoService?hash.nodes=" + Integer.MAX_VALUE),
+                mockInvoker("test://127.0.0.1:18082/DemoService?hash.nodes=" + Integer.MAX_VALUE));
+        ConsistentHashLoadBalance lb = new ConsistentHashLoadBalance();
+
+        Invoker<LoadBalanceBaseTest> selected = Assertions.assertTimeoutPreemptively(
+                Duration.ofSeconds(10),
+                () -> lb.select(ringInvokers, ringInvokers.get(0).getUrl(), invocation));
+
+        Assertions.assertTrue(ringInvokers.contains(selected));
+        Object selector = selectorOf(lb);
+        Assertions.assertEquals(
+                ConsistentHashLoadBalance.MAX_HASH_NODES,
+                readField(selector, "replicaNumber"),
+                "replicaNumber should be clamped to the maximum");
+        Map<Invoker<LoadBalanceBaseTest>, Integer> counts = countVirtualNodes(selector);
+        for (Invoker<LoadBalanceBaseTest> invoker : ringInvokers) {
+            Assertions.assertEquals(
+                    ConsistentHashLoadBalance.MAX_HASH_NODES,
+                    counts.get(invoker).intValue(),
+                    "virtual nodes should be capped at the maximum");
+        }
+    }
+
+    private Map<Invoker<LoadBalanceBaseTest>, Integer> virtualNodeCounts(
+            List<Invoker<LoadBalanceBaseTest>> ringInvokers) throws Exception {
+        ConsistentHashLoadBalance lb = new ConsistentHashLoadBalance();
+        Assertions.assertNotNull(lb.select(ringInvokers, ringInvokers.get(0).getUrl(), invocation));
+        return countVirtualNodes(selectorOf(lb));
+    }
+
+    private Object selectorOf(ConsistentHashLoadBalance lb) throws Exception {
+        Map<?, ?> selectors = (Map<?, ?>) readField(lb, "selectors");
+        Assertions.assertEquals(1, selectors.size());
+        return selectors.values().iterator().next();
+    }
+
+    @SuppressWarnings("unchecked")
+    private Map<Invoker<LoadBalanceBaseTest>, Integer> countVirtualNodes(Object selector) throws Exception {
+        Map<Long, Invoker<LoadBalanceBaseTest>> virtualInvokers =
+                (Map<Long, Invoker<LoadBalanceBaseTest>>) readField(selector, "virtualInvokers");
+        Map<Invoker<LoadBalanceBaseTest>, Integer> counts = new HashMap<>();
+        for (Invoker<LoadBalanceBaseTest> invoker : virtualInvokers.values()) {
+            Integer count = counts.get(invoker);
+            counts.put(invoker, count == null ? 1 : count + 1);
+        }
+        return counts;
+    }
+
+    private Object readField(Object target, String fieldName) throws Exception {
+        Field field = target.getClass().getDeclaredField(fieldName);
+        field.setAccessible(true);
+        return field.get(target);
     }
 
     private void assertSelectWorks(int hashNodes) {

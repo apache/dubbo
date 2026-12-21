@@ -43,6 +43,19 @@ public class ConsistentHashLoadBalance extends AbstractLoadBalance {
      */
     public static final String HASH_ARGUMENTS = "hash.arguments";
 
+    /**
+     * Default number of virtual nodes per invoker, also used when a non-positive
+     * {@code hash.nodes} value is configured.
+     */
+    static final int DEFAULT_HASH_NODES = 160;
+
+    /**
+     * Maximum number of virtual nodes per invoker. Values above this are clamped so that a
+     * misconfigured huge {@code hash.nodes} cannot make ring generation effectively unbounded;
+     * 10000 is already far beyond the point of diminishing returns for distribution quality.
+     */
+    static final int MAX_HASH_NODES = 10000;
+
     private final ConcurrentMap<String, ConsistentHashSelector<?>> selectors = new ConcurrentHashMap<>();
 
     @SuppressWarnings("unchecked")
@@ -81,10 +94,11 @@ public class ConsistentHashLoadBalance extends AbstractLoadBalance {
             this.virtualInvokers = new TreeMap<>();
             this.identityHashCode = identityHashCode;
             URL url = invokers.get(0).getUrl();
-            int hashNodes = url.getMethodParameter(methodName, HASH_NODES, 160);
+            int hashNodes = url.getMethodParameter(methodName, HASH_NODES, DEFAULT_HASH_NODES);
             // A non-positive hash.nodes value is invalid; fall back to the default instead of
-            // building an empty ring that fails every selection.
-            this.replicaNumber = hashNodes > 0 ? hashNodes : 160;
+            // building an empty ring that fails every selection. An excessively large value is
+            // clamped to MAX_HASH_NODES so ring generation stays bounded.
+            this.replicaNumber = hashNodes > 0 ? Math.min(hashNodes, MAX_HASH_NODES) : DEFAULT_HASH_NODES;
             String[] index = COMMA_SPLIT_PATTERN.split(url.getMethodParameter(methodName, HASH_ARGUMENTS, "0"));
             argumentIndex = new int[index.length];
             for (int i = 0; i < index.length; i++) {
