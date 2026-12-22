@@ -46,6 +46,7 @@ import io.modelcontextprotocol.spec.McpServerTransport;
 import io.modelcontextprotocol.spec.McpServerTransportProvider;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
+import reactor.util.concurrent.Queues;
 
 import static org.apache.dubbo.common.constants.LoggerCodeConstants.COMMON_UNEXPECTED_EXCEPTION;
 
@@ -115,9 +116,12 @@ public class DubboMcpSseTransportProvider implements McpServerTransportProvider 
 
     @Override
     public Mono<Void> closeGracefully() {
-        return Flux.fromIterable(sessions.values())
-                .flatMap(McpServerSession::closeGracefully)
-                .then();
+        return Mono.using(
+                () -> sessions,
+                active -> Flux.fromIterable(active.values())
+                        .flatMapDelayError(session -> Mono.defer(session::closeGracefully), Queues.SMALL_BUFFER_SIZE, 1)
+                        .then(),
+                ExpiringMap::clear);
     }
 
     public void handleRequest(StreamObserver<ServerSentEvent<String>> responseObserver) {
