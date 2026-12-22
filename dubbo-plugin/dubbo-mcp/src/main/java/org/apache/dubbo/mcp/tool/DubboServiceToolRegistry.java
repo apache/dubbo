@@ -296,19 +296,8 @@ public class DubboServiceToolRegistry {
                                 mcpProvidedParameters,
                                 group,
                                 version);
-                        String resultJson = result != null && result.getClass().isArray()
-                                ? objectMapper.writeValueAsString(result)
-                                : String.valueOf(result);
-                        return Mono.just(new McpSchema.CallToolResult(resultJson, true));
-                    } catch (JsonProcessingException e) {
-                        logger.error(
-                                LoggerCodeConstants.COMMON_UNEXPECTED_EXCEPTION,
-                                "",
-                                "",
-                                "Failed to serialize the array result of tool " + mcpTool.name(),
-                                e);
-                        return Mono.just(new McpSchema.CallToolResult(
-                                "Tool execution completed, but the array result could not be serialized.", true));
+                        String serializeResult = serialize(result, mcpTool.name());
+                        return Mono.just(new McpSchema.CallToolResult(serializeResult, true));
                     } catch (Exception e) {
                         logger.error(
                                 LoggerCodeConstants.COMMON_UNEXPECTED_EXCEPTION,
@@ -324,6 +313,28 @@ public class DubboServiceToolRegistry {
                 };
 
         return new McpServerFeatures.AsyncToolSpecification(mcpTool, callFunction);
+    }
+
+    private String serialize(Object result, String toolName) {
+        if (result == null) {
+            return "null";
+        }
+
+        if (result instanceof String) {
+            return (String) result;
+        }
+
+        try {
+            return objectMapper.writeValueAsString(result);
+        } catch (JsonProcessingException e) {
+            logger.error(
+                    LoggerCodeConstants.COMMON_UNEXPECTED_EXCEPTION,
+                    "",
+                    "",
+                    "Failed to serialize the result of tool " + toolName,
+                    e);
+            return "Tool execution completed, but the result could not be serialized.";
+        }
     }
 
     private static List<String> getStrings(Method method) {

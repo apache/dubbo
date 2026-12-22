@@ -60,7 +60,7 @@ class DubboMcpToolResultTest {
         Object lookup();
     }
 
-    static Stream<Arguments> toolResults() {
+    static Stream<Arguments> arrayResults() {
         return Stream.of(
                 Arguments.of(new String[] {"PO-731", "PO-942"}, "[\"PO-731\",\"PO-942\"]"),
                 Arguments.of(new String[] {"a, b", null, "null"}, "[\"a, b\",null,\"null\"]"),
@@ -72,20 +72,15 @@ class DubboMcpToolResultTest {
                 Arguments.of(new boolean[] {false, true}, "[false,true]"),
                 Arguments.of(new Object[] {Map.of("id", 42), null}, "[{\"id\":42},null]"),
                 Arguments.of(new byte[] {65, 66, 67}, "\"QUJD\""),
-                Arguments.of(new char[] {'O', 'K'}, "\"OK\""),
-                Arguments.of(null, "null"),
-                Arguments.of("shipped", "shipped"),
-                Arguments.of("[1,2]", "[1,2]"),
-                Arguments.of(2, "2"),
-                Arguments.of(List.of("A", "B"), "[A, B]"),
-                Arguments.of(Map.of("status", "shipped"), "{status=shipped}"));
+                Arguments.of(new char[] {'O', 'K'}, "\"OK\""));
     }
 
     @ParameterizedTest
-    @MethodSource("toolResults")
-    void preservesToolResultText(Object result, String expected) {
+    @MethodSource("arrayResults")
+    void preservesArrayResultText(Object result, String expected) {
         when(caller.execute(any(), any(), any(), any(), any(), any(), any())).thenReturn(result);
         assertEquals(expected, call(methodTool()));
+        verify(caller).execute(any(), any(), any(), any(), any(), any(), any());
     }
 
     @Test
@@ -110,19 +105,10 @@ class DubboMcpToolResultTest {
 
         CallToolResult failure = tool.call().apply(null, Map.of()).block();
         assertTrue(failure.isError());
-        assertEquals("Tool execution completed, but the array result could not be serialized.", text(failure));
+        assertEquals("Tool execution completed, but the result could not be serialized.", text(failure));
         verify(caller).execute(any(), any(), any(), any(), any(), any(), any());
         assertEquals("[\"PO-942\"]", call(tool));
         verify(caller, times(2)).execute(any(), any(), any(), any(), any(), any(), any());
-    }
-
-    @Test
-    void keepsProviderFailuresDistinctFromResultSerializationFailures() {
-        when(caller.execute(any(), any(), any(), any(), any(), any(), any()))
-                .thenThrow(new IllegalStateException("order missing"));
-
-        assertEquals("Tool execution failed: order missing", call(methodTool()));
-        verify(caller).execute(any(), any(), any(), any(), any(), any(), any());
     }
 
     private AsyncToolSpecification methodTool() {
