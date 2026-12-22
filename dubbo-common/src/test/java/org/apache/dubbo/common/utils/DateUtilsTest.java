@@ -32,6 +32,11 @@ class DateUtilsTest {
 
     @ParameterizedTest
     @CsvSource({
+        "UTC, 2025-01-09, 2025-01-09T00:00:00Z",
+        "UTC, 2025-01-09 12:34, 2025-01-09T12:34:00Z",
+        "UTC, Thu Jan 9 12:34:56 2025, 2025-01-09T12:34:56Z",
+        "UTC, Fri Jan 10 12:34:56 2025, 2025-01-10T12:34:56Z",
+        "UTC, 'Thu, 09-Jan-25 12:34:56 GMT', 2025-01-09T12:34:56Z",
         "America/New_York, 2024-07-15 12:00:00, 2024-07-15T16:00:00Z",
         "America/New_York, 2024-01-15 12:00:00, 2024-01-15T17:00:00Z",
         "Europe/Berlin, 2024-07-15 12:00:00, 2024-07-15T10:00:00Z",
@@ -39,7 +44,7 @@ class DateUtilsTest {
         "Asia/Kolkata, 2024-07-15 12:00:00, 2024-07-15T06:30:00Z",
         "UTC, 2024-07-15 12:00:00, 2024-07-15T12:00:00Z"
     })
-    void parseUsesOffsetAtTheDateBeingParsed(String zone, String input, String expected) {
+    void parseRecognizesDateFormatsInTimeZone(String zone, String input, String expected) {
         TimeZone original = TimeZone.getDefault();
         try {
             TimeZone.setDefault(TimeZone.getTimeZone(zone));
