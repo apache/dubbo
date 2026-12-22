@@ -133,6 +133,7 @@ public class ForkingClusterInvoker<T> extends AbstractClusterInvoker<T> {
                 }
                 return (Result) ret;
             } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
                 throw new RpcException(
                         "Failed to forking invoke provider " + selected + ", "
                                 + "but no luck to perform the invocation. Last error is: " + e.getMessage(),

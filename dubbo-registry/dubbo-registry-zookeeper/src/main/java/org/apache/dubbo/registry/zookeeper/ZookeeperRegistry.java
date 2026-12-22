@@ -421,6 +421,7 @@ public class ZookeeperRegistry extends CacheableFailbackRegistry {
             try {
                 latch.await();
             } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
                 logger.warn(
                         REGISTRY_ZOOKEEPER_EXCEPTION,
                         "",
@@ -462,7 +463,7 @@ public class ZookeeperRegistry extends CacheableFailbackRegistry {
                     try {
                         Thread.sleep(interval);
                     } catch (InterruptedException e) {
-                        // ignore
+                        Thread.currentThread().interrupt();
                     }
                 }
                 lastExecuteTime = System.currentTimeMillis();

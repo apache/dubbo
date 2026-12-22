@@ -141,6 +141,7 @@ public abstract class AbstractCacheManager<V> implements Disposable {
                             COMMON_UNEXPECTED_EXCEPTION, "", "", "Wait global executor service terminated timeout.");
                 }
             } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
                 logger.warn(COMMON_UNEXPECTED_EXCEPTION, "", "", "destroy resources failed: " + e.getMessage(), e);
             }
         }

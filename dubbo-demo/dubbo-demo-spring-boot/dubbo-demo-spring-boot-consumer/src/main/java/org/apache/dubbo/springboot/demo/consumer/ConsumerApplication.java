@@ -50,6 +50,7 @@ public class ConsumerApplication {
         try {
             logger.info("async call returned: {}", future.get());
         } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
             throw new RuntimeException(e);
         } catch (ExecutionException e) {
             throw new RuntimeException(e);
