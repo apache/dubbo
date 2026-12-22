@@ -273,9 +273,18 @@ public class DubboMcpStreamableTransportProvider implements McpStreamableServerT
                     responseObserver.onCompleted();
                 }
             }
-        } else {
-            // Send initial notification for new connection
-            session.sendNotification("tools").subscribe();
+        } else if (responseObserver != null) {
+            // Let Triple write the SSE headers. Setting them on HttpResponse would make
+            // HttpContextCallbackFilter return an HttpResult and complete the GET.
+            var stream = session.listeningStream(new DubboMcpSessionTransport(responseObserver, objectMapper));
+            try {
+                // Flush the SSE headers without inventing a JSON-RPC notification.
+                responseObserver.onNext(
+                        ServerSentEvent.<byte[]>builder().comment("connected").build());
+            } catch (RuntimeException e) {
+                stream.close();
+                throw e;
+            }
         }
     }
 
