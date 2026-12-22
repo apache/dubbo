@@ -35,7 +35,6 @@ import java.lang.reflect.Field;
 import java.util.Collections;
 import java.util.Map;
 import java.util.concurrent.Callable;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.ExecutorService;
@@ -63,6 +62,7 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.doAnswer;
@@ -215,6 +215,40 @@ class RegistryExportRollbackTest {
         verify(local).unexport();
     }
 
+    @Test
+    void failedRuleLookupRemovesTheSubscriptionCreatedBeforeLocalExport() {
+        DynamicConfiguration config = mock(DynamicConfiguration.class);
+        module.modelEnvironment().setDynamicConfiguration(config);
+        URL url = (URL) a.getUrl().getAttribute(EXPORT_KEY);
+        String key = DynamicConfiguration.getRuleKey(url) + CONFIGURATORS_SUFFIX;
+        IllegalStateException failure = new IllegalStateException("rule lookup failed");
+        when(config.getConfig(eq(key), any(), anyLong())).thenThrow(failure);
+
+        assertSame(failure, assertThrows(IllegalStateException.class, () -> registry.export(a)));
+        ArgumentCaptor<ConfigurationListener> listener = ArgumentCaptor.forClass(ConfigurationListener.class);
+        verify(config).addListener(eq(key), any(), listener.capture());
+        verify(config).removeListener(eq(key), any(), eq(listener.getValue()));
+        verify(protocol, never()).export(any());
+        verify(first, never()).register(any());
+    }
+
+    @Test
+    void failedSubscriptionOnRetryPreservesTheOriginalSubscription() {
+        Exporter<?> active = registry.export(a);
+        ArgumentCaptor<NotifyListener> original = ArgumentCaptor.forClass(NotifyListener.class);
+        verify(first).subscribe(any(), original.capture());
+        RpcException failure = new RpcException("subscription failed");
+        doThrow(failure).when(first).subscribe(any(), any());
+
+        assertSame(failure, assertThrows(RpcException.class, () -> registry.export(a)));
+        verify(first, never()).unregister(any());
+        verify(first, never()).unsubscribe(any(), eq(original.getValue()));
+        verify(local, never()).unexport();
+        active.unexport();
+        verify(first).unsubscribe(any(), eq(original.getValue()));
+        verify(local).unexport();
+    }
+
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void localExportFailureRollsBackOnlyItsListeners(boolean existingExport) throws Exception {
@@ -363,30 +397,29 @@ class RegistryExportRollbackTest {
     }
 
     @Test
-    @SuppressWarnings("unchecked")
-    void concurrentRegistryMissesLeaveOnlyOneReference() throws Exception {
-        registry.export(a);
-        // JDK 8's ConcurrentHashMapUtils calls get before computing a candidate.
-        // Hold both misses until the threads have observed the same empty slot.
-        Field field = RegistryProtocol.class.getDeclaredField("bounds");
-        field.setAccessible(true);
-        Map<String, ConcurrentHashMap<String, Object>> bounds =
-                (Map<String, ConcurrentHashMap<String, Object>>) field.get(registry);
-        CyclicBarrier misses = new CyclicBarrier(2);
-        bounds.replaceAll((key, entries) -> new ConcurrentHashMap<String, Object>(entries) {
+    void concurrentRegistrationsKeepOnlyOneReferencePerRegistry() throws Exception {
+        // Both calls must reach the factory before either can install B's wrapper.
+        CyclicBarrier lookups = new CyclicBarrier(2);
+        AtomicBoolean overlap = new AtomicBoolean();
+        ExporterFactory factory = new ExporterFactory() {
             @Override
-            public Object get(Object key) {
-                Object value = super.get(key);
-                if (value == null) {
+            protected ReferenceCountExporter<?> createExporter(String key, Callable<Exporter<?>> producer) {
+                ReferenceCountExporter<?> found = super.createExporter(key, producer);
+                if (overlap.get()) {
                     try {
-                        misses.await(5, TimeUnit.SECONDS);
+                        lookups.await(5, TimeUnit.SECONDS);
                     } catch (Exception e) {
                         throw new AssertionError(e);
                     }
                 }
-                return value;
+                return found;
             }
-        });
+        };
+        Field field = RegistryProtocol.class.getDeclaredField("exporterFactory");
+        field.setAccessible(true);
+        field.set(registry, factory);
+        registry.export(a);
+        overlap.set(true);
         ExecutorService workers = Executors.newFixedThreadPool(2);
         try {
             Future<?> one = workers.submit(() -> registry.export(b));
@@ -396,6 +429,7 @@ class RegistryExportRollbackTest {
         } finally {
             workers.shutdownNow();
         }
+        verify(second, times(2)).register(any());
         verify(protocol).export(any());
         registry.destroy();
         verify(local).unexport();
