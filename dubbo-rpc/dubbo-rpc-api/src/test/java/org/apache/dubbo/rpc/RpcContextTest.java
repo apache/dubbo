@@ -338,4 +338,26 @@ class RpcContextTest {
         Assertions.assertEquals(0, objectAttachmentMap.size());
         Assertions.assertEquals(true, objectAttachmentMap.isEmpty());
     }
+
+    @Test
+    void testRemoveServerContextClearsResponseAttachments() {
+        RpcContext.getServerContext().setAttachment("serverKey", "serverValue");
+        RpcContext.getServerContext().setObjectAttachment("serverObjectKey", 1);
+        RpcContext.getClientResponseContext().setAttachment("clientKey", "clientValue");
+        Assertions.assertEquals("serverValue", RpcContext.getServerContext().getAttachment("serverKey"));
+        Assertions.assertEquals("clientValue", RpcContext.getServerContext().getAttachment("clientKey"));
+
+        RpcContext.removeServerContext();
+
+        Assertions.assertNull(RpcContext.getServerContext().getAttachment("serverKey"));
+        Assertions.assertNull(RpcContext.getServerContext().getObjectAttachment("serverObjectKey"));
+        Assertions.assertNull(RpcContext.getServerContext().getAttachment("clientKey"));
+        Assertions.assertTrue(
+                RpcContext.getServerContext().getObjectAttachments().isEmpty());
+        Assertions.assertTrue(
+                RpcContext.getServerResponseContext().getObjectAttachments().isEmpty());
+        Assertions.assertTrue(
+                RpcContext.getClientResponseContext().getObjectAttachments().isEmpty());
+        RpcContext.removeContext();
+    }
 }

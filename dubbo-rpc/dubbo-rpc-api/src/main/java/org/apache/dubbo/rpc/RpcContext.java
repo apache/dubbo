@@ -181,10 +181,10 @@ public class RpcContext {
     }
 
     public static void removeServerContext() {
-        RpcContextAttachment rpcContextAttachment = RpcContext.getServerContext();
-        for (String key : rpcContextAttachment.attachments.keySet()) {
-            rpcContextAttachment.remove(key);
-        }
+        // getServerContext() returns an adapter whose own attachment map is always empty:
+        // every operation delegates to the server/client response contexts. Iterating the
+        // adapter's map therefore removed nothing, so clear through the adapter instead.
+        RpcContext.getServerContext().clearAttachments();
     }
 
     public boolean canRemove() {
