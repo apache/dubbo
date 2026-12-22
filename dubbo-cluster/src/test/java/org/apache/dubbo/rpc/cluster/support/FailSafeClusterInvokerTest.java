@@ -18,6 +18,9 @@ package org.apache.dubbo.rpc.cluster.support;
 
 import org.apache.dubbo.common.URL;
 import org.apache.dubbo.rpc.AppResponse;
+import org.apache.dubbo.rpc.AsyncRpcResult;
+import org.apache.dubbo.rpc.FutureContext;
+import org.apache.dubbo.rpc.InvokeMode;
 import org.apache.dubbo.rpc.Invoker;
 import org.apache.dubbo.rpc.Result;
 import org.apache.dubbo.rpc.RpcContext;
@@ -28,6 +31,8 @@ import org.apache.dubbo.rpc.cluster.filter.DemoService;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.CompletableFuture;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
@@ -119,5 +124,57 @@ class FailSafeClusterInvokerTest {
             Assertions.assertTrue(e.getMessage().contains("No provider available"));
             assertFalse(e.getCause() instanceof RpcException);
         }
+    }
+
+    @Test
+    void testAsyncFailureIsIgnored() {
+        invocation.setInvokeMode(InvokeMode.ASYNC);
+        CompletableFuture<AppResponse> failed = new CompletableFuture<>();
+        failed.completeExceptionally(new RpcException(RpcException.NETWORK_EXCEPTION, "provider unavailable"));
+        given(invoker.invoke(invocation)).willReturn(new AsyncRpcResult(failed, invocation));
+        given(invoker.getUrl()).willReturn(url);
+        given(invoker.getInterface()).willReturn(DemoService.class);
+
+        FailsafeClusterInvoker<DemoService> clusterInvoker = new FailsafeClusterInvoker<>(dic);
+        Result ret = clusterInvoker.invoke(invocation);
+        // Failsafe ignores the failure for the caller, like the synchronous path does.
+        Assertions.assertFalse(ret.hasException());
+        Assertions.assertNull(ret.getException());
+        Assertions.assertFalse(((AsyncRpcResult) ret).getResponseFuture().isCompletedExceptionally());
+        Assertions.assertFalse(
+                FutureContext.getContext().getCompatibleCompletableFuture().isCompletedExceptionally());
+    }
+
+    @Test
+    void testAsyncCancellationIsPreserved() {
+        invocation.setInvokeMode(InvokeMode.ASYNC);
+        CompletableFuture<AppResponse> pending = new CompletableFuture<>();
+        given(invoker.invoke(invocation)).willReturn(new AsyncRpcResult(pending, invocation));
+        given(invoker.getUrl()).willReturn(url);
+        given(invoker.getInterface()).willReturn(DemoService.class);
+
+        FailsafeClusterInvoker<DemoService> clusterInvoker = new FailsafeClusterInvoker<>(dic);
+        clusterInvoker.invoke(invocation);
+        CompletableFuture<AppResponse> future = FutureContext.getContext().getCompatibleCompletableFuture();
+        Assertions.assertTrue(future.cancel(true));
+        Assertions.assertTrue(future.isCancelled());
+        Assertions.assertThrows(CancellationException.class, future::join);
+    }
+
+    @Test
+    void testAsyncBusinessExceptionPassesThrough() {
+        invocation.setInvokeMode(InvokeMode.ASYNC);
+        AppResponse response = new AppResponse(invocation);
+        IllegalStateException businessException = new IllegalStateException("business failure");
+        response.setException(businessException);
+        given(invoker.invoke(invocation))
+                .willReturn(new AsyncRpcResult(CompletableFuture.completedFuture(response), invocation));
+        given(invoker.getUrl()).willReturn(url);
+        given(invoker.getInterface()).willReturn(DemoService.class);
+
+        FailsafeClusterInvoker<DemoService> clusterInvoker = new FailsafeClusterInvoker<>(dic);
+        Result ret = clusterInvoker.invoke(invocation);
+        Assertions.assertTrue(ret.hasException());
+        Assertions.assertSame(businessException, ret.getException());
     }
 }

@@ -30,6 +30,8 @@ import io.netty.handler.codec.http2.Http2FrameCodecBuilder;
 import io.netty.handler.codec.http2.Http2GoAwayFrame;
 import io.netty.handler.codec.http2.Http2PingFrame;
 import io.netty.util.ReferenceCountUtil;
+import io.netty.util.concurrent.MockTicker;
+import io.netty.util.concurrent.Ticker;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
@@ -74,12 +76,20 @@ class TripleServerConnectionHandlerTest {
         }
     }
 
-    private static EmbeddedChannel newChannel(TripleServerConnectionHandler handler, FrameCapture capture) {
+    private static EmbeddedChannel newChannel(
+            TripleServerConnectionHandler handler, FrameCapture capture, MockTicker ticker) {
         // Http2FrameCodec must precede the handler in the pipeline (mirrors the
         // production Triple server pipeline); the capture sits between them so
         // raw frame objects can be asserted without HTTP/2 encoding.
+        // A MockTicker is injected so the channel clock is fully virtual: the default
+        // FreezableTicker follows real System.nanoTime() until frozen, so any real time
+        // that passes between channelActive (task scheduling) and the test's time advance
+        // leaks into the virtual clock and makes deadline assertions flaky on CI.
         Http2FrameCodec codec = Http2FrameCodecBuilder.forServer().build();
-        return new EmbeddedChannel(codec, capture, handler);
+        return EmbeddedChannel.builder()
+                .ticker(ticker)
+                .handlers(codec, capture, handler)
+                .build();
     }
 
     private static void drainChannelOutbound(EmbeddedChannel channel) {
@@ -91,18 +101,19 @@ class TripleServerConnectionHandlerTest {
 
     @Test
     void testGoAwaySentWhenMaxConnectionAgeReached() {
+        MockTicker ticker = Ticker.newMockTicker();
         FrameCapture capture = new FrameCapture();
-        EmbeddedChannel channel = newChannel(new TripleServerConnectionHandler(AGE_MS, GRACE_MS), capture);
+        EmbeddedChannel channel = newChannel(new TripleServerConnectionHandler(AGE_MS, GRACE_MS), capture, ticker);
         Assertions.assertTrue(channel.isActive());
         drainChannelOutbound(channel);
 
         // No GOAWAY before the -10% jitter bound
-        channel.advanceTimeBy(AGE_MS - AGE_MS / 10 - 1, TimeUnit.MILLISECONDS);
+        ticker.advance(AGE_MS - AGE_MS / 10 - 1, TimeUnit.MILLISECONDS);
         channel.runScheduledPendingTasks();
         Assertions.assertNull(capture.pollGoAway(), "GOAWAY must not fire before the jitter window");
 
         // Advance past the +10% jitter upper bound: advisory GOAWAY must be sent
-        channel.advanceTimeBy(AGE_MS / 10 * 2 + 2, TimeUnit.MILLISECONDS);
+        ticker.advance(AGE_MS / 10 * 2 + 2, TimeUnit.MILLISECONDS);
         channel.runScheduledPendingTasks();
         Http2GoAwayFrame goAwayFrame = capture.pollGoAway();
         Assertions.assertNotNull(goAwayFrame, "advisory GOAWAY frame should be sent after max connection age");
@@ -111,7 +122,7 @@ class TripleServerConnectionHandlerTest {
         goAwayFrame.release();
 
         // Connection stays open during the grace period
-        channel.advanceTimeBy(GRACE_MS - 1, TimeUnit.MILLISECONDS);
+        ticker.advance(GRACE_MS - 1, TimeUnit.MILLISECONDS);
         channel.runScheduledPendingTasks();
         Assertions.assertTrue(channel.isActive());
 
@@ -120,7 +131,7 @@ class TripleServerConnectionHandlerTest {
         // The actual socket close afterwards depends on the PING ACK (or the
         // codec's own graceful-shutdown timeout), which is pre-existing Dubbo
         // behavior and out of scope here — we assert the sequence was started.
-        channel.advanceTimeBy(2, TimeUnit.MILLISECONDS);
+        ticker.advance(2, TimeUnit.MILLISECONDS);
         channel.runScheduledPendingTasks();
         Http2GoAwayFrame shutdownGoAway = capture.pollGoAway();
         Assertions.assertNotNull(shutdownGoAway, "graceful shutdown GOAWAY should be sent after grace period");
@@ -132,12 +143,59 @@ class TripleServerConnectionHandlerTest {
     }
 
     @Test
-    void testNoGoAwayWhenDisabledByDefault() {
+    void testGoAwaySentWhenAddedToActiveChannel() {
+        // The port unification server adds the HTTP/2 handlers after the protocol is detected, when the channel
+        // is already active and channelActive will not be called again.
+        MockTicker ticker = Ticker.newMockTicker();
         FrameCapture capture = new FrameCapture();
-        EmbeddedChannel channel = newChannel(new TripleServerConnectionHandler(), capture);
+        EmbeddedChannel channel = EmbeddedChannel.builder().ticker(ticker).build();
+        Assertions.assertTrue(channel.isActive());
+        channel.pipeline()
+                .addLast(
+                        Http2FrameCodecBuilder.forServer().build(),
+                        capture,
+                        new TripleServerConnectionHandler(AGE_MS, GRACE_MS));
+        drainChannelOutbound(channel);
+
+        ticker.advance(AGE_MS + AGE_MS / 10 + 1, TimeUnit.MILLISECONDS);
+        channel.runScheduledPendingTasks();
+        Http2GoAwayFrame goAwayFrame = capture.pollGoAway();
+        Assertions.assertNotNull(goAwayFrame, "advisory GOAWAY frame should be sent after max connection age");
+        Assertions.assertEquals(Integer.MAX_VALUE, goAwayFrame.extraStreamIds());
+        goAwayFrame.release();
+
+        capture.releaseAll();
+        channel.finishAndReleaseAll();
+    }
+
+    @Test
+    void testGoAwaySentOnceWhenAddedDuringRegistration() {
+        // Handlers added while the channel is registered (as here, or in a server's child initializer) see both
+        // handlerAdded and channelActive; the age must still be scheduled once.
+        MockTicker ticker = Ticker.newMockTicker();
+        FrameCapture capture = new FrameCapture();
+        EmbeddedChannel channel = newChannel(new TripleServerConnectionHandler(AGE_MS, GRACE_MS), capture, ticker);
+        drainChannelOutbound(channel);
+
+        ticker.advance(AGE_MS + AGE_MS / 10 + 1, TimeUnit.MILLISECONDS);
+        channel.runScheduledPendingTasks();
+        Http2GoAwayFrame goAwayFrame = capture.pollGoAway();
+        Assertions.assertNotNull(goAwayFrame);
+        goAwayFrame.release();
+        Assertions.assertNull(capture.pollGoAway(), "only one advisory GOAWAY should be sent");
+
+        capture.releaseAll();
+        channel.finishAndReleaseAll();
+    }
+
+    @Test
+    void testNoGoAwayWhenDisabledByDefault() {
+        MockTicker ticker = Ticker.newMockTicker();
+        FrameCapture capture = new FrameCapture();
+        EmbeddedChannel channel = newChannel(new TripleServerConnectionHandler(), capture, ticker);
         drainChannelOutbound(channel);
         // Default constructor: maxConnectionAge = -1 (disabled)
-        channel.advanceTimeBy(TimeUnit.HOURS.toMillis(24), TimeUnit.MILLISECONDS);
+        ticker.advance(TimeUnit.HOURS.toMillis(24), TimeUnit.MILLISECONDS);
         channel.runScheduledPendingTasks();
         Assertions.assertNull(capture.pollGoAway());
         Assertions.assertTrue(channel.isActive());
@@ -147,12 +205,13 @@ class TripleServerConnectionHandlerTest {
 
     @Test
     void testTasksCancelledOnChannelInactive() {
+        MockTicker ticker = Ticker.newMockTicker();
         FrameCapture capture = new FrameCapture();
-        EmbeddedChannel channel = newChannel(new TripleServerConnectionHandler(AGE_MS, GRACE_MS), capture);
+        EmbeddedChannel channel = newChannel(new TripleServerConnectionHandler(AGE_MS, GRACE_MS), capture, ticker);
         drainChannelOutbound(channel);
         channel.pipeline().fireChannelInactive();
         // Age tasks must have been cancelled: nothing should fire afterwards
-        channel.advanceTimeBy(AGE_MS * 2, TimeUnit.MILLISECONDS);
+        ticker.advance(AGE_MS * 2, TimeUnit.MILLISECONDS);
         channel.runScheduledPendingTasks();
         Assertions.assertNull(capture.pollGoAway());
         capture.releaseAll();
@@ -164,13 +223,14 @@ class TripleServerConnectionHandlerTest {
         // Verify across many connections that GOAWAY never fires before the
         // -10% jitter bound and always fires by the +10% bound.
         for (int i = 0; i < 50; i++) {
+            MockTicker ticker = Ticker.newMockTicker();
             FrameCapture capture = new FrameCapture();
-            EmbeddedChannel channel = newChannel(new TripleServerConnectionHandler(AGE_MS, GRACE_MS), capture);
+            EmbeddedChannel channel = newChannel(new TripleServerConnectionHandler(AGE_MS, GRACE_MS), capture, ticker);
             drainChannelOutbound(channel);
-            channel.advanceTimeBy(AGE_MS - AGE_MS / 10 - 1, TimeUnit.MILLISECONDS);
+            ticker.advance(AGE_MS - AGE_MS / 10 - 1, TimeUnit.MILLISECONDS);
             channel.runScheduledPendingTasks();
             Assertions.assertNull(capture.pollGoAway(), "GOAWAY must not fire before the -10% jitter bound");
-            channel.advanceTimeBy(AGE_MS / 10 * 2 + 2, TimeUnit.MILLISECONDS);
+            ticker.advance(AGE_MS / 10 * 2 + 2, TimeUnit.MILLISECONDS);
             channel.runScheduledPendingTasks();
             Http2GoAwayFrame frame = capture.pollGoAway();
             Assertions.assertNotNull(frame, "GOAWAY must fire by the +10% jitter bound");

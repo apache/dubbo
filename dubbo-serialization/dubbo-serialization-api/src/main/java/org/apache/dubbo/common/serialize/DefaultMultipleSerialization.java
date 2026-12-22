@@ -30,7 +30,7 @@ public class DefaultMultipleSerialization implements MultipleSerialization {
         final Serialization serialization = url.getOrDefaultFrameworkModel()
                 .getExtensionLoader(Serialization.class)
                 .getExtension(serializeType);
-        final ObjectOutput serialize = serialization.serialize(null, os);
+        final ObjectOutput serialize = serialization.serialize(url, os);
         serialize.writeObject(obj);
         serialize.flushBuffer();
     }
@@ -42,7 +42,7 @@ public class DefaultMultipleSerialization implements MultipleSerialization {
         final Serialization serialization = url.getOrDefaultFrameworkModel()
                 .getExtensionLoader(Serialization.class)
                 .getExtension(serializeType);
-        final ObjectInput in = serialization.deserialize(null, os);
+        final ObjectInput in = serialization.deserialize(url, os);
         return in.readObject(clz);
     }
 
