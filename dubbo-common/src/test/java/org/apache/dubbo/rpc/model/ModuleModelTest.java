@@ -19,6 +19,7 @@ package org.apache.dubbo.rpc.model;
 import org.apache.dubbo.common.beans.factory.ScopeBeanFactory;
 import org.apache.dubbo.common.config.ConfigurationCache;
 import org.apache.dubbo.common.config.ModuleEnvironment;
+import org.apache.dubbo.common.deploy.ModuleDeployer;
 import org.apache.dubbo.common.extension.ExtensionDirector;
 import org.apache.dubbo.common.extension.ExtensionScope;
 import org.apache.dubbo.config.context.ModuleConfigManager;
@@ -94,6 +95,28 @@ class ModuleModelTest {
         // trigger tryDestroy
         Assertions.assertTrue(applicationModel.isDestroyed());
         Assertions.assertTrue(frameworkModel.isDestroyed());
+    }
+
+    @Test
+    void testDestroyContinuesCleanupAfterPreDestroyFailure() throws Exception {
+        FrameworkModel frameworkModel = new FrameworkModel();
+        ApplicationModel applicationModel = frameworkModel.newApplication();
+        ModuleModel moduleModel = applicationModel.newModule();
+
+        ModuleDeployer deployer = mock(ModuleDeployer.class);
+        IllegalStateException preDestroyFailure = new IllegalStateException("preDestroy");
+        doThrow(preDestroyFailure).when(deployer).preDestroy();
+        setField(moduleModel, "deployer", deployer);
+        MockScopeModelDestroyListener destroyListener = new MockScopeModelDestroyListener();
+        moduleModel.addDestroyListener(destroyListener);
+
+        IllegalStateException thrown = Assertions.assertThrows(IllegalStateException.class, moduleModel::onDestroy);
+
+        Assertions.assertSame(preDestroyFailure, thrown);
+        verify(deployer).preDestroy();
+        verify(deployer).postDestroy();
+        Assertions.assertTrue(destroyListener.isDestroyed());
+        Assertions.assertEquals(moduleModel, destroyListener.getScopeModel());
     }
 
     @Test

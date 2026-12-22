@@ -242,6 +242,20 @@ class ZookeeperServiceDiscoveryTest {
     }
 
     @Test
+    void testStartErrorClosesCuratorFramework() throws Exception {
+        AssertionError startFailure = new AssertionError("start failed");
+        doThrow(startFailure).when(mockServiceDiscovery).start();
+        ApplicationModel applicationModel = ApplicationModel.defaultModel();
+
+        AssertionError thrown = Assertions.assertThrows(AssertionError.class, () -> {
+            new ZookeeperServiceDiscovery(applicationModel, registryUrl);
+        });
+
+        Assertions.assertSame(startFailure, thrown);
+        verify(mockCuratorFramework).close();
+    }
+
+    @Test
     void testStartFailureSuppressesCloseFailure() throws Exception {
         IllegalStateException startFailure = new IllegalStateException("start failed");
         IllegalStateException closeFailure = new IllegalStateException("close failed");

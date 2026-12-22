@@ -101,24 +101,37 @@ public class ModuleModel extends ScopeModel {
     protected void onDestroy() {
         synchronized (instLock) {
             Throwable failure = null;
+
+            // 1. remove from applicationModel
             try {
-                // 1. remove from applicationModel
                 applicationModel.removeModule(this);
+            } catch (Throwable t) {
+                failure = appendFailure(failure, t);
+            }
 
-                // 2. set stopping
-                if (deployer != null) {
+            // 2. set stopping
+            if (deployer != null) {
+                try {
                     deployer.preDestroy();
+                } catch (Throwable t) {
+                    failure = appendFailure(failure, t);
                 }
+            }
 
-                // 3. release services
-                if (deployer != null) {
+            // 3. release services
+            if (deployer != null) {
+                try {
                     deployer.postDestroy();
+                } catch (Throwable t) {
+                    failure = appendFailure(failure, t);
                 }
+            }
 
-                // destroy other resources
+            // destroy other resources
+            try {
                 notifyDestroy();
             } catch (Throwable t) {
-                failure = t;
+                failure = appendFailure(failure, t);
             }
 
             if (serviceRepository != null) {
