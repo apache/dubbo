@@ -190,6 +190,7 @@ public class MigrationRuleListener implements RegistryProtocolListener, Configur
                         Thread.currentThread().interrupt();
                         logger.error(
                                 COMMON_THREAD_INTERRUPTED_EXCEPTION, "", "", "Poll Rule from config center failed.", e);
+                        break;
                     }
                     if (StringUtils.isEmpty(rule)) {
                         continue;

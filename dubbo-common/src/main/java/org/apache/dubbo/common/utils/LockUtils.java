@@ -42,7 +42,6 @@ public class LockUtils {
                             new TimeoutException());
                 }
             } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
                 logger.warn(LoggerCodeConstants.INTERNAL_ERROR, "", "", "Try to lock failed", e);
                 interrupted = true;
             }

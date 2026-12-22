@@ -271,6 +271,7 @@ public class MigrationInvoker<T> implements MigrationClusterInvoker<T> {
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
                 logger.error(REGISTRY_FAILED_NOTIFY_EVENT, "", "", "Interrupted when waiting for address notify!" + e);
+                return;
             }
         } else {
             // do not wait address notify by default
