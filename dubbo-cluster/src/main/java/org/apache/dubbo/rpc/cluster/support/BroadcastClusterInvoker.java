@@ -214,8 +214,9 @@ public class BroadcastClusterInvoker<T> extends AbstractClusterInvoker<T> {
                 .map(future -> future.handle((response, error) -> null))
                 .toArray(CompletableFuture[]::new);
         CompletableFuture.allOf(settled).whenComplete((ignored, error) -> {
-            RpcException failure = null;
-            CancellationException cancellation = null;
+            // The last failure in invocation order wins, including a cancellation:
+            // an earlier cancelled provider must not mask a later provider's failure.
+            Throwable failure = null;
             AppResponse lastResponse = null;
             for (Object outcome : outcomes) {
                 if (outcome instanceof RpcException) {
@@ -241,7 +242,7 @@ public class BroadcastClusterInvoker<T> extends AbstractClusterInvoker<T> {
                     } catch (ExecutionException | CancellationException e) {
                         Throwable cause = unwrap(e);
                         if (cause instanceof CancellationException) {
-                            cancellation = (CancellationException) cause;
+                            failure = cause;
                         } else {
                             failure = getRpcException(cause);
                             logger.warn(
@@ -254,9 +255,7 @@ public class BroadcastClusterInvoker<T> extends AbstractClusterInvoker<T> {
                     }
                 }
             }
-            if (cancellation != null) {
-                combined.completeExceptionally(cancellation);
-            } else if (failure != null) {
+            if (failure != null) {
                 combined.completeExceptionally(failure);
             } else {
                 combined.complete(lastResponse);

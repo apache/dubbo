@@ -235,6 +235,28 @@ class BroadCastClusterInvokerTest {
         assertTrue(combined.cancel(true));
         assertTrue(combined.isCancelled());
         assertTrue(future.isCompletedExceptionally());
+        // Cancelling the combined future must cancel every pending provider future.
+        assertTrue(first.future.isCancelled());
+        assertTrue(second.future.isCancelled());
+    }
+
+    @Test
+    void testAsyncLaterFailureWinsOverEarlierCancellation() {
+        invocation.setInvokeMode(InvokeMode.ASYNC);
+        AsyncMockInvoker cancelled = new AsyncMockInvoker();
+        AsyncMockInvoker failing = new AsyncMockInvoker();
+        given(dic.list(invocation)).willReturn(Arrays.asList(cancelled, failing));
+
+        Result result = clusterInvoker.invoke(invocation);
+        CompletableFuture<AppResponse> future = ((AsyncRpcResult) result).getResponseFuture();
+        cancelled.future.cancel(true);
+        failing.completeWithException(new IllegalStateException("later failure"));
+
+        // Last failure in invocation order wins: the later provider failure, not the
+        // earlier cancellation.
+        ExecutionException exception = assertThrows(ExecutionException.class, future::get);
+        assertEquals("later failure", exception.getCause().getMessage());
+        assertFalse(future.isCancelled());
     }
 
     @Test
