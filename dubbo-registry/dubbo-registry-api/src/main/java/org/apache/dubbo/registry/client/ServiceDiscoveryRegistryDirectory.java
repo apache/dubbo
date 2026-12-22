@@ -497,9 +497,10 @@ public class ServiceDiscoveryRegistryDirectory<T> extends DynamicDirectory<T> {
                             String.format(
                                     allMatchedDisabled
                                             ? "All matched instances are disabled from registry %s, will clear all available addresses."
-                                            : "Disabled instances from registry %s will be removed, but %s enabled instance key(s) could not be referred.",
+                                            : "Disabled instances from registry %s will be removed, but %s enabled instance key(s) could not be referred and %s instance key(s) could not be checked whether enabled.",
                                     this,
-                                    stats.failedKeyCount));
+                                    stats.referFailedKeyCount,
+                                    stats.enabledCheckFailedKeyCount));
                     if (allMatchedDisabled) {
                         // Deliberate disable of every provider: forbid access, so callers see
                         // FORBIDDEN_EXCEPTION (as with an EMPTY-protocol notification) rather
@@ -637,7 +638,7 @@ public class ServiceDiscoveryRegistryDirectory<T> extends DynamicDirectory<T> {
                 } catch (Throwable t) {
                     // A broken parameter lookup on one instance must not abort the whole
                     // notification; skip only this (key, address) pair.
-                    stats.failedKeyCount++;
+                    stats.enabledCheckFailedKeyCount++;
                     logger.error(
                             REGISTRY_FAILED_REFRESH_ADDRESS,
                             "",
@@ -684,7 +685,7 @@ public class ServiceDiscoveryRegistryDirectory<T> extends DynamicDirectory<T> {
                                         + ")" + t.getMessage(),
                                 t);
                         if (invoker == null) {
-                            stats.failedKeyCount++;
+                            stats.referFailedKeyCount++;
                         }
                         if (invoker != null && oldUrlInvokerMap != null) {
                             // Re-refer failed: keep the previous invoker as a fallback. Remove it
@@ -784,7 +785,8 @@ public class ServiceDiscoveryRegistryDirectory<T> extends DynamicDirectory<T> {
     private static final class ConversionStats {
         private int matchedKeyCount;
         private int disabledKeyCount;
-        private int failedKeyCount;
+        private int referFailedKeyCount;
+        private int enabledCheckFailedKeyCount;
         private final Set<ProtocolServiceKeyWithAddress> disabledKeys = new HashSet<>();
 
         private boolean allMatchedDisabled() {
