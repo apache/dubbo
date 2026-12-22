@@ -21,10 +21,12 @@ import org.apache.dubbo.remoting.http12.HttpRequest;
 import org.apache.dubbo.remoting.http12.HttpResponse;
 import org.apache.dubbo.remoting.http12.message.DefaultHttpResponse;
 import org.apache.dubbo.remoting.http12.message.ServerSentEvent;
+import org.apache.dubbo.rpc.CancellationContext;
 import org.apache.dubbo.rpc.RpcContext;
 
 import java.io.ByteArrayInputStream;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.util.Locale;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -46,6 +48,7 @@ import reactor.core.publisher.Mono;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -81,6 +84,64 @@ class DubboMcpHttp2ResponseTest {
     @AfterEach
     void stopServer() {
         server.close();
+    }
+
+    @Test
+    void liveGetReceivesServerNotificationsWithoutAPendingPost() throws Exception {
+        String id = initialize().header(DubboMcpStreamableTransportProvider.SESSION_ID_HEADER);
+        CancellationContext get = listen(id, observer);
+        assertListChanged();
+        server.closeGracefully().block(Duration.ofSeconds(5));
+        verify(observer).onCompleted();
+        get.cancel(null);
+        verify(observer).onCompleted();
+    }
+
+    @Test
+    void cancellingAnOlderGetDoesNotDetachItsReplacement(@Mock StreamObserver<ServerSentEvent<byte[]>> previous)
+            throws Exception {
+        String id = initialize().header(DubboMcpStreamableTransportProvider.SESSION_ID_HEADER);
+        CancellationContext old = listen(id, previous);
+        CancellationContext current = listen(id, observer);
+
+        old.cancel(null);
+        verify(previous).onCompleted();
+        assertListChanged();
+
+        current.cancel(null);
+        verify(observer).onCompleted();
+        server.closeGracefully().block(Duration.ofSeconds(5));
+        verify(observer).onCompleted();
+    }
+
+    private CancellationContext listen(String id, StreamObserver<ServerSentEvent<byte[]>> listener) {
+        CancellationContext cancellation = new CancellationContext();
+        RpcContext.restoreCancellationContext(cancellation);
+        HttpRequest get = mock(HttpRequest.class);
+        when(get.method()).thenReturn("GET");
+        when(get.accept()).thenReturn("text/event-stream");
+        when(get.header(DubboMcpStreamableTransportProvider.SESSION_ID_HEADER)).thenReturn(id);
+        RpcContext.getServiceContext().setRequest(get);
+        RpcContext.getServiceContext().setResponse(new DefaultHttpResponse());
+        try {
+            transport.handleRequest(listener);
+            return cancellation;
+        } finally {
+            RpcContext.removeServiceContext();
+            RpcContext.removeCancellationContext();
+        }
+    }
+
+    private void assertListChanged() throws Exception {
+        server.notifyToolsListChanged().block(Duration.ofSeconds(5));
+        verify(observer, atLeastOnce()).onNext(event.capture());
+        var messages =
+                event.getAllValues().stream().filter(e -> e.getData() != null).toList();
+        assertEquals(1, messages.size());
+        JsonNode notification = mapper.readTree(messages.get(0).getData());
+        assertEquals(
+                "notifications/tools/list_changed", notification.path("method").asText());
+        assertFalse(notification.has("id"));
     }
 
     @Test
