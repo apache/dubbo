@@ -225,4 +225,65 @@ public class AffinityRouteTest {
         assertEquals(invokers.size(), res.size());
         logger.info("The affinity routing condition was not met and the result was not routed");
     }
+
+    @Test
+    void testNoAffinityMatchFallsBackToAllInvokers() {
+        // No ratio in the rule, so the default ratio 0 applies. The consumer region
+        // matches no provider, so affinity must be ignored instead of returning an
+        // empty invoker list that fails every call.
+        String config = "configVersion: v3.1\n"
+                + "scope: service\n"
+                + "key: service.apache.com\n"
+                + "enabled: true\n"
+                + "runtime: true\n"
+                + "affinityAware:\n"
+                + "  key: region\n";
+
+        AffinityServiceStateRouter<String> affinityRoute = new AffinityServiceStateRouter<>(
+                URL.valueOf("consumer://127.0.0.1/com.foo.BarService?region=shenzhen"));
+
+        affinityRoute.process(new ConfigChangedEvent("com.foo.BarService", "", config, ConfigChangeType.ADDED));
+
+        RpcInvocation invocation = new RpcInvocation();
+        invocation.setMethodName("getComment");
+
+        BitList<Invoker<String>> res = affinityRoute.route(
+                invokers.clone(),
+                URL.valueOf("consumer://127.0.0.1/com.foo.BarService?region=shenzhen"),
+                invocation,
+                false,
+                new Holder<>());
+
+        assertEquals(invokers.size(), res.size());
+    }
+
+    @Test
+    void testZeroRatioWithAffinityMatchStillFilters() {
+        String config = "configVersion: v3.1\n"
+                + "scope: service\n"
+                + "key: service.apache.com\n"
+                + "enabled: true\n"
+                + "runtime: true\n"
+                + "affinityAware:\n"
+                + "  key: region\n"
+                + "  ratio: 0\n";
+
+        AffinityServiceStateRouter<String> affinityRoute =
+                new AffinityServiceStateRouter<>(URL.valueOf("consumer://127.0.0.1/com.foo.BarService?region=beijing"));
+
+        affinityRoute.process(new ConfigChangedEvent("com.foo.BarService", "", config, ConfigChangeType.ADDED));
+
+        RpcInvocation invocation = new RpcInvocation();
+        invocation.setMethodName("getComment");
+
+        BitList<Invoker<String>> res = affinityRoute.route(
+                invokers.clone(),
+                URL.valueOf("consumer://127.0.0.1/com.foo.BarService?region=beijing"),
+                invocation,
+                false,
+                new Holder<>());
+        List<String> filtered = filtrate(new ArrayList<String>(providerUrls), "region=beijing");
+
+        assertEquals(filtered.size(), res.size());
+    }
 }

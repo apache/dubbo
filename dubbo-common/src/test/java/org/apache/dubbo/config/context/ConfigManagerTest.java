@@ -31,7 +31,10 @@ import org.apache.dubbo.rpc.model.ApplicationModel;
 import org.apache.dubbo.rpc.model.FrameworkModel;
 
 import java.util.Collection;
+import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.TimeUnit;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
@@ -473,6 +476,24 @@ class ConfigManagerTest {
     }
 
     @Test
+    void testLoadConfigsOfTypeFromOsStyleEnvKeys() {
+        try {
+            System.setProperty("DUBBO_REGISTRIES_REGISTRY1_ADDRESS", "zookeeper://127.0.0.1:2181");
+            System.setProperty("DUBBO_REGISTRIES_REGISTRY2_ADDRESS", "nacos://127.0.0.1:8848");
+            configManager.loadConfigsOfTypeFromProps(RegistryConfig.class);
+            Collection<RegistryConfig> registries = configManager.getRegistries();
+            Assertions.assertEquals(2, registries.size());
+            Assertions.assertTrue(
+                    registries.stream().anyMatch(config -> "zookeeper://127.0.0.1:2181".equals(config.getAddress())));
+            Assertions.assertTrue(
+                    registries.stream().anyMatch(config -> "nacos://127.0.0.1:8848".equals(config.getAddress())));
+        } finally {
+            System.clearProperty("DUBBO_REGISTRIES_REGISTRY1_ADDRESS");
+            System.clearProperty("DUBBO_REGISTRIES_REGISTRY2_ADDRESS");
+        }
+    }
+
+    @Test
     void testLoadConfig() {
         configManager.loadConfigs();
         Assertions.assertTrue(configManager.getApplication().isPresent());
@@ -500,6 +521,107 @@ class ConfigManagerTest {
         Assertions.assertTrue(moduleConfigManager.getModule().isPresent());
         Assertions.assertFalse(moduleConfigManager.getProviders().isEmpty());
         Assertions.assertFalse(moduleConfigManager.getConsumers().isEmpty());
+    }
+
+    @Test
+    void concurrentGetOrAddProtocolReturnsSingleInitializedDefault() throws Exception {
+        ApplicationModel applicationModel = ApplicationModel.defaultModel();
+        Map<String, String> external = applicationModel.modelEnvironment().getAppExternalConfigMap();
+        external.put("dubbo.protocol.triple.max-concurrent-streams", "37");
+
+        FutureTask<ProtocolSnapshot> first =
+                new FutureTask<>(() -> new ProtocolSnapshot(configManager.getOrAddProtocol("tri")));
+        Thread firstThread = new Thread(first, "protocol-first");
+        FutureTask<ProtocolSnapshot> second =
+                new FutureTask<>(() -> new ProtocolSnapshot(configManager.getOrAddProtocol("tri")));
+        Thread secondThread = new Thread(second, "protocol-second");
+
+        synchronized (external) {
+            firstThread.start();
+            awaitBlocked(firstThread, "ConfigurationUtils.hasSubProperties", 5000);
+            secondThread.start();
+            awaitDoneOrBlocked(second, secondThread, "ConfigManager.getOrAddProtocol", 5000);
+        }
+
+        ProtocolSnapshot firstResult = first.get(5, TimeUnit.SECONDS);
+        ProtocolSnapshot secondResult = second.get(5, TimeUnit.SECONDS);
+        Assertions.assertSame(firstResult.config, secondResult.config);
+        assertTrue(firstResult.refreshed);
+        assertTrue(secondResult.refreshed);
+        assertEquals(37, firstResult.maxConcurrentStreams);
+        assertEquals(37, secondResult.maxConcurrentStreams);
+        assertEquals(1, configManager.getProtocols().size());
+    }
+
+    @Test
+    void failedDefaultProtocolInitializationCanRetry() {
+        FrameworkModel frameworkModel = new FrameworkModel();
+        try {
+            ApplicationModel applicationModel = frameworkModel.newApplication();
+            ConfigManager manager = applicationModel.getApplicationConfigManager();
+            Assertions.assertThrows(RuntimeException.class, () -> manager.getOrAddProtocol("tri"));
+            assertTrue(manager.getProtocols().isEmpty());
+
+            frameworkModel.getBeanFactory().registerBean(TestPreferSerializationProvider.class);
+            ProtocolConfig protocol = manager.getOrAddProtocol("tri");
+            assertTrue(protocol.isRefreshed());
+            assertEquals(1, manager.getProtocols().size());
+        } finally {
+            frameworkModel.destroy();
+        }
+    }
+
+    private static void awaitBlocked(Thread thread, String method, long timeoutMillis) throws InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMillis);
+        while (System.nanoTime() < deadline) {
+            if (thread.getState() == Thread.State.BLOCKED && stackContains(thread, method)) {
+                return;
+            }
+            if (!thread.isAlive()) {
+                throw new AssertionError("Worker exited before blocking in " + method);
+            }
+            Thread.sleep(10);
+        }
+        throw new AssertionError("Worker did not block in " + method + ", state=" + thread.getState());
+    }
+
+    private static void awaitDoneOrBlocked(FutureTask<?> task, Thread thread, String method, long timeoutMillis)
+            throws InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMillis);
+        while (System.nanoTime() < deadline) {
+            if (task.isDone()) {
+                return;
+            }
+            if (thread.getState() == Thread.State.BLOCKED && stackContains(thread, method)) {
+                return;
+            }
+            if (!thread.isAlive()) {
+                throw new AssertionError("Worker exited without completing");
+            }
+            Thread.sleep(10);
+        }
+        throw new AssertionError("Worker did not finish or block in " + method + ", state=" + thread.getState());
+    }
+
+    private static boolean stackContains(Thread thread, String method) {
+        for (StackTraceElement frame : thread.getStackTrace()) {
+            if ((frame.getClassName() + "." + frame.getMethodName()).contains(method)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static final class ProtocolSnapshot {
+        private final ProtocolConfig config;
+        private final boolean refreshed;
+        private final int maxConcurrentStreams;
+
+        private ProtocolSnapshot(ProtocolConfig config) {
+            this.config = config;
+            this.refreshed = config.isRefreshed();
+            this.maxConcurrentStreams = config.getTripleOrDefault().getMaxConcurrentStreamsOrDefault();
+        }
     }
 
     public static class TestPreferSerializationProvider implements PreferSerializationProvider {

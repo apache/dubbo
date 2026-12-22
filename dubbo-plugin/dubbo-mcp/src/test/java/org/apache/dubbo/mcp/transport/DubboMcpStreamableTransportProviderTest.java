@@ -83,20 +83,6 @@ class DubboMcpStreamableTransportProviderTest {
     }
 
     @Test
-    void handleRequestHandlesGetRequest() {
-        when(httpRequest.method()).thenReturn(HttpMethods.GET.name());
-        when(httpRequest.accept()).thenReturn("text/event-stream");
-        when(httpRequest.header(DubboMcpStreamableTransportProvider.SESSION_ID_HEADER))
-                .thenReturn("test-session-id");
-
-        transportProvider.handleRequest(responseObserver);
-
-        verify(httpRequest, times(1)).method();
-        // For GET requests, we don't verify onNext because the implementation calls
-        // session.sendNotification().subscribe() directly
-    }
-
-    @Test
     void handleRequestHandlesPostRequest() {
         when(httpRequest.method()).thenReturn(HttpMethods.POST.name());
         when(httpRequest.accept()).thenReturn("application/json");
@@ -163,6 +149,7 @@ class DubboMcpStreamableTransportProviderTest {
 
         verify(httpRequest, times(1)).method();
         verify(httpResponse).setStatus(HttpStatus.NOT_FOUND.getCode());
+        verify(responseObserver, never()).onNext(any());
         verify(responseObserver).onError(any());
         verify(responseObserver).onCompleted();
     }

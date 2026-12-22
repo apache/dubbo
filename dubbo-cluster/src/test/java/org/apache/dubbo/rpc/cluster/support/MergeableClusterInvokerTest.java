@@ -513,6 +513,119 @@ class MergeableClusterInvokerTest {
     }
 
     @Test
+    void testAllGroupsFailThrowsInsteadOfReturningNull() {
+        url = url.addParameter(MERGER_KEY, ".merge");
+        given(invocation.getMethodName()).willReturn("getMenu");
+        given(invocation.getParameterTypes()).willReturn(new Class<?>[] {});
+        given(invocation.getArguments()).willReturn(new Object[] {});
+        given(invocation.getObjectAttachments()).willReturn(new HashMap<>());
+        given(invocation.getInvoker()).willReturn(firstInvoker);
+
+        firstInvoker = failingInvoker("first", new RpcException("first group failed"));
+        secondInvoker = failingInvoker("second", new RpcException("second group failed"));
+        given(directory.list(invocation)).willReturn(Arrays.asList(firstInvoker, secondInvoker));
+        given(directory.getUrl()).willReturn(url);
+        given(directory.getConsumerUrl()).willReturn(url);
+        given(directory.getInterface()).willReturn(MenuService.class);
+
+        mergeableClusterInvoker = new MergeableClusterInvoker<MenuService>(directory);
+        RpcException expected =
+                Assertions.assertThrows(RpcException.class, () -> mergeableClusterInvoker.invoke(invocation));
+        assertTrue(expected.getMessage().contains("failed"));
+    }
+
+    @Test
+    void testOneGroupFailsOtherGroupResultIsReturned() {
+        url = url.addParameter(MERGER_KEY, ".merge");
+        given(invocation.getMethodName()).willReturn("getMenu");
+        given(invocation.getParameterTypes()).willReturn(new Class<?>[] {});
+        given(invocation.getArguments()).willReturn(new Object[] {});
+        given(invocation.getObjectAttachments()).willReturn(new HashMap<>());
+        given(invocation.getInvoker()).willReturn(firstInvoker);
+
+        firstInvoker = failingInvoker("first", new RpcException("first group failed"));
+        secondInvoker = (Invoker) Proxy.newProxyInstance(
+                getClass().getClassLoader(), new Class<?>[] {Invoker.class}, (proxy, method, args) -> {
+                    if ("getUrl".equals(method.getName())) {
+                        return url.addParameter(GROUP_KEY, "second");
+                    }
+                    if ("getInterface".equals(method.getName())) {
+                        return MenuService.class;
+                    }
+                    if ("invoke".equals(method.getName())) {
+                        return AsyncRpcResult.newDefaultAsyncResult(secondMenu, invocation);
+                    }
+                    if ("isAvailable".equals(method.getName())) {
+                        return true;
+                    }
+                    return null;
+                });
+        given(directory.list(invocation)).willReturn(Arrays.asList(firstInvoker, secondInvoker));
+        given(directory.getUrl()).willReturn(url);
+        given(directory.getConsumerUrl()).willReturn(url);
+        given(directory.getInterface()).willReturn(MenuService.class);
+
+        mergeableClusterInvoker = new MergeableClusterInvoker<MenuService>(directory);
+        Result result = mergeableClusterInvoker.invoke(invocation);
+        assertEquals(secondMenu, result.getValue());
+    }
+
+    private Invoker failingInvoker(String group, RpcException failure) {
+        return (Invoker) Proxy.newProxyInstance(
+                getClass().getClassLoader(), new Class<?>[] {Invoker.class}, (proxy, method, args) -> {
+                    if ("getUrl".equals(method.getName())) {
+                        return url.addParameter(GROUP_KEY, group);
+                    }
+                    if ("getInterface".equals(method.getName())) {
+                        return MenuService.class;
+                    }
+                    if ("invoke".equals(method.getName())) {
+                        return AsyncRpcResult.newDefaultAsyncResult(failure, invocation);
+                    }
+                    if ("isAvailable".equals(method.getName())) {
+                        return true;
+                    }
+                    return null;
+                });
+    }
+
+    @Test
+    void testAllGroupsFilteredThrowsInsteadOfReturningNull() {
+        url = url.addParameter(MERGER_KEY, ".merge");
+        given(invocation.getMethodName()).willReturn("getMenu");
+        given(invocation.getParameterTypes()).willReturn(new Class<?>[] {});
+        given(invocation.getArguments()).willReturn(new Object[] {});
+        given(invocation.getObjectAttachments()).willReturn(new HashMap<>());
+        given(invocation.getInvoker()).willReturn(firstInvoker);
+
+        Invoker filtered = (Invoker) Proxy.newProxyInstance(
+                getClass().getClassLoader(), new Class<?>[] {Invoker.class}, (proxy, method, args) -> {
+                    if ("getUrl".equals(method.getName())) {
+                        return url.addParameter(GROUP_KEY, "first");
+                    }
+                    if ("getInterface".equals(method.getName())) {
+                        return MenuService.class;
+                    }
+                    if ("invoke".equals(method.getName())) {
+                        throw new RpcException(RpcException.NO_INVOKER_AVAILABLE_AFTER_FILTER, "filtered out");
+                    }
+                    if ("isAvailable".equals(method.getName())) {
+                        return true;
+                    }
+                    return null;
+                });
+        given(directory.list(invocation)).willReturn(Collections.singletonList(filtered));
+        given(directory.getUrl()).willReturn(url);
+        given(directory.getConsumerUrl()).willReturn(url);
+        given(directory.getInterface()).willReturn(MenuService.class);
+
+        mergeableClusterInvoker = new MergeableClusterInvoker<MenuService>(directory);
+        RpcException expected =
+                Assertions.assertThrows(RpcException.class, () -> mergeableClusterInvoker.invoke(invocation));
+        assertEquals(RpcException.NO_INVOKER_AVAILABLE_AFTER_FILTER, expected.getCode());
+    }
+
+    @Test
     void testDestroy() {
         given(invocation.getMethodName()).willReturn("getMenu");
         given(invocation.getParameterTypes()).willReturn(new Class<?>[] {});
