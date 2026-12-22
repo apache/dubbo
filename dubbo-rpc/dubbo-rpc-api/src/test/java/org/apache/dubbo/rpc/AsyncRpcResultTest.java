@@ -131,4 +131,41 @@ class AsyncRpcResultTest {
             RpcContext.removeContext();
         }
     }
+
+    @Test
+    void composeWithContextPreservesCancelledState() {
+        try {
+            RpcInvocation invocation = new RpcInvocation();
+            invocation.setInvokeMode(InvokeMode.ASYNC);
+            CompletableFuture<AppResponse> source = new CompletableFuture<>();
+            AsyncRpcResult result = new AsyncRpcResult(source, invocation);
+            CompletableFuture<AppResponse> composed = new CompletableFuture<>();
+            result.composeWithContext((response, error) -> composed);
+            source.completeExceptionally(new RpcException(RpcException.TIMEOUT_EXCEPTION, "timeout"));
+            composed.cancel(true);
+            // The replacement future must report the cancelled state, not merely an
+            // exceptional completion carrying a CancellationException.
+            assertTrue(result.getResponseFuture().isCancelled());
+        } finally {
+            RpcContext.removeContext();
+        }
+    }
+
+    @Test
+    void composeWithContextFailsFastWhenFunctionReturnsOriginalFuture() {
+        try {
+            RpcInvocation invocation = new RpcInvocation();
+            invocation.setInvokeMode(InvokeMode.ASYNC);
+            CompletableFuture<AppResponse> source = new CompletableFuture<>();
+            AsyncRpcResult result = new AsyncRpcResult(source, invocation);
+            // Returning the original (already completed) future would silently complete
+            // the replacement with the original outcome instead of failing fast.
+            result.composeWithContext((response, error) -> source);
+            source.completeExceptionally(new RpcException(RpcException.TIMEOUT_EXCEPTION, "timeout"));
+            ExecutionException thrown = assertThrows(ExecutionException.class, () -> result.get(1, TimeUnit.SECONDS));
+            assertTrue(thrown.getCause() instanceof IllegalStateException);
+        } finally {
+            RpcContext.removeContext();
+        }
+    }
 }

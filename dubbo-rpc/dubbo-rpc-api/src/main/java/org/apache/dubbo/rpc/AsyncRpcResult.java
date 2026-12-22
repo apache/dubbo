@@ -342,7 +342,7 @@ public class AsyncRpcResult implements Result {
             }
             try {
                 CompletableFuture<AppResponse> next = fn.apply(response, error);
-                if (next == replacement) {
+                if (next == replacement || next == original) {
                     // Composing this result onto its own future (for example a retry that
                     // returns the very same AsyncRpcResult instance) would create a cycle
                     // that never completes; fail fast instead of hanging silently.
@@ -358,10 +358,16 @@ public class AsyncRpcResult implements Result {
                 next.whenComplete((nextResponse, nextError) -> {
                     if (nextError == null) {
                         replacement.complete(nextResponse);
+                    } else if (nextError instanceof CancellationException) {
+                        // Preserve the cancelled state, not just an exceptional completion
+                        // carrying a CancellationException, so isCancelled() stays true.
+                        replacement.cancel(false);
                     } else {
                         replacement.completeExceptionally(nextError);
                     }
                 });
+            } catch (CancellationException t) {
+                replacement.cancel(false);
             } catch (Throwable t) {
                 replacement.completeExceptionally(t);
             }
