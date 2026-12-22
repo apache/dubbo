@@ -115,7 +115,7 @@ public class StartZookeeperWindowsProcessor extends ZookeeperWindowsProcessor {
                         String.format("Failed to start zookeeper-%d, process exited unexpectedly", clientPort));
             }
 
-            if (this.isPortReady(clientPort)) {
+            if (this.isPortReady(clientPort) && !future.isDone()) {
                 return;
             }
             try {
