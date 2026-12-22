@@ -32,6 +32,7 @@ import org.junit.jupiter.api.Test;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
@@ -221,6 +222,9 @@ class ReferenceCacheTest {
 
         verify(config).destroy();
         assertTrue(cache.getReferenceMap().isEmpty());
+        // The destroyed reference must not stay reachable under its actual type either.
+        assertTrue(cache.getAll(FooService.class).isEmpty());
+        assertNull(cache.get(FooService.class));
     }
 
     @SuppressWarnings("unchecked")

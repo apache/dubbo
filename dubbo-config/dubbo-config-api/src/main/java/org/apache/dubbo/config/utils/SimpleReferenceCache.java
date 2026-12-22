@@ -252,9 +252,12 @@ public class SimpleReferenceCache implements ReferenceCache {
         if (CollectionUtils.isEmpty(referencesOfKey)) {
             return;
         }
-        List<ReferenceConfigBase<?>> referencesOfType = referenceTypeMap.get(type);
         for (ReferenceConfigBase<?> rc : new ArrayList<>(referencesOfKey)) {
-            if (referencesOfType != null) {
+            // Remove from every type list, not only the supplied type's: if the caller
+            // passes a type that does not match the reference's actual interface type,
+            // the destroyed reference would otherwise stay reachable (and invocable)
+            // through get(Class)/getAll(Class) under its real type.
+            for (List<ReferenceConfigBase<?>> referencesOfType : referenceTypeMap.values()) {
                 referencesOfType.remove(rc);
             }
             // Destroy even if the type list is missing or does not contain rc: the key
