@@ -22,7 +22,6 @@ import org.apache.dubbo.common.logger.ErrorTypeAwareLogger;
 import org.apache.dubbo.common.logger.LoggerFactory;
 import org.apache.dubbo.mcp.JsonSchemaType;
 import org.apache.dubbo.mcp.McpConstant;
-import org.apache.dubbo.mcp.annotations.McpTool;
 import org.apache.dubbo.mcp.annotations.McpToolParam;
 import org.apache.dubbo.mcp.core.McpServiceFilter;
 import org.apache.dubbo.mcp.util.TypeSchemaUtils;
@@ -138,12 +137,10 @@ public class DubboServiceToolRegistry {
     }
 
     private static List<Method> getToolCandidates(Class<?> serviceInterface) {
-        // Keep declared tools first on name collisions. Only opt in inherited methods explicitly marked as tools.
+        // Keep declared tools first on name collisions. Let the filter resolve implementation annotations.
         List<Method> methods = new ArrayList<>(List.of(serviceInterface.getDeclaredMethods()));
         for (Method method : serviceInterface.getMethods()) {
-            if (method.getDeclaringClass() != serviceInterface
-                    && !method.isSynthetic()
-                    && method.isAnnotationPresent(McpTool.class)) {
+            if (method.getDeclaringClass() != serviceInterface && !method.isSynthetic()) {
                 methods.add(method);
             }
         }

@@ -155,11 +155,41 @@ class DubboServiceToolRegistryTest {
     }
 
     @Test
+    void discoversInheritedToolAnnotatedOnlyOnTheImplementation() {
+        when(providerModel.getServiceInstance()).thenReturn(new OrderServiceImpl());
+        Map<String, AsyncToolSpecification> tools = registerTools(OrderService.class);
+
+        assertEquals(Set.of("count_orders", "get_order"), tools.keySet());
+        verify(mcpServer, times(2)).addTool(any());
+        AsyncToolSpecification lookup = tools.get("get_order");
+        assertEquals(List.of("order_id"), lookup.tool().inputSchema().required());
+
+        Map<String, Object> args = Map.of("order_id", "42");
+        lookup.call().apply(null, args).block();
+        verify(genericCaller)
+                .execute(
+                        OrderService.class.getName(),
+                        "lookup",
+                        List.of("order_id"),
+                        new Class<?>[] {String.class},
+                        args,
+                        null,
+                        null);
+    }
+
+    @Test
     void keepsOpenApiFallbackWhenOnlyInheritedToolsArePresent() {
         Map<String, AsyncToolSpecification> tools = registerTools(InheritedOnly.class);
 
         verify(toolConverter).convertToTools(eq(serviceDescriptor), any(), any());
         assertTrue(tools.containsKey("get_order"));
+    }
+
+    @Test
+    void serviceLevelEnablementStillIncludesDeclaredMethods() {
+        Map<String, AsyncToolSpecification> tools = registerTools(OtherOrders.class);
+
+        assertEquals(Set.of("helper", "get_order"), tools.keySet());
     }
 
     @Test
@@ -227,6 +257,44 @@ class DubboServiceToolRegistryTest {
         int count = registry.registerService(providerModel);
         assertEquals(tools.size(), count);
         return tools;
+    }
+
+    interface OrderOperations {
+        String lookup(@McpToolParam(name = "order_id", required = true) String id);
+
+        String helper();
+
+        @McpTool
+        String disabled();
+    }
+
+    interface OrderService extends OrderOperations {
+        @McpTool(name = "count_orders")
+        int count();
+    }
+
+    static class OrderServiceImpl implements OrderService {
+        @Override
+        @McpTool(name = "get_order")
+        public String lookup(String id) {
+            return id;
+        }
+
+        @Override
+        public String helper() {
+            return "helper";
+        }
+
+        @Override
+        @McpTool(enabled = false)
+        public String disabled() {
+            return "disabled";
+        }
+
+        @Override
+        public int count() {
+            return 0;
+        }
     }
 
     interface GenericLookup<T> {
