@@ -17,6 +17,9 @@
 package org.apache.dubbo.common.serialize.hessian2;
 
 import java.io.Serializable;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
 
 /**
  * Byte-compatible stand-in for a Kotlin {@code object} declaration: final class, private
@@ -24,8 +27,8 @@ import java.io.Serializable;
  * {@code kotlin.Metadata} annotation the Kotlin compiler emits. Written in Java so that the module
  * needs no Kotlin compiler; the detection only inspects these bytecode features.
  *
- * <p>Carries one instance field, because a Kotlin {@code object} may hold properties and the
- * deserializer has to read that serialized field data to keep the stream position correct.
+ * <p>Carries a list field because lists are ref-tracked on the wire, which the back-reference
+ * test relies on.
  */
 @kotlin.Metadata
 public final class KotlinStyleObject implements Serializable {
@@ -36,6 +39,8 @@ public final class KotlinStyleObject implements Serializable {
 
     private String state = "initial";
 
+    private final List<String> tags = new ArrayList<>(Arrays.asList("first", "second"));
+
     private KotlinStyleObject() {}
 
     public String getState() {
@@ -44,5 +49,9 @@ public final class KotlinStyleObject implements Serializable {
 
     public void setState(String state) {
         this.state = state;
+    }
+
+    public List<String> getTags() {
+        return tags;
     }
 }

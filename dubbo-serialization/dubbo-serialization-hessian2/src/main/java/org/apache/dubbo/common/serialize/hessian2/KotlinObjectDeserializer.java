@@ -37,6 +37,11 @@ import com.alibaba.com.caucho.hessian.io.AbstractHessianInput;
  * the stream so that the stream position stays correct, then discarded, and the singleton is
  * returned. Discarding any transmitted state is deliberate and matches enum behaviour — the identity
  * guarantee is the property being preserved.
+ *
+ * <p>The singleton is registered before its field data is read. The writer assigns an object
+ * its ref index before its fields. A late registration swaps the two indexes, and a later
+ * back-reference then resolves to the wrong object. {@code EnumDeserializer} can register last
+ * because a string name never takes a ref index.
  */
 public class KotlinObjectDeserializer extends AbstractDeserializer {
 
@@ -55,23 +60,23 @@ public class KotlinObjectDeserializer extends AbstractDeserializer {
 
     @Override
     public Object readMap(AbstractHessianInput in) throws IOException {
+        in.addRef(instance);
         while (!in.isEnd()) {
             // Read and discard: the singleton's state is authoritative, as for an enum constant.
             in.readObject();
             in.readObject();
         }
         in.readMapEnd();
-        in.addRef(instance);
         return instance;
     }
 
     @Override
     public Object readObject(AbstractHessianInput in, Object[] fields) throws IOException {
+        in.addRef(instance);
         String[] fieldNames = (String[]) fields;
         for (int i = 0; i < fieldNames.length; i++) {
             in.readObject();
         }
-        in.addRef(instance);
         return instance;
     }
 }

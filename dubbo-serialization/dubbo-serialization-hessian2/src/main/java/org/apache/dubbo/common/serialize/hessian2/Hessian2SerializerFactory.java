@@ -21,6 +21,7 @@ import org.apache.dubbo.common.utils.DefaultSerializeClassChecker;
 import java.io.InputStream;
 import java.io.Serializable;
 import java.lang.annotation.Annotation;
+import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.Modifier;
 
@@ -103,7 +104,9 @@ public class Hessian2SerializerFactory extends SerializerFactory {
     /**
      * Returns the singleton held by a Kotlin {@code object} declaration, or {@code null} if this is
      * not one. A Kotlin {@code object} compiles to a final class with a private constructor and a
-     * {@code public static final INSTANCE} field of its own type.
+     * {@code public static final INSTANCE} field of its own type. Each feature is verified: a class
+     * that can still be instantiated (for example, one whose companion holds
+     * {@code @JvmField val INSTANCE = ...}) isn't an object declaration.
      *
      * <p>The {@code kotlin.Metadata} annotation is matched by name so that Dubbo needs no
      * dependency on kotlin-stdlib. Requiring it also keeps the behaviour change scoped to Kotlin:
@@ -114,6 +117,9 @@ public class Hessian2SerializerFactory extends SerializerFactory {
             return null;
         }
         try {
+            if (!Modifier.isFinal(cl.getModifiers()) || !cannotBeInstantiated(cl)) {
+                return null;
+            }
             Field instance = cl.getDeclaredField(KOTLIN_OBJECT_INSTANCE_FIELD);
             int modifiers = instance.getModifiers();
             if (!Modifier.isStatic(modifiers) || !Modifier.isFinal(modifiers) || instance.getType() != cl) {
@@ -125,6 +131,20 @@ public class Hessian2SerializerFactory extends SerializerFactory {
         }
     }
 
+    /** A Kotlin {@code object} declares at least one constructor, and all of them are private. */
+    private static boolean cannotBeInstantiated(Class<?> cl) {
+        Constructor<?>[] constructors = cl.getDeclaredConstructors();
+        if (constructors.length == 0) {
+            return false;
+        }
+        for (Constructor<?> constructor : constructors) {
+            if (!Modifier.isPrivate(constructor.getModifiers())) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     private static boolean isKotlinClass(Class<?> cl) {
         try {
             for (Annotation annotation : cl.getAnnotations()) {
@@ -133,8 +153,8 @@ public class Hessian2SerializerFactory extends SerializerFactory {
                     return true;
                 }
             }
-        } catch (RuntimeException e) {
-            // Annotations that cannot be resolved are not Kotlin metadata.
+        } catch (Throwable e) {
+            // getAnnotations can throw when an annotation references a class that isn't on the classpath.
         }
         return false;
     }

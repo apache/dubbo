@@ -28,6 +28,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.Serializable;
 import java.util.Arrays;
+import java.util.List;
 import java.util.function.Consumer;
 
 import com.alibaba.com.caucho.hessian.io.Hessian2Input;
@@ -56,6 +57,24 @@ class KotlinObjectDeserializerTest {
         private static final long serialVersionUID = 1L;
         public static final String INSTANCE = "not-a-self-reference";
         private String value = "v";
+    }
+
+    /** Metadata and a self-typed static INSTANCE, but the constructor is public. */
+    @kotlin.Metadata
+    static final class KotlinStylePublicConstructor implements Serializable {
+        private static final long serialVersionUID = 1L;
+        public static final KotlinStylePublicConstructor INSTANCE = new KotlinStylePublicConstructor();
+        private String value = "v";
+    }
+
+    /** Same, but not final: an object declaration compiles to a final class. */
+    @kotlin.Metadata
+    static class KotlinStyleOpenClass implements Serializable {
+        private static final long serialVersionUID = 1L;
+        public static final KotlinStyleOpenClass INSTANCE = new KotlinStyleOpenClass();
+        private String value = "v";
+
+        private KotlinStyleOpenClass() {}
     }
 
     private byte[] write(Consumer<ObjectOutput> body) throws IOException {
@@ -179,5 +198,45 @@ class KotlinObjectDeserializerTest {
             Assertions.assertInstanceOf(value.getClass(), result);
             Assertions.assertNotSame(value, result, value.getClass().getSimpleName() + " is not an object declaration");
         }
+    }
+
+    /**
+     * A class that can be instantiated isn't a singleton, even with the metadata annotation and
+     * a self-typed INSTANCE. Returning the shared INSTANCE loses the fields of every transmitted
+     * instance.
+     */
+    @Test
+    void testInstantiableKotlinStyleClassesAreNotTreatedAsObjects() throws Exception {
+        for (Object value : Arrays.asList(KotlinStylePublicConstructor.INSTANCE, KotlinStyleOpenClass.INSTANCE)) {
+            Object result = roundTrip(value);
+
+            Assertions.assertInstanceOf(value.getClass(), result);
+            Assertions.assertNotSame(
+                    value,
+                    result,
+                    value.getClass().getSimpleName() + " can be instantiated, so it is not an object declaration");
+        }
+    }
+
+    /** The nested list and the singleton compete for the same ref indexes on the wire. */
+    @Test
+    void testBackReferencesResolveToTheRightObjects() throws Exception {
+        KotlinStyleObject singleton = KotlinStyleObject.INSTANCE;
+        List<Object> payload = Arrays.asList(singleton, singleton, singleton.getTags());
+
+        @SuppressWarnings("unchecked")
+        List<Object> result = (List<Object>) roundTrip(payload);
+
+        Assertions.assertEquals(3, result.size(), "the payload list must round trip");
+        Assertions.assertSame(singleton, result.get(0), "the first occurrence is the singleton itself");
+        Assertions.assertSame(
+                singleton,
+                result.get(1),
+                "a repeated occurrence is a back-reference; it must resolve to the singleton");
+        Assertions.assertNotSame(
+                singleton,
+                result.get(2),
+                "a back-reference to the nested list must resolve to the list, not to the singleton");
+        Assertions.assertEquals(singleton.getTags(), result.get(2));
     }
 }
