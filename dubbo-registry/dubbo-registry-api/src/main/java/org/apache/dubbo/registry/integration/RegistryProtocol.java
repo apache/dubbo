@@ -27,7 +27,6 @@ import org.apache.dubbo.common.threadpool.manager.FrameworkExecutorRepository;
 import org.apache.dubbo.common.timer.HashedWheelTimer;
 import org.apache.dubbo.common.url.component.ServiceConfigURL;
 import org.apache.dubbo.common.utils.CollectionUtils;
-import org.apache.dubbo.common.utils.ConcurrentHashMapUtils;
 import org.apache.dubbo.common.utils.ConcurrentHashSet;
 import org.apache.dubbo.common.utils.NamedThreadFactory;
 import org.apache.dubbo.common.utils.StringUtils;
@@ -285,8 +284,14 @@ public class RegistryProtocol implements Protocol, ScopeModelAware {
         final OverrideListener overrideSubscribeListener = new OverrideListener(overrideSubscribeUrl, originInvoker);
         ConcurrentHashMap<URL, Set<NotifyListener>> overrideListeners =
                 getProviderConfigurationListener(overrideSubscribeUrl).getOverrideListeners();
-        ConcurrentHashMapUtils.computeIfAbsent(overrideListeners, overrideSubscribeUrl, k -> new ConcurrentHashSet<>())
-                .add(overrideSubscribeListener);
+        // Add under the same key lock used to remove an empty set during rollback.
+        overrideListeners.compute(overrideSubscribeUrl, (key, listeners) -> {
+            if (listeners == null) {
+                listeners = new ConcurrentHashSet<>();
+            }
+            listeners.add(overrideSubscribeListener);
+            return listeners;
+        });
 
         providerUrl = getProviderConfigurationListener(providerUrl).overrideUrl(providerUrl);
         String serviceKey = providerUrl.getServiceKey();
@@ -308,6 +313,7 @@ public class RegistryProtocol implements Protocol, ScopeModelAware {
                     "",
                     RpcDiagnostics.fields("scope", "local-protocol", "remoteAccepted", false));
         } catch (RuntimeException | Error error) {
+            serviceListener.rollback(error, previousServiceListener, overrideListeners);
             RegistryDiagnostics.record(
                     registryUrl,
                     providerUrl,
@@ -333,18 +339,7 @@ public class RegistryProtocol implements Protocol, ScopeModelAware {
                 if (acquired.get() != null) {
                     tryCleanup(failure, () -> registry.unregister(registeredProviderUrl));
                 }
-                tryCleanup(failure, () -> {
-                    Set<NotifyListener> listeners = overrideListeners.get(overrideSubscribeUrl);
-                    if (listeners != null) {
-                        listeners.remove(overrideSubscribeListener);
-                    }
-                });
-                tryCleanup(failure, () -> {
-                    serviceConfigurationListeners.compute(
-                            serviceKey,
-                            (key, current) -> current == serviceListener ? previousServiceListener : current);
-                    serviceListener.stopListening();
-                });
+                serviceListener.rollback(failure, previousServiceListener, overrideListeners);
                 tryCleanup(failure, () -> rollbackLocalExport(originInvoker, acquired.get()));
                 throw failure;
             }
@@ -1039,6 +1034,24 @@ public class RegistryProtocol implements Protocol, ScopeModelAware {
                     .convert(Boolean.class, ENABLE_CONFIGURATION_LISTEN, true)) {
                 this.initWith(DynamicConfiguration.getRuleKey(providerUrl) + CONFIGURATORS_SUFFIX);
             }
+        }
+
+        private void rollback(
+                Throwable failure,
+                ServiceConfigurationListener previous,
+                ConcurrentHashMap<URL, Set<NotifyListener>> overrideListeners) {
+            tryCleanup(
+                    failure,
+                    () -> overrideListeners.computeIfPresent(notifyListener.subscribeUrl, (key, listeners) -> {
+                        listeners.remove(notifyListener);
+                        return listeners.isEmpty() ? null : listeners;
+                    }));
+            // A concurrent export may already own this service key.
+            tryCleanup(
+                    failure,
+                    () -> serviceConfigurationListeners.computeIfPresent(
+                            providerUrl.getServiceKey(), (key, current) -> current == this ? previous : current));
+            tryCleanup(failure, this::stopListening);
         }
 
         private void stopListening() {

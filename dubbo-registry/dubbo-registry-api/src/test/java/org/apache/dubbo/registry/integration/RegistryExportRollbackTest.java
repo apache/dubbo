@@ -17,6 +17,8 @@
 package org.apache.dubbo.registry.integration;
 
 import org.apache.dubbo.common.URL;
+import org.apache.dubbo.common.config.configcenter.ConfigurationListener;
+import org.apache.dubbo.common.config.configcenter.DynamicConfiguration;
 import org.apache.dubbo.common.deploy.ApplicationDeployer;
 import org.apache.dubbo.config.ApplicationConfig;
 import org.apache.dubbo.registry.NotifyListener;
@@ -52,6 +54,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 
+import static org.apache.dubbo.registry.Constants.CONFIGURATORS_SUFFIX;
 import static org.apache.dubbo.rpc.cluster.Constants.EXPORT_KEY;
 import static org.awaitility.Awaitility.await;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
@@ -60,6 +63,8 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
@@ -208,6 +213,47 @@ class RegistryExportRollbackTest {
         assertSame(failure, assertThrows(RpcException.class, () -> registry.export(b)));
         assertEquals(0, failure.getSuppressed().length);
         verify(local).unexport();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void localExportFailureRollsBackOnlyItsListeners(boolean existingExport) throws Exception {
+        DynamicConfiguration config = mock(DynamicConfiguration.class);
+        module.modelEnvironment().setDynamicConfiguration(config);
+        Exporter<?> active = existingExport ? registry.export(a) : null;
+
+        // Same service key, different port: force a new local export instead of sharing A's exporter.
+        URL url = ((URL) a.getUrl().getAttribute(EXPORT_KEY)).setPort(20881);
+        Invoker<?> failed = invoker(second, 2182, url);
+        Field field = RegistryProtocol.class.getDeclaredField("serviceConfigurationListeners");
+        field.setAccessible(true);
+        Map<?, ?> listeners = (Map<?, ?>) field.get(registry);
+        Object previous = listeners.get(url.getServiceKey());
+        RpcException failure = new RpcException("local export failed");
+        doThrow(failure).when(protocol).export(any());
+
+        RuntimeException thrown = assertThrows(RuntimeException.class, () -> registry.export(failed));
+        assertSame(failure, thrown.getCause());
+        verify(second, never()).register(any());
+        verify(second, never()).unregister(any());
+        verify(local, never()).unexport();
+
+        String key = DynamicConfiguration.getRuleKey(url) + CONFIGURATORS_SUFFIX;
+        ArgumentCaptor<ConfigurationListener> service = ArgumentCaptor.forClass(ConfigurationListener.class);
+        verify(config, times(existingExport ? 2 : 1)).addListener(eq(key), any(), service.capture());
+        assertSame(previous, listeners.get(url.getServiceKey()));
+        verify(config).removeListener(eq(key), any(), eq(service.getValue()));
+
+        ArgumentCaptor<ConfigurationListener> applicationListener =
+                ArgumentCaptor.forClass(ConfigurationListener.class);
+        verify(config).addListener(eq("export-test" + CONFIGURATORS_SUFFIX), any(), applicationListener.capture());
+        clearInvocations(failed);
+        ((AbstractConfiguratorListener) applicationListener.getValue()).notifyOverrides();
+        verify(failed, never()).getUrl();
+        if (active != null) {
+            active.unexport();
+            verify(local).unexport();
+        }
     }
 
     @Test
