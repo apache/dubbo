@@ -43,6 +43,7 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.BiFunction;
 
+import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.modelcontextprotocol.server.McpAsyncServer;
 import io.modelcontextprotocol.server.McpAsyncServerExchange;
@@ -308,8 +309,8 @@ public class DubboServiceToolRegistry {
                                 mcpProvidedParameters,
                                 group,
                                 version);
-                        String resultJson = (result != null) ? result.toString() : "null";
-                        return Mono.just(new McpSchema.CallToolResult(resultJson, true));
+                        String serializeResult = serialize(result, mcpTool.name());
+                        return Mono.just(new McpSchema.CallToolResult(serializeResult, true));
                     } catch (Exception e) {
                         logger.error(
                                 LoggerCodeConstants.COMMON_UNEXPECTED_EXCEPTION,
@@ -325,6 +326,28 @@ public class DubboServiceToolRegistry {
                 };
 
         return new McpServerFeatures.AsyncToolSpecification(mcpTool, callFunction);
+    }
+
+    private String serialize(Object result, String toolName) {
+        if (result == null) {
+            return "null";
+        }
+
+        if (result instanceof String) {
+            return (String) result;
+        }
+
+        try {
+            return objectMapper.writeValueAsString(result);
+        } catch (JsonProcessingException e) {
+            logger.error(
+                    LoggerCodeConstants.COMMON_UNEXPECTED_EXCEPTION,
+                    "",
+                    "",
+                    "Failed to serialize the result of tool " + toolName,
+                    e);
+            return "Tool execution completed, but the result could not be serialized.";
+        }
     }
 
     private static List<String> getStrings(Method method) {

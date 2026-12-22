@@ -59,6 +59,25 @@ class DateUtilsTest {
         assertEquals(Date.from(Instant.parse(expected)), DateUtils.toDate(OffsetDateTime.parse(timestamp)));
     }
 
+    @ParameterizedTest
+    @CsvSource({"2025-01-09T12:34:56.123Z", "2025-01-09T12:34:56.123000Z", "2025-01-09T12:34:56.123000000Z"})
+    void parsePreservesIsoFractionalSeconds(String timestamp) {
+        assertEquals(Instant.parse(timestamp), DateUtils.parse(timestamp).toInstant());
+    }
+
+    @ParameterizedTest
+    @CsvSource({"2025-01-09T12:34:56Z", "2025-01-10T12:34:56Z"})
+    void parseRoundTripsHeaderDates(String timestamp) {
+        Date date = Date.from(Instant.parse(timestamp));
+        assertEquals(date, DateUtils.parse(DateUtils.formatHeader(date)));
+    }
+
+    @Test
+    void parseStillAcceptsJdkDateStrings() {
+        String input = "Thu Jan 09 12:34:56 GMT 2025";
+        assertEquals(DateUtils.parse(input, DateUtils.JDK_TIME_FORMAT), DateUtils.parse(input));
+    }
+
     @Test
     void parseRejectsInvalidLocalTimestamp() {
         assertThrows(IllegalArgumentException.class, () -> DateUtils.parse("2024-13-15 12:00:00"));

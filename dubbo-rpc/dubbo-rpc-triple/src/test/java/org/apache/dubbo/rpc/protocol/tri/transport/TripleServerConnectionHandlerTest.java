@@ -143,6 +143,52 @@ class TripleServerConnectionHandlerTest {
     }
 
     @Test
+    void testGoAwaySentWhenAddedToActiveChannel() {
+        // The port unification server adds the HTTP/2 handlers after the protocol is detected, when the channel
+        // is already active and channelActive will not be called again.
+        MockTicker ticker = Ticker.newMockTicker();
+        FrameCapture capture = new FrameCapture();
+        EmbeddedChannel channel = EmbeddedChannel.builder().ticker(ticker).build();
+        Assertions.assertTrue(channel.isActive());
+        channel.pipeline()
+                .addLast(
+                        Http2FrameCodecBuilder.forServer().build(),
+                        capture,
+                        new TripleServerConnectionHandler(AGE_MS, GRACE_MS));
+        drainChannelOutbound(channel);
+
+        ticker.advance(AGE_MS + AGE_MS / 10 + 1, TimeUnit.MILLISECONDS);
+        channel.runScheduledPendingTasks();
+        Http2GoAwayFrame goAwayFrame = capture.pollGoAway();
+        Assertions.assertNotNull(goAwayFrame, "advisory GOAWAY frame should be sent after max connection age");
+        Assertions.assertEquals(Integer.MAX_VALUE, goAwayFrame.extraStreamIds());
+        goAwayFrame.release();
+
+        capture.releaseAll();
+        channel.finishAndReleaseAll();
+    }
+
+    @Test
+    void testGoAwaySentOnceWhenAddedDuringRegistration() {
+        // Handlers added while the channel is registered (as here, or in a server's child initializer) see both
+        // handlerAdded and channelActive; the age must still be scheduled once.
+        MockTicker ticker = Ticker.newMockTicker();
+        FrameCapture capture = new FrameCapture();
+        EmbeddedChannel channel = newChannel(new TripleServerConnectionHandler(AGE_MS, GRACE_MS), capture, ticker);
+        drainChannelOutbound(channel);
+
+        ticker.advance(AGE_MS + AGE_MS / 10 + 1, TimeUnit.MILLISECONDS);
+        channel.runScheduledPendingTasks();
+        Http2GoAwayFrame goAwayFrame = capture.pollGoAway();
+        Assertions.assertNotNull(goAwayFrame);
+        goAwayFrame.release();
+        Assertions.assertNull(capture.pollGoAway(), "only one advisory GOAWAY should be sent");
+
+        capture.releaseAll();
+        channel.finishAndReleaseAll();
+    }
+
+    @Test
     void testNoGoAwayWhenDisabledByDefault() {
         MockTicker ticker = Ticker.newMockTicker();
         FrameCapture capture = new FrameCapture();

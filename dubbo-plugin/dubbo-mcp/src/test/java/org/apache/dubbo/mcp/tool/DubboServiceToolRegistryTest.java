@@ -25,15 +25,21 @@ import org.apache.dubbo.rpc.model.ProviderModel;
 import org.apache.dubbo.rpc.model.ServiceDescriptor;
 
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
 import io.modelcontextprotocol.server.McpAsyncServer;
+import io.modelcontextprotocol.server.McpServerFeatures;
 import io.modelcontextprotocol.server.McpServerFeatures.AsyncToolSpecification;
+import io.modelcontextprotocol.spec.McpSchema;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.MockitoAnnotations;
 import reactor.core.publisher.Mono;
@@ -334,6 +340,282 @@ class DubboServiceToolRegistryTest {
     @Test
     void testClearRegistry() {
         assertDoesNotThrow(() -> registry.clearRegistry());
+    }
+
+    @Test
+    void testToolCall_MapResult_ResultIsJsonObject() {
+        Map<String, Object> payload = Map.of("name", "dubbo", "port", 20880);
+        McpServerFeatures.AsyncToolSpecification spec = registerToolWithResult(payload);
+
+        McpSchema.CallToolResult result = invokeTool(spec);
+
+        String text = firstContentText(result);
+        assertTrue(text.contains("\"name\":\"dubbo\""));
+        assertTrue(text.contains("\"port\":20880"));
+    }
+
+    @Test
+    void testToolCall_StringResult_ReturnsRawString() {
+        McpServerFeatures.AsyncToolSpecification spec = registerToolWithResult("hello world");
+
+        McpSchema.CallToolResult result = invokeTool(spec);
+
+        assertEquals("hello world", firstContentText(result));
+    }
+
+    @Test
+    void testToolCall_NullResult_ReturnsNullLiteral() {
+        McpServerFeatures.AsyncToolSpecification spec = registerToolWithResult(null);
+
+        McpSchema.CallToolResult result = invokeTool(spec);
+
+        assertEquals("null", firstContentText(result));
+    }
+
+    @Test
+    void testToolCall_ListResult_ResultIsJsonArray() {
+        McpServerFeatures.AsyncToolSpecification spec = registerToolWithResult(List.of("a", "b"));
+
+        McpSchema.CallToolResult result = invokeTool(spec);
+
+        assertEquals("[\"a\",\"b\"]", firstContentText(result));
+    }
+
+    @Test
+    void testToolCall_PojoResult_ResultIsJsonObject() {
+        ResultBean bean = new ResultBean();
+        bean.name = "echo";
+        bean.age = 18;
+        McpServerFeatures.AsyncToolSpecification spec = registerToolWithResult(bean);
+
+        McpSchema.CallToolResult result = invokeTool(spec);
+
+        String text = firstContentText(result);
+        assertTrue(text.contains("\"name\":\"echo\""));
+        assertTrue(text.contains("\"age\":18"));
+    }
+
+    @Test
+    void testToolCall_CyclicResult_ReturnsSerializationFailureText() {
+        SelfRef cyclic = new SelfRef();
+        McpServerFeatures.AsyncToolSpecification spec = registerToolWithResult(cyclic);
+
+        McpSchema.CallToolResult result = invokeTool(spec);
+
+        assertEquals("Tool execution completed, but the result could not be serialized.", firstContentText(result));
+        verify(genericCaller, times(1)).execute(any(), any(), any(), any(), any(), any(), any());
+    }
+
+    @Test
+    void testToolCall_ArrayWithCyclicElement_ReturnsSerializationFailureText() {
+        SelfRef cyclic = new SelfRef();
+        McpServerFeatures.AsyncToolSpecification spec = registerToolWithResult(new Object[] {cyclic});
+
+        McpSchema.CallToolResult result = invokeTool(spec);
+
+        assertEquals("Tool execution completed, but the result could not be serialized.", firstContentText(result));
+        verify(genericCaller, times(1)).execute(any(), any(), any(), any(), any(), any(), any());
+    }
+
+    @Test
+    void testToolCall_Exception_FailureContentContainsMessage() {
+        setupValidProviderModel();
+        when(mcpServiceFilter.shouldExposeMethodAsMcpTool(any(), any())).thenReturn(true);
+        when(mcpServiceFilter.getMcpToolConfig(any(), any())).thenReturn(createMockToolConfig());
+        when(mcpServer.addTool(any())).thenReturn(Mono.empty());
+        when(genericCaller.execute(any(), any(), any(), any(), any(), any(), any()))
+                .thenThrow(new RuntimeException("boom"));
+
+        registry.registerService(providerModel);
+        McpServerFeatures.AsyncToolSpecification spec = captureRegisteredToolSpec("testTool");
+
+        McpSchema.CallToolResult result = invokeTool(spec);
+
+        String text = firstContentText(result);
+        assertTrue(text.contains("Tool execution failed"));
+        assertTrue(text.contains("boom"));
+    }
+
+    @Test
+    void testToolCall_IntegerScalar_ReturnsJsonNumber() {
+        McpServerFeatures.AsyncToolSpecification spec = registerToolWithResult(42);
+
+        McpSchema.CallToolResult result = invokeTool(spec);
+
+        assertEquals("42", firstContentText(result));
+    }
+
+    @Test
+    void testToolCall_BooleanScalar_ReturnsJsonBoolean() {
+        McpServerFeatures.AsyncToolSpecification spec = registerToolWithResult(Boolean.TRUE);
+
+        McpSchema.CallToolResult result = invokeTool(spec);
+
+        assertEquals("true", firstContentText(result));
+    }
+
+    @Test
+    void testToolCall_DoubleScalar_ReturnsJsonNumber() {
+        McpServerFeatures.AsyncToolSpecification spec = registerToolWithResult(3.14);
+
+        McpSchema.CallToolResult result = invokeTool(spec);
+
+        assertEquals("3.14", firstContentText(result));
+    }
+
+    @Test
+    void testToolCall_StringArray_BecomesJsonArray() {
+        McpServerFeatures.AsyncToolSpecification spec = registerToolWithResult(new String[] {"a", "b"});
+
+        McpSchema.CallToolResult result = invokeTool(spec);
+
+        assertEquals("[\"a\",\"b\"]", firstContentText(result));
+    }
+
+    @Test
+    void testToolCall_IntArray_BecomesJsonArray() {
+        McpServerFeatures.AsyncToolSpecification spec = registerToolWithResult(new int[] {1, 2});
+
+        McpSchema.CallToolResult result = invokeTool(spec);
+
+        assertEquals("[1,2]", firstContentText(result));
+    }
+
+    @Test
+    void testToolCall_SetResult_BecomesJsonArray() {
+        Set<String> set = new HashSet<>(List.of("x", "y"));
+        McpServerFeatures.AsyncToolSpecification spec = registerToolWithResult(set);
+
+        McpSchema.CallToolResult result = invokeTool(spec);
+
+        String text = firstContentText(result);
+        assertTrue(text.contains("\"x\""));
+        assertTrue(text.contains("\"y\""));
+    }
+
+    @Test
+    void testToolCall_EmptyList_ReturnsEmptyArray() {
+        McpServerFeatures.AsyncToolSpecification spec = registerToolWithResult(Collections.emptyList());
+
+        McpSchema.CallToolResult result = invokeTool(spec);
+
+        assertEquals("[]", firstContentText(result));
+    }
+
+    @Test
+    void testToolCall_EmptyMap_ReturnsEmptyObject() {
+        McpServerFeatures.AsyncToolSpecification spec = registerToolWithResult(Collections.emptyMap());
+
+        McpSchema.CallToolResult result = invokeTool(spec);
+
+        assertEquals("{}", firstContentText(result));
+    }
+
+    @Test
+    void testToolCall_NestedPojo_SerializedAsNestedJson() {
+        InnerBean inner = new InnerBean();
+        inner.code = "c1";
+        OuterBean outer = new OuterBean();
+        outer.name = "root";
+        outer.child = inner;
+        McpServerFeatures.AsyncToolSpecification spec = registerToolWithResult(outer);
+
+        McpSchema.CallToolResult result = invokeTool(spec);
+
+        String text = firstContentText(result);
+        assertTrue(text.contains("\"name\":\"root\""));
+        assertTrue(text.contains("\"code\":\"c1\""));
+    }
+
+    @Test
+    void testToolCall_PojoWithArrayField_SerializesNestedArray() {
+        ArrayBean bean = new ArrayBean();
+        bean.name = "order";
+        bean.tags = new String[] {"a", "b"};
+        McpServerFeatures.AsyncToolSpecification spec = registerToolWithResult(bean);
+
+        McpSchema.CallToolResult result = invokeTool(spec);
+
+        String text = firstContentText(result);
+        assertTrue(text.contains("\"name\":\"order\""));
+        assertTrue(text.contains("\"tags\":[\"a\",\"b\"]"));
+    }
+
+    @Test
+    void testToolCall_NestedMapList_SerializedDeeply() {
+        Map<String, Object> payload = Map.of("tags", List.of(Map.of("k", "v")));
+        McpServerFeatures.AsyncToolSpecification spec = registerToolWithResult(payload);
+
+        McpSchema.CallToolResult result = invokeTool(spec);
+
+        String text = firstContentText(result);
+        assertTrue(text.contains("\"tags\""));
+        assertTrue(text.contains("\"k\":\"v\""));
+    }
+
+    @Test
+    void testToolCall_ListWithNullElement_PreservesNull() {
+        McpServerFeatures.AsyncToolSpecification spec = registerToolWithResult(Arrays.asList("a", null));
+
+        McpSchema.CallToolResult result = invokeTool(spec);
+
+        assertEquals("[\"a\",null]", firstContentText(result));
+    }
+
+    private McpServerFeatures.AsyncToolSpecification registerToolWithResult(Object result) {
+        setupValidProviderModel();
+        when(mcpServiceFilter.shouldExposeMethodAsMcpTool(any(), any())).thenReturn(true);
+        when(mcpServiceFilter.getMcpToolConfig(any(), any())).thenReturn(createMockToolConfig());
+        when(mcpServer.addTool(any())).thenReturn(Mono.empty());
+        when(genericCaller.execute(any(), any(), any(), any(), any(), any(), any()))
+                .thenReturn(result);
+
+        registry.registerService(providerModel);
+        return captureRegisteredToolSpec("testTool");
+    }
+
+    private McpServerFeatures.AsyncToolSpecification captureRegisteredToolSpec(String toolName) {
+        ArgumentCaptor<McpServerFeatures.AsyncToolSpecification> captor =
+                ArgumentCaptor.forClass(McpServerFeatures.AsyncToolSpecification.class);
+        verify(mcpServer, atLeastOnce()).addTool(captor.capture());
+        return captor.getAllValues().stream()
+                .filter(spec -> toolName.equals(spec.tool().name()))
+                .findFirst()
+                .orElseThrow(() -> new IllegalStateException("Tool not registered: " + toolName));
+    }
+
+    private McpSchema.CallToolResult invokeTool(McpServerFeatures.AsyncToolSpecification spec) {
+        return spec.callHandler()
+                .apply(null, new McpSchema.CallToolRequest("testTool", Map.of("param", "v"), null))
+                .block();
+    }
+
+    private String firstContentText(McpSchema.CallToolResult result) {
+        return ((McpSchema.TextContent) result.content().get(0)).text();
+    }
+
+    public static class ResultBean {
+        public String name;
+        public int age;
+    }
+
+    public static class InnerBean {
+        public String code;
+    }
+
+    public static class OuterBean {
+        public String name;
+        public InnerBean child;
+    }
+
+    public static class ArrayBean {
+        public String name;
+        public String[] tags;
+    }
+
+    public static class SelfRef {
+        public String name = "self";
+        public SelfRef self = this;
     }
 
     private void setupValidProviderModel() {

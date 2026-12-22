@@ -212,48 +212,70 @@ public class ServiceConfig<T> extends ServiceConfigBase<T> {
 
     @Override
     public synchronized void unexport() {
-        if (!exported) {
+        if (!exported && exporters.isEmpty()) {
             return;
         }
         if (unexported) {
             return;
         }
-        if (!exporters.isEmpty()) {
-            for (List<Exporter<?>> es : exporters.values()) {
-                for (Exporter<?> exporter : es) {
-                    try {
-                        exporter.unregister();
-                    } catch (Throwable t) {
-                        logger.warn(
-                                CONFIG_UNEXPORT_ERROR,
-                                "",
-                                "",
-                                "Unexpected error occurred when unexport " + exporter,
-                                t);
-                    }
-                }
-            }
-            waitForIdle();
-            for (List<Exporter<?>> es : exporters.values()) {
-                for (Exporter<?> exporter : es) {
-                    try {
-                        exporter.unexport();
-                    } catch (Throwable t) {
-                        logger.warn(
-                                CONFIG_UNEXPORT_ERROR,
-                                "",
-                                "",
-                                "Unexpected error occurred when unexport " + exporter,
-                                t);
-                    }
-                }
-            }
-            exporters.clear();
-        }
+        cleanupExporters();
         unexported = true;
         onUnExported();
-        ModuleServiceRepository repository = getScopeModel().getServiceRepository();
-        repository.unregisterProvider(providerModel);
+        unregisterProvider();
+    }
+
+    /**
+     * Roll back a partially completed export: unregister and unexport every
+     * exporter created before the failure, so that no live exporter is left
+     * behind for a service that was never marked as exported. Uses the same
+     * cleanup as {@link #unexport()} (including waiting for in-flight
+     * requests to drain, since an exporter that already registered may
+     * already be receiving traffic); each step is guarded individually, so
+     * one exporter failing to unregister/unexport does not stop the
+     * remaining exporters from being rolled back, and the exporter/url
+     * state is always cleared so export() can be retried.
+     */
+    private void rollbackExporters() {
+        cleanupExporters();
+        urls.clear();
+        unregisterProvider();
+    }
+
+    private void cleanupExporters() {
+        if (exporters.isEmpty()) {
+            return;
+        }
+        for (List<Exporter<?>> es : exporters.values()) {
+            for (Exporter<?> exporter : es) {
+                try {
+                    exporter.unregister();
+                } catch (Throwable t) {
+                    logger.warn(
+                            CONFIG_UNEXPORT_ERROR, "", "", "Unexpected error occurred when unexport " + exporter, t);
+                }
+            }
+        }
+        if (providerModel != null) {
+            waitForIdle();
+        }
+        for (List<Exporter<?>> es : exporters.values()) {
+            for (Exporter<?> exporter : es) {
+                try {
+                    exporter.unexport();
+                } catch (Throwable t) {
+                    logger.warn(
+                            CONFIG_UNEXPORT_ERROR, "", "", "Unexpected error occurred when unexport " + exporter, t);
+                }
+            }
+        }
+        exporters.clear();
+    }
+
+    private void unregisterProvider() {
+        if (providerModel != null) {
+            ModuleServiceRepository repository = getScopeModel().getServiceRepository();
+            repository.unregisterProvider(providerModel);
+        }
     }
 
     private void waitForIdle() {
@@ -574,7 +596,16 @@ public class ServiceConfig<T> extends ServiceConfigBase<T> {
         if (StringUtils.isEmpty(path)) {
             path = interfaceName;
         }
-        doExportUrls(registerType);
+        try {
+            doExportUrls(registerType);
+        } catch (RuntimeException | Error e) {
+            // Exporting one protocol/registry may already have succeeded before
+            // a later one failed. Roll those exporters back instead of leaving
+            // them live for a service that is not marked as exported (and whose
+            // unexport() would therefore not clean them up).
+            rollbackExporters();
+            throw e;
+        }
         exported();
     }
 

@@ -137,7 +137,7 @@ public class AffinityStateRouter<T> extends AbstractStateRouter<T> {
             BitList<Invoker<T>> result = invokers.clone();
             result.removeIf(invoker -> !matchInvoker(invoker.getUrl(), url));
 
-            if (result.size() / (double) invokers.size() >= ratio / (double) 100) {
+            if (!result.isEmpty() && result.size() / (double) invokers.size() >= ratio / (double) 100) {
                 if (needToPrintMessage) {
                     messageHolder.set("Match return.");
                 }

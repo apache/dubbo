@@ -24,6 +24,7 @@ import org.apache.dubbo.common.utils.CollectionUtils;
 import org.apache.dubbo.common.utils.IOUtils;
 import org.apache.dubbo.common.utils.StringUtils;
 import org.apache.dubbo.mcp.McpConstant;
+import org.apache.dubbo.remoting.http12.HttpHeaderNames;
 import org.apache.dubbo.remoting.http12.HttpMethods;
 import org.apache.dubbo.remoting.http12.HttpRequest;
 import org.apache.dubbo.remoting.http12.HttpResponse;
@@ -329,7 +330,7 @@ public class DubboMcpStreamableTransportProvider implements McpStreamableServerT
                 try {
                     McpSchema.InitializeResult initResult = init.initResult().block();
 
-                    response.setHeader("Content-Type", MediaType.APPLICATION_JSON.getName());
+                    response.setHeader(HttpHeaderNames.CONTENT_TYPE.getName(), MediaType.APPLICATION_JSON.getName());
                     response.setHeader(SESSION_ID_HEADER, session.getId());
                     response.setStatus(HttpStatus.OK.getCode());
 
@@ -421,10 +422,9 @@ public class DubboMcpStreamableTransportProvider implements McpStreamableServerT
                 }
             } else if (message instanceof McpSchema.JSONRPCRequest) {
                 // For streaming responses, we need to return SSE
-                response.setHeader("Content-Type", MediaType.TEXT_EVENT_STREAM.getName());
-                response.setHeader("Cache-Control", "no-cache");
-                response.setHeader("Connection", "keep-alive");
-                response.setHeader("Access-Control-Allow-Origin", "*");
+                response.setHeader(HttpHeaderNames.CONTENT_TYPE.getName(), MediaType.TEXT_EVENT_STREAM.getName());
+                response.setHeader(HttpHeaderNames.CACHE_CONTROL.getName(), "no-cache");
+                response.setHeader("access-control-allow-origin", "*");
 
                 // Handle request stream
                 DubboMcpSessionTransport sessionTransport =
