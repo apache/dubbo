@@ -21,6 +21,7 @@ import org.apache.dubbo.remoting.http12.HttpRequest;
 import org.apache.dubbo.remoting.http12.HttpResponse;
 import org.apache.dubbo.remoting.http12.message.DefaultHttpResponse;
 import org.apache.dubbo.remoting.http12.message.ServerSentEvent;
+import org.apache.dubbo.rpc.CancellationContext;
 import org.apache.dubbo.rpc.RpcContext;
 
 import java.io.ByteArrayInputStream;
@@ -88,6 +89,34 @@ class DubboMcpHttp2ResponseTest {
     @Test
     void liveGetReceivesServerNotificationsWithoutAPendingPost() throws Exception {
         String id = initialize().header(DubboMcpStreamableTransportProvider.SESSION_ID_HEADER);
+        CancellationContext get = listen(id, observer);
+        assertListChanged();
+        server.closeGracefully().block(Duration.ofSeconds(5));
+        verify(observer).onCompleted();
+        get.cancel(null);
+        verify(observer).onCompleted();
+    }
+
+    @Test
+    void cancellingAnOlderGetDoesNotDetachItsReplacement(@Mock StreamObserver<ServerSentEvent<byte[]>> previous)
+            throws Exception {
+        String id = initialize().header(DubboMcpStreamableTransportProvider.SESSION_ID_HEADER);
+        CancellationContext old = listen(id, previous);
+        CancellationContext current = listen(id, observer);
+
+        old.cancel(null);
+        verify(previous).onCompleted();
+        assertListChanged();
+
+        current.cancel(null);
+        verify(observer).onCompleted();
+        server.closeGracefully().block(Duration.ofSeconds(5));
+        verify(observer).onCompleted();
+    }
+
+    private CancellationContext listen(String id, StreamObserver<ServerSentEvent<byte[]>> listener) {
+        CancellationContext cancellation = new CancellationContext();
+        RpcContext.restoreCancellationContext(cancellation);
         HttpRequest get = mock(HttpRequest.class);
         when(get.method()).thenReturn("GET");
         when(get.accept()).thenReturn("text/event-stream");
@@ -95,10 +124,15 @@ class DubboMcpHttp2ResponseTest {
         RpcContext.getServiceContext().setRequest(get);
         RpcContext.getServiceContext().setResponse(new DefaultHttpResponse());
         try {
-            transport.handleRequest(observer);
+            transport.handleRequest(listener);
+            return cancellation;
         } finally {
             RpcContext.removeServiceContext();
+            RpcContext.removeCancellationContext();
         }
+    }
+
+    private void assertListChanged() throws Exception {
         server.notifyToolsListChanged().block(Duration.ofSeconds(5));
         verify(observer, atLeastOnce()).onNext(event.capture());
         var messages =
@@ -108,8 +142,6 @@ class DubboMcpHttp2ResponseTest {
         assertEquals(
                 "notifications/tools/list_changed", notification.path("method").asText());
         assertFalse(notification.has("id"));
-        server.closeGracefully().block(Duration.ofSeconds(5));
-        verify(observer).onCompleted();
     }
 
     @Test

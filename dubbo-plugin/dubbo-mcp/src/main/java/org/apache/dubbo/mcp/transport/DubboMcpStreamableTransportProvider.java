@@ -39,6 +39,7 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -281,6 +282,8 @@ public class DubboMcpStreamableTransportProvider implements McpStreamableServerT
                 // Flush the SSE headers without inventing a JSON-RPC notification.
                 responseObserver.onNext(
                         ServerSentEvent.<byte[]>builder().comment("connected").build());
+                // A late cancellation must only close the GET that registered this listener.
+                RpcContext.getCancellationContext().addListener(context -> stream.close());
             } catch (RuntimeException e) {
                 stream.close();
                 throw e;
@@ -539,6 +542,8 @@ public class DubboMcpStreamableTransportProvider implements McpStreamableServerT
 
         private final ObjectMapper JSON;
 
+        private final AtomicBoolean closed = new AtomicBoolean();
+
         private final StreamObserver<ServerSentEvent<byte[]>> responseObserver;
 
         public DubboMcpSessionTransport(
@@ -549,7 +554,8 @@ public class DubboMcpStreamableTransportProvider implements McpStreamableServerT
 
         @Override
         public void close() {
-            if (responseObserver != null) {
+            // Session shutdown and request cancellation can both close the same GET.
+            if (responseObserver != null && closed.compareAndSet(false, true)) {
                 responseObserver.onCompleted();
             }
         }
