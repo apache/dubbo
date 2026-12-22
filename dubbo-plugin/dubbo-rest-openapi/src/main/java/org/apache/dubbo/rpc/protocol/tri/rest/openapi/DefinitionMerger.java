@@ -195,7 +195,7 @@ final class DefinitionMerger {
                 if (SECURITY_TYPE == null) {
                     SECURITY_TYPE = OpenAPI.class.getDeclaredField("security").getGenericType();
                 }
-                target.setSecurity(JsonUtils.toJavaObject(securityScheme, SECURITY_TYPE));
+                target.setSecurity(JsonUtils.toJavaObject(security, SECURITY_TYPE));
             } catch (NoSuchFieldException ignored) {
             }
         }
