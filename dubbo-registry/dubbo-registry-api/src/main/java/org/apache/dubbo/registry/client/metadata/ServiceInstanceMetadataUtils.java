@@ -285,7 +285,9 @@ public class ServiceInstanceMetadataUtils {
             if (firstCheckException == null) {
                 return e;
             }
-            firstCheckException.addSuppressed(e);
+            if (firstCheckException != e) {
+                firstCheckException.addSuppressed(e);
+            }
         }
         return firstCheckException;
     }

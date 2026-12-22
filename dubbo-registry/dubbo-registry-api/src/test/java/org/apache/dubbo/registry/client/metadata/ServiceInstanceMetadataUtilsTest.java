@@ -233,6 +233,46 @@ class ServiceInstanceMetadataUtilsTest {
     }
 
     @Test
+    void testRegisterContinuesAfterSameExceptionIsThrownTwice() {
+        assertSharedFailureDoesNotStopIteration(
+                () -> ServiceInstanceMetadataUtils.registerMetadataAndInstance(applicationModel));
+    }
+
+    @Test
+    void testRefreshContinuesAfterSameExceptionIsThrownTwice() {
+        assertSharedFailureDoesNotStopIteration(
+                () -> ServiceInstanceMetadataUtils.refreshMetadataAndInstance(applicationModel));
+    }
+
+    private void assertSharedFailureDoesNotStopIteration(Runnable operation) {
+        RuntimeException sharedFailure = new RuntimeException("shared registry failure");
+        AtomicInteger calls = new AtomicInteger();
+        for (int i = 0; i < 3; i++) {
+            URL url = URL.valueOf("service-discovery-registry://127.0.0.1:" + (18848 + i)
+                            + "/RegistryService?registry=nacos&check=true")
+                    .setScopeModel(applicationModel);
+            ServiceDiscovery discovery = new StubServiceDiscovery(applicationModel, url) {
+                @Override
+                public void register() {
+                    if (calls.incrementAndGet() <= 2) {
+                        throw sharedFailure;
+                    }
+                }
+
+                @Override
+                public void update() {
+                    register();
+                }
+            };
+            registryManager.putRegistry("registry-" + i, new ServiceDiscoveryRegistry(url, discovery, mapping) {});
+        }
+
+        assertSame(sharedFailure, assertThrows(RuntimeException.class, operation::run));
+        assertEquals(3, calls.get());
+        assertEquals(0, sharedFailure.getSuppressed().length);
+    }
+
+    @Test
     void testMultipleCheckedRegistryFailuresAddSuppressed() {
         RuntimeException firstFailure = new RuntimeException("first checked failure");
         RuntimeException secondFailure = new RuntimeException("second checked failure");
