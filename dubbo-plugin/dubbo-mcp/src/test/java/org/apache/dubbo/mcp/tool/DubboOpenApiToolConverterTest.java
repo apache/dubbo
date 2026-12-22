@@ -140,6 +140,23 @@ class DubboOpenApiToolConverterTest {
     }
 
     @Test
+    void testGetOperationByToolName_WithCustomToolName() {
+        when(serviceDescriptor.getInterfaceName()).thenReturn("TestService");
+
+        OpenAPI openAPI = createMockOpenAPI();
+        when(openApiService.getOpenAPI(any(OpenAPIRequest.class))).thenReturn(openAPI);
+
+        McpServiceFilter.McpToolConfig toolConfig = new McpServiceFilter.McpToolConfig();
+        toolConfig.setToolName("customTool");
+
+        converter.convertToTools(serviceDescriptor, serviceUrl, toolConfig);
+
+        Operation operation = converter.getOperationByToolName("customTool");
+        assertNotNull(operation);
+        assertEquals("testOperation", operation.getOperationId());
+    }
+
+    @Test
     void testGetOperationByToolName_WithNonExistentTool() {
         Operation operation = converter.getOperationByToolName("nonExistent");
         assertNull(operation);
