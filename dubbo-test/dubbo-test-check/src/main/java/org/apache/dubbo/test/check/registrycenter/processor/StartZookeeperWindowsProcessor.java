@@ -29,6 +29,7 @@ import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
@@ -100,15 +101,11 @@ public class StartZookeeperWindowsProcessor extends ZookeeperWindowsProcessor {
     void awaitZookeeperReady(int clientPort, Future<?> future, long timeoutMillis) throws DubboTestException {
         long deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMillis);
         while (System.nanoTime() < deadlineNanos) {
-            if (this.isPortReady(clientPort)) {
-                return;
-            }
             if (future.isDone()) {
                 try {
                     future.get();
-                } catch (ExecutionException e) {
-                    throw new DubboTestException(
-                            String.format("Failed to start zookeeper-%d", clientPort), e.getCause());
+                } catch (ExecutionException | CancellationException e) {
+                    throw new DubboTestException(String.format("Failed to start zookeeper-%d", clientPort), e);
                 } catch (InterruptedException e) {
                     Thread.currentThread().interrupt();
                     throw new DubboTestException(
@@ -116,6 +113,10 @@ public class StartZookeeperWindowsProcessor extends ZookeeperWindowsProcessor {
                 }
                 throw new DubboTestException(
                         String.format("Failed to start zookeeper-%d, process exited unexpectedly", clientPort));
+            }
+
+            if (this.isPortReady(clientPort)) {
+                return;
             }
             try {
                 TimeUnit.MILLISECONDS.sleep(POLL_INTERVAL_MILLIS);

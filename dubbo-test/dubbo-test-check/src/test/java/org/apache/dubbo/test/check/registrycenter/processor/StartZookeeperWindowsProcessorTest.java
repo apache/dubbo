@@ -105,6 +105,21 @@ class StartZookeeperWindowsProcessorTest {
         assertTrue(ex.getMessage().contains("Timed out"));
     }
 
+    @Test
+    void testAwaitZookeeperReadyFailsWhenPortIsListeningButProcessFails() throws IOException {
+        try (ServerSocket serverSocket = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))) {
+            int port = serverSocket.getLocalPort();
+
+            CompletableFuture<Integer> failedFuture = new CompletableFuture<>();
+            failedFuture.completeExceptionally(new IOException("zkServer.cmd failed"));
+
+            DubboTestException ex = assertThrows(
+                    DubboTestException.class, () -> processor.awaitZookeeperReady(port, failedFuture, 5000));
+
+            assertTrue(ex.getMessage().contains("Failed to start zookeeper-"));
+        }
+    }
+
     private int findUnusedPort() throws IOException {
         try (ServerSocket socket = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))) {
             return socket.getLocalPort();
