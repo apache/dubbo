@@ -72,7 +72,7 @@ public class NacosConfigServiceWrapper {
     /**
      * see {@link com.alibaba.nacos.client.config.utils.ParamUtils#isValid(java.lang.String)}
      */
-    private String handleInnerSymbol(String data) {
+    static String handleInnerSymbol(String data) {
         if (data == null) {
             return null;
         }

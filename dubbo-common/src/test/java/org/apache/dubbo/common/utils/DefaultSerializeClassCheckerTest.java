@@ -20,8 +20,12 @@ import org.apache.dubbo.common.constants.CommonConstants;
 import org.apache.dubbo.rpc.model.FrameworkModel;
 
 import java.net.Socket;
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.LinkedList;
+import java.util.List;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
+import java.util.function.Consumer;
 
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
@@ -38,6 +42,32 @@ class DefaultSerializeClassCheckerTest {
     @AfterEach
     void tearDown() {
         FrameworkModel.destroyAll();
+    }
+
+    @Test
+    void observersSeeApprovedTypesWithoutChangingValidation() throws ClassNotFoundException {
+        FrameworkModel frameworkModel = FrameworkModel.defaultModel();
+        SerializeSecurityManager manager = frameworkModel.getBeanFactory().getBean(SerializeSecurityManager.class);
+        manager.setCheckStatus(SerializeCheckStatus.WARN);
+        manager.addToDisAllowed(Socket.class.getName());
+        List<Class<?>> observed = new ArrayList<>();
+        Consumer<Class<?>> observer = observed::add;
+        manager.addResolvedClassObserver(observer);
+        manager.addResolvedClassObserver(type -> {
+            throw new IllegalStateException("Test observer failure");
+        });
+        DefaultSerializeClassChecker checker = DefaultSerializeClassChecker.getInstance();
+        ClassLoader classLoader = getClass().getClassLoader();
+
+        Assertions.assertSame(String.class, checker.loadClass(classLoader, String.class.getName()));
+        Assertions.assertSame(int.class, checker.loadClass(classLoader, int.class.getName()));
+        Assertions.assertThrows(
+                IllegalArgumentException.class, () -> checker.loadClass(classLoader, Socket.class.getName()));
+        Assertions.assertEquals(Collections.singletonList(String.class), observed);
+
+        manager.removeResolvedClassObserver(observer);
+        Assertions.assertSame(Integer.class, checker.loadClass(classLoader, Integer.class.getName()));
+        Assertions.assertEquals(Collections.singletonList(String.class), observed);
     }
 
     @Test

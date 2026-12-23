@@ -1,0 +1,393 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements. See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership. The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License. You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied. See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+Incremental Dubbo grpcgen LRS CDS experiment; agent route only, disabled by default.
+Base: 190ae921b848ec010b8be4457533837ed8fce258 plus grpcgen-1.31.1-outlier.patch.
+Required Outlier patch SHA256: c7a11073b730c88b2b59d52e8baa384d326dfaee9dbb02cd337fa13871bdca0b.
+Scope: only cds.go LRS additions and new cds_lrs_test.go; no Outlier/LDS/agent/xds changes.
+The shared DUBBO_GRPC_LRS bool/false registration metadata matches agent and Istiod.
+Deployment requires the experimental agent proxy and Istiod LRS receiver with the same gate;
+this does not imply upstream Istio LRS support or configure direct-Istiod credentials.
+
+diff --git a/pilot/pkg/networking/grpcgen/cds.go b/pilot/pkg/networking/grpcgen/cds.go
+index ca512e2..097aba2 100644
+--- a/pilot/pkg/networking/grpcgen/cds.go
++++ b/pilot/pkg/networking/grpcgen/cds.go
+@@ -35,9 +35,16 @@ import (
+ 	"istio.io/istio/pilot/pkg/util/protoconv"
+ 	"istio.io/istio/pkg/config"
+ 	"istio.io/istio/pkg/config/host"
++	"istio.io/istio/pkg/env"
+ 	"istio.io/istio/pkg/util/sets"
+ )
+ 
++// Keep name, type, default and description identical to the agent and Istiod LRS
++// registrations: pkg/env permits duplicates but warns on conflicting metadata.
++// Read on each CDS rebuild so disabling the experiment withdraws lrs_server.
++var dubboGRPCLRS = env.Register("DUBBO_GRPC_LRS", false,
++	"Experimentally proxy Envoy v3 load reporting through the agent to its authenticated Istiod connection.")
++
+ // BuildClusters handles a gRPC CDS request, used with the 'ApiListener' style of requests.
+ // The main difference is that the request includes Resources to filter.
+ func (g *GrpcConfigGenerator) BuildClusters(node *model.Proxy, push *model.PushContext, names []string) model.Resources {
+@@ -173,7 +180,7 @@ func (b *clusterBuilder) build() ([]*cluster.Cluster, error) {
+ 
+ // edsCluster creates a simple cluster to read endpoints from ads/eds.
+ func (b *clusterBuilder) edsCluster(name string) *cluster.Cluster {
+-	return &cluster.Cluster{
++	c := &cluster.Cluster{
+ 		Name:                 name,
+ 		AltStatName:          util.DelimitedStatsPrefix(name),
+ 		ClusterDiscoveryType: &cluster.Cluster_Type{Type: cluster.Cluster_EDS},
+@@ -186,6 +193,19 @@ func (b *clusterBuilder) edsCluster(name string) *cluster.Cluster {
+ 			},
+ 		},
+ 	}
++	if dubboGRPCLRS.Get() {
++		// SELF reuses the CDS origin (the agent bootstrap server); it does not
++		// configure direct-Istiod credentials. Both agent and Istiod must opt in.
++		// SDK stats use Name as cluster_name and EdsClusterConfig.ServiceName as
++		// cluster_service_name, including the subset and port, not AltStatName.
++		c.LrsServer = &core.ConfigSource{
++			ResourceApiVersion: core.ApiVersion_V3,
++			ConfigSourceSpecifier: &core.ConfigSource_Self{
++				Self: &core.SelfConfigSource{TransportApiVersion: core.ApiVersion_V3},
++			},
++		}
++	}
++	return c
+ }
+ 
+ // applyDestinationRule mutates the default cluster to reflect traffic policies, and returns a set of additional
+diff --git a/pilot/pkg/networking/grpcgen/cds_lrs_test.go b/pilot/pkg/networking/grpcgen/cds_lrs_test.go
+new file mode 100644
+index 0000000..65b60b3
+--- /dev/null
++++ b/pilot/pkg/networking/grpcgen/cds_lrs_test.go
+@@ -0,0 +1,312 @@
++// Copyright Istio Authors
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//     http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++package grpcgen
++
++import (
++	"os"
++	"reflect"
++	"testing"
++
++	cluster "github.com/envoyproxy/go-control-plane/envoy/config/cluster/v3"
++	core "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
++	"google.golang.org/protobuf/encoding/protojson"
++	"google.golang.org/protobuf/proto"
++
++	networking "istio.io/api/networking/v1alpha3"
++	"istio.io/istio/pilot/pkg/model"
++	corexds "istio.io/istio/pilot/pkg/networking/core"
++	"istio.io/istio/pilot/pkg/networking/util"
++	v3 "istio.io/istio/pilot/pkg/xds/v3"
++	"istio.io/istio/pkg/config"
++	"istio.io/istio/pkg/config/host"
++	"istio.io/istio/pkg/config/protocol"
++	"istio.io/istio/pkg/config/schema/gvk"
++	"istio.io/istio/pkg/config/schema/kind"
++	"istio.io/istio/pkg/env"
++	"istio.io/istio/pkg/util/sets"
++)
++
++const grpcLRSTestHost = "lrs.test.svc.cluster.local"
++const grpcLRSNoRuleHost = "no-rule.test.svc.cluster.local"
++
++// Exercise actual ConfigStore/Service discovery and DestinationRule selection,
++// including Outlier and TLS policies, rather than calling edsCluster directly.
++func newGrpcLRSConfigTest(t *testing.T) (*corexds.ConfigGenTest, *model.Proxy, []string) {
++	t.Helper()
++	cg := corexds.NewConfigGenTest(t, corexds.TestOptions{
++		ConfigString: `
++apiVersion: networking.istio.io/v1
++kind: DestinationRule
++metadata:
++  name: grpc-lrs
++  namespace: test
++  annotations:
++    experimental.dubbo.apache.org/grpc-outlier-failure-percentage: '{"threshold":40,"minimumHosts":2,"requestVolume":10,"enforcing":100}'
++spec:
++  host: lrs.test.svc.cluster.local
++  trafficPolicy:
++    connectionPool:
++      http:
++        http2MaxRequests: 17
++    loadBalancer:
++      simple: LEAST_REQUEST
++    tls:
++      mode: ISTIO_MUTUAL
++    outlierDetection:
++      interval: 13s
++      baseEjectionTime: 31s
++      maxEjectionPercent: 60
++  subsets:
++  - name: v1
++    labels:
++      version: v1
++  - name: v2
++    labels:
++      version: v2
++    trafficPolicy:
++      loadBalancer:
++        consistentHash:
++          httpHeaderName: x-session-id
++      tls:
++        mode: DISABLE
++`,
++		Services: []*model.Service{
++			{
++				Hostname: host.Name(grpcLRSTestHost),
++				Attributes: model.ServiceAttributes{
++					Name: "lrs", Namespace: "test",
++				},
++				Ports: model.PortList{
++					{Name: "grpc", Port: 8080, Protocol: protocol.GRPC},
++					{Name: "grpc-alt", Port: 9090, Protocol: protocol.GRPC},
++				},
++			},
++			{
++				Hostname: host.Name(grpcLRSNoRuleHost),
++				Attributes: model.ServiceAttributes{
++					Name: "no-rule", Namespace: "test",
++				},
++				Ports: model.PortList{{Name: "grpc", Port: 8080, Protocol: protocol.GRPC}},
++			},
++		},
++	})
++	proxy := cg.SetupProxy(&model.Proxy{
++		ID: "sidecar~10.0.0.1~grpc-lrs.test~test.svc.cluster.local", ConfigNamespace: "test",
++		IPAddresses: []string{"10.0.0.1"},
++		Metadata:    &model.NodeMetadata{Generator: "grpc", Namespace: "test"},
++	})
++	names := []string{clusterKey(grpcLRSNoRuleHost, 8080)}
++	for _, port := range []int{8080, 9090} {
++		for _, subset := range []string{"", "v1", "v2"} {
++			names = append(names, subsetClusterKey(subset, grpcLRSTestHost, port))
++		}
++	}
++	return cg, proxy, names
++}
++
++func grpcLRSClusters(t *testing.T, cg *corexds.ConfigGenTest, proxy *model.Proxy, names []string) map[string]*cluster.Cluster {
++	t.Helper()
++	resources := (&GrpcConfigGenerator{}).BuildClusters(proxy, cg.PushContext(), names)
++	out := make(map[string]*cluster.Cluster, len(resources))
++	for _, resource := range resources {
++		if resource.Resource.GetTypeUrl() != v3.ClusterType {
++			t.Fatalf("CDS typeURL = %q, want %q", resource.Resource.GetTypeUrl(), v3.ClusterType)
++		}
++		c := &cluster.Cluster{}
++		if err := resource.Resource.UnmarshalTo(c); err != nil {
++			t.Fatal(err)
++		}
++		if resource.Name != c.Name || out[c.Name] != nil || !sets.New(names...).Contains(c.Name) {
++			t.Fatalf("unrequested, duplicate or inconsistent CDS name: %q", resource.Name)
++		}
++		out[c.Name] = c
++	}
++	return out
++}
++
++func assertGrpcLRSClusters(t *testing.T, clusters map[string]*cluster.Cluster, names []string, enabled bool) {
++	t.Helper()
++	if len(clusters) != len(names) {
++		t.Fatalf("got %d CDS resources, want %d", len(clusters), len(names))
++	}
++	for _, name := range names {
++		c := clusters[name]
++		if c == nil {
++			t.Fatalf("missing CDS resource %q", name)
++		}
++		if c.GetType() != cluster.Cluster_EDS || c.GetEdsClusterConfig().GetServiceName() != name ||
++			c.GetEdsClusterConfig().GetEdsConfig().GetAds() == nil || c.AltStatName != util.DelimitedStatsPrefix(name) {
++			t.Fatalf("changed EDS/ADS or cluster_name/cluster_service_name statistics contract: %v", c)
++		}
++		var want *core.ConfigSource
++		if enabled {
++			want = &core.ConfigSource{
++				ResourceApiVersion: core.ApiVersion_V3,
++				ConfigSourceSpecifier: &core.ConfigSource_Self{
++					Self: &core.SelfConfigSource{TransportApiVersion: core.ApiVersion_V3},
++				},
++			}
++		}
++		if !proto.Equal(c.LrsServer, want) {
++			t.Fatalf("%s: lrs_server = %v, want %v", name, c.LrsServer, want)
++		}
++	}
++}
++
++func TestGrpcLRSCDSGate(t *testing.T) {
++	t.Setenv("DUBBO_GRPC_LRS", "false")
++	cg, proxy, names := newGrpcLRSConfigTest(t)
++	baseline := grpcLRSClusters(t, cg, proxy, names)
++	assertGrpcLRSClusters(t, baseline, names, false)
++	cfg := cg.Store().Get(gvk.DestinationRule, "grpc-lrs", "test").DeepCopy()
++	metadata, id := *proxy.Metadata, proxy.ID
++	for _, value := range []string{"unset", "false", "", "invalid", "true"} {
++		t.Run(value, func(t *testing.T) {
++			t.Setenv("DUBBO_GRPC_LRS", value)
++			if value == "unset" {
++				if err := os.Unsetenv("DUBBO_GRPC_LRS"); err != nil {
++					t.Fatal(err)
++				}
++			}
++			enabled := value == "true"
++			got := grpcLRSClusters(t, cg, proxy, names)
++			assertGrpcLRSClusters(t, got, names, enabled)
++			for _, name := range names {
++				c := proto.Clone(got[name]).(*cluster.Cluster)
++				c.LrsServer = nil
++				if !proto.Equal(c, baseline[name]) {
++					t.Fatalf("LRS changed non-LRS CDS fields (TLS/LB/Outlier/ADS): %s", name)
++				}
++			}
++			// Clients often subscribe to subsets without their default cluster.
++			only := []string{subsetClusterKey("v2", grpcLRSTestHost, 9090)}
++			subsets := grpcLRSClusters(t, cg, proxy, only)
++			assertGrpcLRSClusters(t, subsets, only, enabled)
++			if !proto.Equal(subsets[only[0]], got[only[0]]) {
++				t.Fatal("subset-only subscription changed output")
++			}
++			if enabled {
++				for _, name := range []string{clusterKey(grpcLRSTestHost, 8080), only[0]} {
++					data, err := (protojson.MarshalOptions{UseProtoNames: true}).Marshal(got[name])
++					if err != nil {
++						t.Fatal(err)
++					}
++					t.Logf("BuildClusters typeURL=%s CDS=%s", v3.ClusterType, data)
++				}
++			}
++		})
++	}
++	if !proto.Equal(cfg.Spec.(*networking.DestinationRule), cg.Store().Get(gvk.DestinationRule, cfg.Name, cfg.Namespace).Spec.(*networking.DestinationRule)) ||
++		!reflect.DeepEqual(metadata, *proxy.Metadata) || id != proxy.ID {
++		t.Fatal("LRS mutated stored policy or node identity/metadata")
++	}
++	// Identical registrations in grpcgen, agent and xds must share bool/false
++	// metadata. The full grpcgen test binary also imports the xds package.
++	for _, v := range env.VarDescriptions() {
++		if v.Name == "DUBBO_GRPC_LRS" {
++			if v != dubboGRPCLRS.Var || v.Type != env.BOOL || v.DefaultValue != "false" {
++				t.Fatalf("conflicting shared LRS env contract: %+v", v)
++			}
++			return
++		}
++	}
++	t.Fatal("LRS env gate was not registered")
++}
++
++func TestGrpcLRSCDSHotWithdrawal(t *testing.T) {
++	t.Setenv("DUBBO_GRPC_LRS", "true")
++	cg, proxy, names := newGrpcLRSConfigTest(t)
++	enabled := grpcLRSClusters(t, cg, proxy, names)
++	assertGrpcLRSClusters(t, enabled, names, true)
++	// The same proxy and PushContext rebuild withdraws LRS; neither bootstrap
++	// changes nor DestinationRule/outlier opt-in removal is required.
++	t.Setenv("DUBBO_GRPC_LRS", "false")
++	disabled := grpcLRSClusters(t, cg, proxy, names)
++	assertGrpcLRSClusters(t, disabled, names, false)
++	for _, name := range names {
++		want := proto.Clone(enabled[name]).(*cluster.Cluster)
++		want.LrsServer = nil
++		if !proto.Equal(disabled[name], want) {
++			t.Fatalf("gate withdrawal changed non-LRS fields: %s", name)
++		}
++	}
++	assertGrpcLRSClusters(t, enabled, names, true) // Already-issued resources remain immutable.
++	t.Setenv("DUBBO_GRPC_LRS", "true")
++	for name, c := range grpcLRSClusters(t, cg, proxy, names) {
++		if !proto.Equal(c, enabled[name]) {
++			t.Fatalf("gate re-enable did not restore CDS: %s", name)
++		}
++	}
++}
++
++func refreshGrpcLRSPush(t *testing.T, cg *corexds.ConfigGenTest, proxy *model.Proxy, cfg config.Config) {
++	t.Helper()
++	push := model.NewPushContext()
++	push.InitContext(cg.Env(), cg.PushContext(), &model.PushRequest{
++		ConfigsUpdated: sets.New(model.ConfigKey{
++			Kind: kind.DestinationRule, Name: cfg.Name, Namespace: cfg.Namespace,
++		}),
++	})
++	cg.Env().SetPushContext(push)
++	proxy.SetSidecarScope(push)
++}
++
++func TestGrpcLRSCDSDestinationRuleUpdates(t *testing.T) {
++	t.Setenv("DUBBO_GRPC_LRS", "true")
++	cg, proxy, names := newGrpcLRSConfigTest(t)
++	before := grpcLRSClusters(t, cg, proxy, names)
++	defaultName := clusterKey(grpcLRSTestHost, 8080)
++	if before[defaultName].OutlierDetection == nil || before[defaultName].TransportSocket == nil {
++		t.Fatal("fixture did not exercise real Outlier and TLS policies")
++	}
++	cfg := cg.Store().Get(gvk.DestinationRule, "grpc-lrs", "test").DeepCopy()
++	cfg.Annotations = nil
++	cfg.Spec.(*networking.DestinationRule).Subsets = cfg.Spec.(*networking.DestinationRule).Subsets[:1]
++	if _, err := cg.Store().Update(cfg); err != nil {
++		t.Fatal(err)
++	}
++	refreshGrpcLRSPush(t, cg, proxy, cfg)
++	remaining := []string{defaultName, subsetClusterKey("v1", grpcLRSTestHost, 8080)}
++	got := grpcLRSClusters(t, cg, proxy, remaining)
++	assertGrpcLRSClusters(t, got, remaining, true)
++	for name, c := range got {
++		want := proto.Clone(before[name]).(*cluster.Cluster)
++		want.OutlierDetection = nil
++		if !proto.Equal(c, want) {
++			t.Fatalf("Outlier withdrawal altered LRS or other policy: %s", name)
++		}
++	}
++	removed := []string{subsetClusterKey("v2", grpcLRSTestHost, 8080)}
++	if len(grpcLRSClusters(t, cg, proxy, removed)) != 0 {
++		t.Fatal("removed subset still produced a CDS/LRS resource")
++	}
++	if err := cg.Store().Delete(gvk.DestinationRule, cfg.Name, cfg.Namespace, nil); err != nil {
++		t.Fatal(err)
++	}
++	refreshGrpcLRSPush(t, cg, proxy, cfg)
++	got = grpcLRSClusters(t, cg, proxy, []string{defaultName})
++	assertGrpcLRSClusters(t, got, []string{defaultName}, true)
++	c := got[defaultName]
++	if c.OutlierDetection != nil || c.TransportSocket != nil || c.CircuitBreakers != nil || c.LbPolicy != cluster.Cluster_ROUND_ROBIN {
++		t.Fatalf("DestinationRule deletion retained old policies: %v", c)
++	}
++	if len(grpcLRSClusters(t, cg, proxy, remaining[1:])) != 0 {
++		t.Fatal("DestinationRule deletion retained a subset CDS/LRS resource")
++	}
++	invalid := []string{clusterKey("missing.test.svc.cluster.local", 8080), clusterKey(grpcLRSTestHost, 1234), "invalid"}
++	if len(grpcLRSClusters(t, cg, proxy, invalid)) != 0 {
++		t.Fatal("LRS created resources for unresolved services/ports/names")
++	}
++}

@@ -17,6 +17,7 @@
 package org.apache.dubbo.rpc.protocol.tri;
 
 import org.apache.dubbo.common.constants.CommonConstants;
+import org.apache.dubbo.remoting.http12.HttpHeaderNames;
 import org.apache.dubbo.rpc.protocol.tri.rest.RestConstants;
 
 import java.util.Collections;
@@ -78,7 +79,9 @@ public enum TripleHeaderEnum {
     }
 
     public static boolean containsExcludeAttachments(String key) {
-        return excludeAttachmentsSet.contains(key) || enumMap.containsKey(key);
+        return excludeAttachmentsSet.contains(key)
+                || enumMap.containsKey(key)
+                || HttpHeaderNames.CONTENT_LENGTH.getName().equalsIgnoreCase(key);
     }
 
     public String getName() {

@@ -17,6 +17,7 @@
 package org.apache.dubbo.rpc.protocol.tri.stream;
 
 import org.apache.dubbo.rpc.TriRpcStatus;
+import org.apache.dubbo.rpc.protocol.tri.TripleContentType;
 
 import java.util.Map;
 
@@ -29,6 +30,15 @@ import io.netty.util.concurrent.Future;
 public interface ClientStream extends Stream {
 
     interface Listener extends Stream.Listener {
+
+        /** Legacy clients tolerate historical binary response aliases. */
+        default int maxResponseBodySize() {
+            return 8 * 1024 * 1024;
+        }
+
+        default TripleContentType expectedContentType() {
+            return TripleContentType.LEGACY;
+        }
 
         /**
          * Callback when stream started.

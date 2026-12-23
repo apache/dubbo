@@ -24,7 +24,6 @@ import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.SimpleChannelInboundHandler;
 import io.netty.handler.codec.http2.Http2DataFrame;
 import io.netty.handler.codec.http2.Http2Error;
-import io.netty.handler.codec.http2.Http2GoAwayFrame;
 import io.netty.handler.codec.http2.Http2HeadersFrame;
 import io.netty.handler.codec.http2.Http2ResetFrame;
 import io.netty.handler.codec.http2.Http2StreamFrame;
@@ -45,12 +44,11 @@ public final class TripleHttp2ClientResponseHandler extends SimpleChannelInbound
     @Override
     public void userEventTriggered(ChannelHandlerContext ctx, Object evt) throws Exception {
         super.userEventTriggered(ctx, evt);
-        if (evt instanceof Http2GoAwayFrame) {
-            Http2GoAwayFrame event = (Http2GoAwayFrame) evt;
-            ctx.close();
-            LOGGER.debug(
-                    "Event triggered, event name is: " + event.name() + ", last stream id is: " + event.lastStreamId());
-        } else if (evt instanceof Http2ResetFrame) {
+        // Note: connection-level Http2GoAwayFrame never reaches this per-stream handler. In
+        // Netty 4.2, a received GOAWAY is propagated as channelRead on the parent pipeline
+        // (Http2FrameCodec.FrameListener#onGoAwayRead -> fireChannelRead) and is consumed by
+        // TripleGoAwayHandler; stream channels only ever see Http2ResetFrame user events.
+        if (evt instanceof Http2ResetFrame) {
             onResetRead(ctx, (Http2ResetFrame) evt);
         }
     }

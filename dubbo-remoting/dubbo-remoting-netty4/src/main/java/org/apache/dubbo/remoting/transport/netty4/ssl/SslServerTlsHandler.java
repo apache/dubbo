@@ -20,7 +20,6 @@ import org.apache.dubbo.common.URL;
 import org.apache.dubbo.common.logger.ErrorTypeAwareLogger;
 import org.apache.dubbo.common.logger.LoggerFactory;
 import org.apache.dubbo.common.ssl.AuthPolicy;
-import org.apache.dubbo.common.ssl.CertManager;
 import org.apache.dubbo.common.ssl.ProviderCert;
 import org.apache.dubbo.remoting.Constants;
 
@@ -41,6 +40,7 @@ import static org.apache.dubbo.common.constants.LoggerCodeConstants.INTERNAL_ERR
 
 public class SslServerTlsHandler extends ByteToMessageDecoder {
     private static final ErrorTypeAwareLogger logger = LoggerFactory.getErrorTypeAwareLogger(SslServerTlsHandler.class);
+    private static final TlsHandshakeFailureLogger failures = new TlsHandshakeFailureLogger(logger);
 
     private final URL url;
 
@@ -59,12 +59,7 @@ public class SslServerTlsHandler extends ByteToMessageDecoder {
 
     @Override
     public void exceptionCaught(ChannelHandlerContext ctx, Throwable cause) throws Exception {
-        logger.error(
-                INTERNAL_ERROR,
-                "unknown error in remoting module",
-                "",
-                "TLS negotiation failed when trying to accept new connection.",
-                cause);
+        failures.log(INTERNAL_ERROR, "TLS server negotiation failed", cause);
         ctx.fireExceptionCaught(cause);
         ctx.close();
     }
@@ -81,12 +76,7 @@ public class SslServerTlsHandler extends ByteToMessageDecoder {
                 ctx.pipeline().remove(this);
                 ctx.channel().attr(SSL_SESSION_KEY).set(session);
             } else {
-                logger.error(
-                        INTERNAL_ERROR,
-                        "",
-                        "",
-                        "TLS negotiation failed when trying to accept new connection.",
-                        handshakeEvent.cause());
+                failures.log(INTERNAL_ERROR, "TLS server handshake failed", handshakeEvent.cause());
                 ctx.close();
             }
         }
@@ -105,9 +95,7 @@ public class SslServerTlsHandler extends ByteToMessageDecoder {
             return;
         }
 
-        CertManager certManager =
-                url.getOrDefaultFrameworkModel().getBeanFactory().getBean(CertManager.class);
-        ProviderCert providerConnectionConfig = certManager.getProviderConnectionConfig(
+        ProviderCert providerConnectionConfig = SslContexts.getServerCertificate(
                 url, channelHandlerContext.channel().remoteAddress());
 
         if (providerConnectionConfig == null) {
@@ -115,8 +103,17 @@ public class SslServerTlsHandler extends ByteToMessageDecoder {
             return;
         }
 
+        if (!providerConnectionConfig.isTlsEnabled()) {
+            if (isSsl(byteBuf)) {
+                channelHandlerContext.close();
+            } else {
+                channelHandlerContext.pipeline().remove(this);
+            }
+            return;
+        }
+
         if (isSsl(byteBuf)) {
-            SslContext sslContext = SslContexts.buildServerSslContext(providerConnectionConfig);
+            SslContext sslContext = SslContexts.buildServerSslContext(url, providerConnectionConfig);
             enableSsl(channelHandlerContext, sslContext);
             return;
         }
@@ -136,7 +133,7 @@ public class SslServerTlsHandler extends ByteToMessageDecoder {
 
     private void enableSsl(ChannelHandlerContext ctx, SslContext sslContext) {
         ChannelPipeline p = ctx.pipeline();
-        ctx.pipeline().addAfter(ctx.name(), null, sslContext.newHandler(ctx.alloc()));
+        p.addAfter(ctx.name(), null, SslContexts.newServerSslHandler(url, sslContext, ctx.alloc()));
         p.addLast("unificationA", new SslServerTlsHandler(url, true));
         p.remove(this);
     }

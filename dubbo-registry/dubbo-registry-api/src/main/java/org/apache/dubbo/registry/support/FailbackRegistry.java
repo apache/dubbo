@@ -27,6 +27,7 @@ import org.apache.dubbo.registry.retry.FailedSubscribedTask;
 import org.apache.dubbo.registry.retry.FailedUnregisteredTask;
 import org.apache.dubbo.registry.retry.FailedUnsubscribedTask;
 import org.apache.dubbo.remoting.Constants;
+import org.apache.dubbo.rpc.diagnostics.RpcDiagnostics;
 
 import java.util.HashMap;
 import java.util.HashSet;
@@ -220,7 +221,20 @@ public abstract class FailbackRegistry extends AbstractRegistry {
         try {
             // Sending a registration request to the server side
             doRegister(url);
+            RegistryDiagnostics.record(
+                    getUrl(), url, "registry.register", "success", "", RpcDiagnostics.fields("remoteAccepted", true));
         } catch (Exception e) {
+            RegistryDiagnostics.record(
+                    getUrl(),
+                    url,
+                    "registry.register",
+                    "failure",
+                    "REGISTRY_UNAVAILABLE",
+                    RpcDiagnostics.fields(
+                            "remoteAccepted",
+                            false,
+                            "exceptionType",
+                            e.getClass().getName()));
             Throwable t = e;
 
             // If the startup detection is opened, the Exception is thrown directly.
@@ -349,12 +363,32 @@ public abstract class FailbackRegistry extends AbstractRegistry {
         try {
             // Sending a subscription request to the server side
             doSubscribe(url, listener);
+            RegistryDiagnostics.record(
+                    getUrl(), url, "registry.subscribe", "success", "", RpcDiagnostics.fields("remoteAccepted", true));
         } catch (Exception e) {
+            RegistryDiagnostics.record(
+                    getUrl(),
+                    url,
+                    "registry.subscribe",
+                    "failure",
+                    "REGISTRY_UNAVAILABLE",
+                    RpcDiagnostics.fields(
+                            "remoteAccepted",
+                            false,
+                            "exceptionType",
+                            e.getClass().getName()));
             Throwable t = e;
 
             List<URL> urls = getCacheUrls(url);
             if (CollectionUtils.isNotEmpty(urls)) {
                 notify(url, listener, urls);
+                RegistryDiagnostics.record(
+                        getUrl(),
+                        url,
+                        "registry.cache",
+                        "fallback",
+                        "REGISTRY_UNAVAILABLE",
+                        RpcDiagnostics.fields("cachedAddresses", urls.size(), "source", "local-cache"));
                 logger.error(
                         REGISTRY_FAILED_NOTIFY_EVENT,
                         "",

@@ -18,6 +18,7 @@ package org.apache.dubbo.common.utils;
 
 import java.time.Instant;
 import java.time.LocalDate;
+import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.time.ZonedDateTime;
 import java.time.format.DateTimeFormatter;
@@ -28,7 +29,6 @@ import java.util.Date;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
-import java.util.TimeZone;
 import java.util.concurrent.CopyOnWriteArrayList;
 
 public final class DateUtils {
@@ -195,30 +195,33 @@ public final class DateUtils {
             }
             formatter = DateTimeFormatter.BASIC_ISO_DATE;
         }
-        switch (len) {
-            case 10:
-                formatter = DATE_FORMAT;
-                break;
-            case 16:
-                formatter = DATE_MIN_FORMAT;
-                break;
-            case 19:
-                formatter = DATE_TIME_FORMAT;
-                break;
-            case 23:
-            case 24:
-                formatter = ASC_TIME_FORMAT;
-                break;
-            case 27:
-                formatter = RFC1036_FORMAT;
-                break;
-            case 28:
-                formatter = JDK_TIME_FORMAT;
-                break;
-            case 29:
-                formatter = DateTimeFormatter.RFC_1123_DATE_TIME;
-                break;
-            default:
+        // ISO timestamps can have the same length as legacy date formats.
+        if (formatter != DateTimeFormatter.ISO_DATE_TIME) {
+            switch (len) {
+                case 10:
+                    formatter = DATE_FORMAT;
+                    break;
+                case 16:
+                    formatter = DATE_MIN_FORMAT;
+                    break;
+                case 19:
+                    formatter = DATE_TIME_FORMAT;
+                    break;
+                case 23:
+                case 24:
+                    formatter = ASC_TIME_FORMAT;
+                    break;
+                case 27:
+                    formatter = RFC1036_FORMAT;
+                    break;
+                case 28:
+                    formatter = str.charAt(3) == ',' ? DateTimeFormatter.RFC_1123_DATE_TIME : JDK_TIME_FORMAT;
+                    break;
+                case 29:
+                    formatter = DateTimeFormatter.RFC_1123_DATE_TIME;
+                    break;
+                default:
+            }
         }
 
         if (formatter != null) {
@@ -251,9 +254,9 @@ public final class DateUtils {
         }
         if (temporal.isSupported(ChronoField.OFFSET_SECONDS)) {
             timestamp -= temporal.getLong(ChronoField.OFFSET_SECONDS) * 1000;
-        } else {
-            timestamp -= TimeZone.getDefault().getRawOffset();
+            return new Date(timestamp);
         }
-        return new Date(timestamp);
+        LocalDateTime localTime = LocalDateTime.ofInstant(Instant.ofEpochMilli(timestamp), UTC);
+        return Date.from(localTime.atZone(ZoneId.systemDefault()).toInstant());
     }
 }

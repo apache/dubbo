@@ -27,6 +27,18 @@ class PathUtilsTest {
     }
 
     @Test
+    void testBuildPathKeepsRepeatedSegments() {
+        // identical segments are distinct path levels and must not be collapsed
+        Assertions.assertEquals("root/api/api", PathUtils.buildPath("root", "api", "api"));
+        Assertions.assertEquals("a/a", PathUtils.buildPath("a", "a"));
+        Assertions.assertEquals(
+                "metadata/org.demo.Svc/v1/v1/provider",
+                PathUtils.buildPath("metadata", "org.demo.Svc", "v1", "v1", "provider"));
+        // empty segments are still skipped
+        Assertions.assertEquals("a/b", PathUtils.buildPath("a", "", null, "b"));
+    }
+
+    @Test
     void testNormalize() {
         Assertions.assertEquals("/path", PathUtils.normalize("//path"));
         Assertions.assertEquals("/api/v1", PathUtils.normalize("/api/v1?name=dubbo"));

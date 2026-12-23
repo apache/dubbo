@@ -1,0 +1,1254 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements. See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership. The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License. You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied. See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+diff --git a/pilot/pkg/xds/discovery.go b/pilot/pkg/xds/discovery.go
+index 011b6df..d50d763 100644
+--- a/pilot/pkg/xds/discovery.go
++++ b/pilot/pkg/xds/discovery.go
+@@ -23,6 +23,7 @@ import (
+ 	"time"
+ 
+ 	discovery "github.com/envoyproxy/go-control-plane/envoy/service/discovery/v3"
++	loadstats "github.com/envoyproxy/go-control-plane/envoy/service/load_stats/v3"
+ 	"github.com/google/uuid"
+ 	"go.uber.org/atomic"
+ 	"golang.org/x/time/rate"
+@@ -111,6 +112,10 @@ type DiscoveryServer struct {
+ 	// Authenticators for XDS requests. Should be same/subset of the CA authenticators.
+ 	Authenticators []security.Authenticator
+ 
++	// Experimental LRS shares its stream budget across plaintext and secure registration.
++	lrsOnce sync.Once
++	lrs     *loadReportingServer
++
+ 	WorkloadEntryController *autoregistration.Controller
+ 
+ 	// serverReady indicates caches have been synced up and server is ready to process requests.
+@@ -210,10 +215,14 @@ func (s *DiscoveryServer) closeJwksResolver() {
+ 	}
+ }
+ 
+-// Register adds the ADS handler to the grpc server
++// Register adds ADS and, only on explicit experimental opt-in, authenticated LRS.
+ func (s *DiscoveryServer) Register(rpcs *grpc.Server) {
+ 	// Register v3 server
+ 	discovery.RegisterAggregatedDiscoveryServiceServer(rpcs, s)
++	if dubboGRPCLRS.Get() {
++		s.lrsOnce.Do(func() { s.lrs = newLoadReportingServer(s, lrsReportingInterval, lrsMaxStreams) })
++		loadstats.RegisterLoadReportingServiceServer(rpcs, s.lrs)
++	}
+ }
+ 
+ var processStartTime = time.Now()
+diff --git a/pilot/pkg/xds/lrs.go b/pilot/pkg/xds/lrs.go
+new file mode 100644
+index 0000000000..290f9c3316
+--- /dev/null
++++ b/pilot/pkg/xds/lrs.go
+@@ -0,0 +1,292 @@
++// Copyright Istio Authors
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//     http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++package xds
++
++import (
++	"crypto/sha256"
++	"io"
++	"strings"
++	"time"
++
++	core "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
++	loadstats "github.com/envoyproxy/go-control-plane/envoy/service/load_stats/v3"
++	"golang.org/x/time/rate"
++	"google.golang.org/grpc/codes"
++	"google.golang.org/grpc/status"
++	"google.golang.org/protobuf/proto"
++	"google.golang.org/protobuf/types/known/durationpb"
++	"google.golang.org/protobuf/types/known/structpb"
++
++	"istio.io/istio/pkg/env"
++)
++
++var dubboGRPCLRS = env.Register("DUBBO_GRPC_LRS", false,
++	"Experimentally proxy Envoy v3 load reporting through the agent to its authenticated Istiod connection.")
++
++const (
++	lrsReportingInterval = 10 * time.Second
++	lrsMaxStreams        = 256
++	lrsMaxReportBytes    = 1 << 20
++	lrsMaxNodeBytes      = 64 << 10
++	lrsMaxClusters       = 128
++	lrsMaxLocalities     = 1024 // Across the entire batch, not per cluster.
++	lrsMaxDrops          = 1024
++	lrsMaxNameBytes      = 1024
++	lrsMaxReportVolume   = uint64(1_000_000_000)
++	lrsMaxMetricValue    = uint64(1<<53 - 1) // Exact integer range of monitoring's float64 counters.
++)
++
++type loadReportingServer struct {
++	loadstats.UnimplementedLoadReportingServiceServer
++	discovery *DiscoveryServer
++	interval  time.Duration
++	slots     chan struct{}
++}
++
++func newLoadReportingServer(s *DiscoveryServer, interval time.Duration, slots int) *loadReportingServer {
++	// Only internal tests customize these; production always uses fixed constants.
++	if interval <= 0 || interval > lrsReportingInterval || slots <= 0 || slots > lrsMaxStreams {
++		panic("invalid LRS server limits")
++	}
++	lrsMetrics.materialize()
++	return &loadReportingServer{discovery: s, interval: interval, slots: make(chan struct{}, slots)}
++}
++
++func (s *loadReportingServer) StreamLoadStats(stream loadstats.LoadReportingService_StreamLoadStatsServer) error {
++	select {
++	case <-stream.Context().Done():
++		return status.Error(codes.Canceled, "LRS stream canceled")
++	case s.slots <- struct{}{}:
++	default:
++		return status.Error(codes.ResourceExhausted, "LRS stream limit exceeded")
++	}
++	var current uint64
++	lrsMetrics.open()
++	defer func() {
++		lrsMetrics.close(current)
++		<-s.slots
++	}()
++
++	ids, err := s.discovery.authenticate(stream.Context())
++	if err != nil || len(ids) == 0 {
++		return status.Error(codes.Unauthenticated, "LRS authentication required")
++	}
++	for _, id := range ids {
++		if id == "" {
++			return status.Error(codes.Unauthenticated, "LRS authentication required")
++		}
++	}
++
++	// Allow a small startup burst, but bound even empty requests. No receive queue,
++	// worker, payload history, or ADS connection is created. gRPC cancellation/Stop
++	// unblocks Recv and Send; one synchronous handler owns and releases the permit.
++	limiter := rate.NewLimiter(rate.Limit(2/s.interval.Seconds()), 4)
++	var nodeHash [sha256.Size]byte
++	first := true
++	for {
++		req, err := stream.Recv()
++		if err == io.EOF {
++			return nil
++		}
++		if err != nil {
++			return status.Error(status.Code(err), "LRS receive failed")
++		}
++		if !limiter.Allow() {
++			return status.Error(codes.ResourceExhausted, "LRS report rate exceeded")
++		}
++		if req == nil || proto.Size(req) > lrsMaxReportBytes {
++			return status.Error(codes.ResourceExhausted, "LRS report size exceeded")
++		}
++		if first && req.Node == nil {
++			return status.Error(codes.InvalidArgument, "LRS initial node required")
++		}
++		if req.Node != nil {
++			hash, err := s.validateNode(req.Node, ids)
++			if err != nil {
++				return err
++			}
++			if !first && hash != nodeHash {
++				return status.Error(codes.PermissionDenied, "LRS node changed")
++			}
++			nodeHash = hash
++		}
++		batch, err := validateLRSReport(req)
++		if err != nil {
++			return err
++		}
++		if first {
++			// A fixed configuration needs no periodic sends (or send goroutine).
++			// Never reflect client-supplied names or metadata in the response.
++			if err := stream.Send(&loadstats.LoadStatsResponse{
++				SendAllClusters: true, LoadReportingInterval: durationpb.New(s.interval),
++			}); err != nil {
++				return status.Error(status.Code(err), "LRS send failed")
++			}
++			first = false
++		}
++		if err := lrsMetrics.record(batch, current); err != nil {
++			return err
++		}
++		current = batch.inProgress
++	}
++}
++
++func (s *loadReportingServer) validateNode(node *core.Node, ids []string) ([sha256.Size]byte, error) {
++	var zero [sha256.Size]byte
++	if proto.Size(node) > lrsMaxNodeBytes {
++		return zero, status.Error(codes.ResourceExhausted, "LRS node size exceeded")
++	}
++	if node.Id == "" || len(node.Id) > lrsMaxNameBytes || node.Metadata == nil {
++		return zero, status.Error(codes.InvalidArgument, "LRS invalid node")
++	}
++	// Parse with the existing xDS metadata path, but avoid its missing-version
++	// warning (which contains the raw node ID). The fallback is used only for
++	// validation, never for registration, generation, or identity matching.
++	parsedNode := proto.Clone(node).(*core.Node)
++	if parsedNode.Metadata.Fields == nil {
++		parsedNode.Metadata.Fields = make(map[string]*structpb.Value)
++	}
++	if parsedNode.Metadata.Fields["ISTIO_VERSION"].GetStringValue() == "" {
++		parsedNode.Metadata.Fields["ISTIO_VERSION"] = structpb.NewStringValue("1.31.1")
++	}
++	proxy, err := s.discovery.initProxyMetadata(parsedNode)
++	if err != nil {
++		return zero, status.Error(codes.InvalidArgument, "LRS invalid node")
++	}
++	// checkConnectionIdentity otherwise treats missing namespace/account as
++	// wildcards. LRS does not permit that, regardless of EnableXDSIdentityCheck.
++	if proxy.ConfigNamespace == "" || proxy.Metadata.ServiceAccount == "" {
++		return zero, status.Error(codes.PermissionDenied, "LRS node identity required")
++	}
++	if _, err := checkConnectionIdentity(proxy, ids); err != nil {
++		return zero, status.Error(codes.PermissionDenied, "LRS node authorization failed")
++	}
++	// Metadata must not disguise a different namespace in a Kubernetes node ID
++	// or DNS domain. Pod-level ownership cannot be inferred from a workload SPIFFE ID.
++	if ns := strings.Split(proxy.DNSDomain, ".")[0]; ns != proxy.ConfigNamespace {
++		return zero, status.Error(codes.PermissionDenied, "LRS node authorization failed")
++	}
++	if _, ns, ok := strings.Cut(proxy.ID, "."); ok && ns != proxy.ConfigNamespace {
++		return zero, status.Error(codes.PermissionDenied, "LRS node authorization failed")
++	}
++	b, err := (proto.MarshalOptions{Deterministic: true}).Marshal(node)
++	if err != nil {
++		return zero, status.Error(codes.InvalidArgument, "LRS invalid node")
++	}
++	// Retain only a fixed-size digest, not any client payload or identity.
++	return sha256.Sum256(b), nil
++}
++
++type lrsBatch struct {
++	success, errors, issued, dropped, inProgress uint64
++	reports                                      uint64
++}
++
++func lrsAdd(dst *uint64, value uint64) bool {
++	if value > lrsMaxReportVolume || *dst > lrsMaxReportVolume-value {
++		return false
++	}
++	*dst += value
++	return true
++}
++
++func validateLRSReport(req *loadstats.LoadStatsRequest) (lrsBatch, error) {
++	var b lrsBatch
++	invalid := status.Error(codes.InvalidArgument, "LRS invalid report")
++	bounded := status.Error(codes.ResourceExhausted, "LRS report bounds exceeded")
++	if len(req.ClusterStats) > lrsMaxClusters {
++		return b, bounded
++	}
++	clusters := make(map[[2]string]struct{}, len(req.ClusterStats))
++	localityCount, dropCount := 0, 0
++	var volume uint64
++	for _, c := range req.ClusterStats {
++		if c == nil || c.ClusterName == "" || len(c.ClusterName) > lrsMaxNameBytes || len(c.ClusterServiceName) > lrsMaxNameBytes {
++			return b, invalid
++		}
++		key := [2]string{c.ClusterName, c.ClusterServiceName}
++		if _, found := clusters[key]; found {
++			return b, invalid
++		}
++		clusters[key] = struct{}{}
++		if c.LoadReportInterval == nil || c.LoadReportInterval.CheckValid() != nil ||
++			c.LoadReportInterval.AsDuration() <= 0 || c.LoadReportInterval.Seconds > 3600 ||
++			(c.LoadReportInterval.Seconds == 3600 && c.LoadReportInterval.Nanos != 0) {
++			return b, invalid
++		}
++		localityCount += len(c.UpstreamLocalityStats)
++		dropCount += len(c.DroppedRequests)
++		if localityCount > lrsMaxLocalities || dropCount > lrsMaxDrops {
++			return b, bounded
++		}
++		if !lrsAdd(&b.dropped, c.TotalDroppedRequests) || !lrsAdd(&volume, c.TotalDroppedRequests) {
++			return b, bounded
++		}
++		var dropTotal uint64
++		drops := make(map[string]struct{}, len(c.DroppedRequests))
++		for _, d := range c.DroppedRequests {
++			if d == nil || d.Category == "" || len(d.Category) > lrsMaxNameBytes {
++				return b, invalid
++			}
++			if _, found := drops[d.Category]; found {
++				return b, invalid
++			}
++			drops[d.Category] = struct{}{}
++			if !lrsAdd(&dropTotal, d.DroppedCount) {
++				return b, bounded
++			}
++		}
++		if dropTotal > c.TotalDroppedRequests {
++			return b, invalid
++		}
++		localities := make(map[[3]string]struct{}, len(c.UpstreamLocalityStats))
++		for _, l := range c.UpstreamLocalityStats {
++			if l == nil || l.Locality == nil {
++				return b, invalid
++			}
++			key := [3]string{l.Locality.GetRegion(), l.Locality.GetZone(), l.Locality.GetSubZone()}
++			for _, name := range key {
++				if len(name) > lrsMaxNameBytes {
++					return b, bounded
++				}
++			}
++			if _, found := localities[key]; found {
++				return b, invalid
++			}
++			localities[key] = struct{}{}
++			// This experiment requests locality request counters only. Reject
++			// unsupported endpoint/ORCA/connection payloads rather than silently
++			// accepting unvalidated counters or NaN/Inf metric values.
++			if len(l.UpstreamEndpointStats) != 0 || len(l.LoadMetricStats) != 0 ||
++				l.CpuUtilization != nil || l.MemUtilization != nil || l.ApplicationUtilization != nil ||
++				l.TotalActiveConnections != 0 || l.TotalNewConnections != 0 || l.TotalFailConnections != 0 {
++				return b, invalid
++			}
++			if !lrsAdd(&b.success, l.TotalSuccessfulRequests) || !lrsAdd(&b.errors, l.TotalErrorRequests) ||
++				!lrsAdd(&b.issued, l.TotalIssuedRequests) || !lrsAdd(&b.inProgress, l.TotalRequestsInProgress) {
++				return b, bounded
++			}
++			for _, value := range []uint64{l.TotalSuccessfulRequests, l.TotalErrorRequests, l.TotalIssuedRequests, l.TotalRequestsInProgress} {
++				if !lrsAdd(&volume, value) {
++					return b, bounded
++				}
++			}
++		}
++	}
++	if len(req.ClusterStats) != 0 {
++		b.reports = 1
++	}
++	return b, nil
++}
+diff --git a/pilot/pkg/xds/lrs_metrics.go b/pilot/pkg/xds/lrs_metrics.go
+new file mode 100644
+index 0000000000..9cb0268458
+--- /dev/null
++++ b/pilot/pkg/xds/lrs_metrics.go
+@@ -0,0 +1,96 @@
++// Copyright Istio Authors
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//     http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++package xds
++
++import (
++	"sync"
++
++	"google.golang.org/grpc/codes"
++	"google.golang.org/grpc/status"
++
++	"istio.io/istio/pkg/monitoring"
++)
++
++// Exactly seven global series; no client-controlled labels, registry, debug
++// endpoint, or retained reports. Serialize updates to make gauges absolute and
++// enforce cumulative integer bounds before recording any part of a batch.
++type lrsMetricState struct {
++	sync.Mutex
++	active, inProgress uint64
++	totals             [5]uint64
++	counters           [5]monitoring.Metric
++	streams, current   monitoring.Metric
++}
++
++var lrsMetrics = lrsMetricState{
++	counters: [5]monitoring.Metric{
++		monitoring.NewSum("pilot_lrs_reports_total", "Accepted nonempty incremental LRS batches."),
++		monitoring.NewSum("pilot_lrs_successful_requests_total", "Successful requests reported by LRS clients."),
++		monitoring.NewSum("pilot_lrs_error_requests_total", "Failed requests reported by LRS clients."),
++		monitoring.NewSum("pilot_lrs_issued_requests_total", "Issued requests reported by LRS clients."),
++		monitoring.NewSum("pilot_lrs_dropped_requests_total", "Total dropped requests reported by LRS clients, without double counting categories."),
++	},
++	streams: monitoring.NewGauge("pilot_lrs_active_streams", "Active experimental LRS handlers, including authentication and initial receive."),
++	current: monitoring.NewGauge("pilot_lrs_requests_in_progress", "Latest in-progress requests summed across active LRS streams."),
++}
++
++func (m *lrsMetricState) open() {
++	m.Lock()
++	defer m.Unlock()
++	m.active++
++	m.streams.RecordInt(int64(m.active))
++}
++
++func (m *lrsMetricState) close(current uint64) {
++	m.Lock()
++	defer m.Unlock()
++	m.active--
++	m.inProgress -= current
++	m.streams.RecordInt(int64(m.active))
++	m.current.RecordInt(int64(m.inProgress))
++}
++
++func (m *lrsMetricState) record(b lrsBatch, previous uint64) error {
++	m.Lock()
++	defer m.Unlock()
++	values := [5]uint64{b.reports, b.success, b.errors, b.issued, b.dropped}
++	for i, value := range values {
++		if value > lrsMaxMetricValue || m.totals[i] > lrsMaxMetricValue-value {
++			return status.Error(codes.ResourceExhausted, "LRS cumulative counter limit exceeded")
++		}
++	}
++	base := m.inProgress - previous
++	if b.inProgress > lrsMaxMetricValue || base > lrsMaxMetricValue-b.inProgress {
++		return status.Error(codes.ResourceExhausted, "LRS gauge limit exceeded")
++	}
++	for i, value := range values {
++		m.totals[i] += value
++		m.counters[i].RecordInt(int64(value))
++	}
++	m.inProgress = base + b.inProgress
++	m.current.RecordInt(int64(m.inProgress))
++	return nil
++}
++
++func (m *lrsMetricState) materialize() {
++	// Only opt-in materializes series. Do not reset other active registrations.
++	m.Lock()
++	defer m.Unlock()
++	for _, counter := range m.counters {
++		counter.RecordInt(0)
++	}
++	m.streams.RecordInt(int64(m.active))
++	m.current.RecordInt(int64(m.inProgress))
++}
+diff --git a/pilot/pkg/xds/lrs_test.go b/pilot/pkg/xds/lrs_test.go
+new file mode 100644
+index 0000000000..cd92366ea4
+--- /dev/null
++++ b/pilot/pkg/xds/lrs_test.go
+@@ -0,0 +1,656 @@
++// Copyright Istio Authors
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//     http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++package xds
++
++import (
++	"context"
++	"crypto/ed25519"
++	"crypto/rand"
++	"crypto/tls"
++	"crypto/x509"
++	"errors"
++	"fmt"
++	"io"
++	"math"
++	"math/big"
++	"net"
++	"net/url"
++	"os"
++	"strings"
++	"testing"
++	"time"
++
++	core "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
++	endpoint "github.com/envoyproxy/go-control-plane/envoy/config/endpoint/v3"
++	loadstats "github.com/envoyproxy/go-control-plane/envoy/service/load_stats/v3"
++	"google.golang.org/grpc"
++	"google.golang.org/grpc/codes"
++	"google.golang.org/grpc/credentials"
++	"google.golang.org/grpc/credentials/insecure"
++	"google.golang.org/grpc/status"
++	"google.golang.org/grpc/test/bufconn"
++	"google.golang.org/protobuf/proto"
++	"google.golang.org/protobuf/types/known/durationpb"
++	"google.golang.org/protobuf/types/known/structpb"
++
++	"istio.io/istio/pilot/pkg/features"
++	"istio.io/istio/pkg/monitoring/monitortest"
++	"istio.io/istio/pkg/security"
++	"istio.io/istio/pkg/test"
++	"istio.io/istio/pkg/test/util/retry"
++	"istio.io/istio/security/pkg/server/ca/authenticate"
++)
++
++const lrsTestIdentity = "spiffe://cluster.local/ns/default/sa/test"
++
++type lrsHarness struct {
++	discovery *DiscoveryServer
++	server    *grpc.Server
++	listener  *bufconn.Listener
++	clientTLS *tls.Config
++	conn      *grpc.ClientConn
++}
++
++// The CA and both leaves are generated in memory; no real credentials, network,
++// or external authentication service is read. TLS and Istio's real certificate
++// authenticator run over a genuine in-process HTTP/2 gRPC transport.
++func lrsTestTLS(t *testing.T) (*tls.Config, *tls.Config) {
++	t.Helper()
++	pub, key, err := ed25519.GenerateKey(rand.Reader)
++	if err != nil {
++		t.Fatal(err)
++	}
++	now := time.Now()
++	ca := &x509.Certificate{SerialNumber: big.NewInt(1), NotBefore: now.Add(-time.Minute), NotAfter: now.Add(time.Hour),
++		IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign}
++	der, err := x509.CreateCertificate(rand.Reader, ca, ca, pub, key)
++	if err != nil {
++		t.Fatal(err)
++	}
++	root, err := x509.ParseCertificate(der)
++	if err != nil {
++		t.Fatal(err)
++	}
++	roots := x509.NewCertPool()
++	roots.AddCert(root)
++	leaf := func(serial int64, client bool) tls.Certificate {
++		t.Helper()
++		p, k, err := ed25519.GenerateKey(rand.Reader)
++		if err != nil {
++			t.Fatal(err)
++		}
++		cert := &x509.Certificate{SerialNumber: big.NewInt(serial), NotBefore: now.Add(-time.Minute), NotAfter: now.Add(time.Hour),
++			DNSNames: []string{"istiod.test"}, KeyUsage: x509.KeyUsageDigitalSignature,
++			ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth}}
++		if client {
++			u, err := url.Parse(lrsTestIdentity)
++			if err != nil {
++				t.Fatal(err)
++			}
++			cert.URIs = []*url.URL{u}
++		}
++		b, err := x509.CreateCertificate(rand.Reader, cert, root, p, key)
++		if err != nil {
++			t.Fatal(err)
++		}
++		return tls.Certificate{Certificate: [][]byte{b}, PrivateKey: k}
++	}
++	return &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{leaf(2, false)}, ClientCAs: roots,
++			ClientAuth: tls.VerifyClientCertIfGiven},
++		&tls.Config{MinVersion: tls.VersionTLS12, ServerName: "istiod.test", RootCAs: roots, Certificates: []tls.Certificate{leaf(3, true)}}
++}
++
++func newLRSHarness(t *testing.T, secure bool, interval time.Duration, slots int, serverOptions ...grpc.ServerOption) *lrsHarness {
++	t.Helper()
++	test.SetForTest(t, &features.XDSAuth, true)
++	test.SetForTest(t, &security.AuthPlaintext, false)
++	h := &lrsHarness{discovery: &DiscoveryServer{Authenticators: []security.Authenticator{&authenticate.ClientCertAuthenticator{}},
++		adsClients: map[string]*Connection{}}, listener: bufconn.Listen(1 << 20)}
++	if interval != lrsReportingInterval || slots != lrsMaxStreams {
++		h.discovery.lrsOnce.Do(func() { h.discovery.lrs = newLoadReportingServer(h.discovery, interval, slots) })
++	}
++	opts := []grpc.ServerOption{grpc.MaxRecvMsgSize(4 << 20)}
++	if secure {
++		serverTLS, clientTLS := lrsTestTLS(t)
++		h.clientTLS = clientTLS
++		opts = append(opts, grpc.Creds(credentials.NewTLS(serverTLS)))
++	}
++	opts = append(opts, serverOptions...)
++	h.server = grpc.NewServer(opts...)
++	h.discovery.Register(h.server)
++	done := make(chan struct{})
++	go func() {
++		defer close(done)
++		_ = h.server.Serve(h.listener)
++	}()
++	t.Cleanup(func() {
++		h.server.Stop()
++		_ = h.listener.Close()
++		<-done
++		retry.UntilSuccessOrFail(t, func() error {
++			if h.discovery.lrs != nil && len(h.discovery.lrs.slots) != 0 {
++				return errors.New("LRS permit was not released")
++			}
++			return nil
++		}, retry.Timeout(5*time.Second))
++	})
++	h.conn = h.dial(t, true)
++	return h
++}
++
++func (h *lrsHarness) dial(t *testing.T, certificate bool) *grpc.ClientConn {
++	t.Helper()
++	var creds credentials.TransportCredentials = insecure.NewCredentials()
++	if h.clientTLS != nil {
++		cfg := h.clientTLS.Clone()
++		if !certificate {
++			cfg.Certificates = nil
++		}
++		creds = credentials.NewTLS(cfg)
++	}
++	conn, err := grpc.NewClient("passthrough:///lrs.test", grpc.WithTransportCredentials(creds),
++		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) { return h.listener.DialContext(ctx) }))
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { _ = conn.Close() })
++	return conn
++}
++
++func lrsStream(t *testing.T, conn *grpc.ClientConn) (loadstats.LoadReportingService_StreamLoadStatsClient, context.CancelFunc) {
++	t.Helper()
++	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
++	t.Cleanup(cancel)
++	stream, err := loadstats.NewLoadReportingServiceClient(conn).StreamLoadStats(ctx)
++	if err != nil {
++		t.Fatal(err)
++	}
++	return stream, cancel
++}
++
++func lrsNode() *core.Node {
++	return &core.Node{Id: "sidecar~127.0.0.1~test.default~default.svc.cluster.local", Metadata: &structpb.Struct{
++		Fields: map[string]*structpb.Value{"NAMESPACE": structpb.NewStringValue("default"),
++			"SERVICE_ACCOUNT": structpb.NewStringValue("test"), "ISTIO_VERSION": structpb.NewStringValue("1.31.1")}}}
++}
++
++func lrsPayload() *loadstats.LoadStatsRequest {
++	return &loadstats.LoadStatsRequest{ClusterStats: []*endpoint.ClusterStats{{ClusterName: "private-cluster-not-a-label",
++		ClusterServiceName: "private-service-not-a-label", LoadReportInterval: durationpb.New(10 * time.Second),
++		TotalDroppedRequests: 5, DroppedRequests: []*endpoint.ClusterStats_DroppedRequests{{Category: "private-drop-not-a-label", DroppedCount: 3}},
++		UpstreamLocalityStats: []*endpoint.UpstreamLocalityStats{
++			{Locality: &core.Locality{Region: "private-region"}, TotalSuccessfulRequests: 7, TotalErrorRequests: 2,
++				TotalIssuedRequests: 11, TotalRequestsInProgress: 4},
++			{Locality: &core.Locality{Region: "second-region"}, TotalSuccessfulRequests: 3, TotalErrorRequests: 1,
++				TotalIssuedRequests: 5, TotalRequestsInProgress: 2},
++		}}}}
++}
++
++func lrsSend(t *testing.T, stream loadstats.LoadReportingService_StreamLoadStatsClient, req *loadstats.LoadStatsRequest) {
++	t.Helper()
++	if err := stream.Send(req); err != nil {
++		t.Fatal(err)
++	}
++}
++
++func lrsHandshake(t *testing.T, conn *grpc.ClientConn, interval time.Duration) (loadstats.LoadReportingService_StreamLoadStatsClient, context.CancelFunc) {
++	t.Helper()
++	stream, cancel := lrsStream(t, conn)
++	lrsSend(t, stream, &loadstats.LoadStatsRequest{Node: lrsNode()})
++	resp, err := stream.Recv()
++	if err != nil {
++		t.Fatal(err)
++	}
++	if !resp.SendAllClusters || len(resp.Clusters) != 0 || resp.ReportEndpointGranularity ||
++		resp.LoadReportingInterval.CheckValid() != nil || resp.LoadReportingInterval.AsDuration() != interval {
++		t.Fatal("incorrect LRS response configuration")
++	}
++	return stream, cancel
++}
++
++func lrsWantError(t *testing.T, stream loadstats.LoadReportingService_StreamLoadStatsClient, code codes.Code, message string) {
++	t.Helper()
++	_, err := stream.Recv()
++	if status.Code(err) != code || (message != "" && status.Convert(err).Message() != message) {
++		t.Fatalf("want %v %q, got %v", code, message, err)
++	}
++	if strings.Contains(err.Error(), lrsTestIdentity) || strings.Contains(err.Error(), lrsNode().Id) {
++		t.Fatal("LRS error leaked an identity")
++	}
++}
++
++func TestLRSRegistration(t *testing.T) {
++	for _, value := range []string{"absent", "false", "invalid", "true"} {
++		t.Run(value, func(t *testing.T) {
++			t.Setenv("DUBBO_GRPC_LRS", value)
++			if value == "absent" {
++				if err := os.Unsetenv("DUBBO_GRPC_LRS"); err != nil {
++					t.Fatal(err)
++				}
++			}
++			h := newLRSHarness(t, true, lrsReportingInterval, lrsMaxStreams)
++			_, registered := h.server.GetServiceInfo()[loadstats.LoadReportingService_ServiceDesc.ServiceName]
++			if registered != (value == "true") {
++				t.Fatal("incorrect opt-in registration")
++			}
++			if value != "true" {
++				if h.discovery.lrs != nil {
++					t.Fatal("default-off created LRS state")
++				}
++				stream, _ := lrsStream(t, h.conn)
++				lrsWantError(t, stream, codes.Unimplemented, "")
++			} else {
++				stream, _ := lrsHandshake(t, h.conn, lrsReportingInterval)
++				if err := stream.CloseSend(); err != nil {
++					t.Fatal(err)
++				}
++				if _, err := stream.Recv(); err != io.EOF {
++					t.Fatalf("want EOF, got %v", err)
++				}
++				other := grpc.NewServer()
++				h.discovery.Register(other)
++				if h.discovery.lrs == nil || cap(h.discovery.lrs.slots) != 256 {
++					t.Fatal("registrations do not share the fixed LRS budget")
++				}
++				other.Stop()
++			}
++		})
++	}
++}
++
++type lrsTestAuthenticator struct{ ids []string }
++
++func (lrsTestAuthenticator) AuthenticatorType() string { return "LRS-test" }
++
++func (a lrsTestAuthenticator) Authenticate(security.AuthContext) (*security.Caller, error) {
++	return &security.Caller{Identities: a.ids}, nil
++}
++
++func TestLRSAuthentication(t *testing.T) {
++	t.Setenv("DUBBO_GRPC_LRS", "true")
++	test.SetForTest(t, &features.EnableXDSIdentityCheck, false)
++	t.Run("plaintext bypass returns nil identities", func(t *testing.T) {
++		h := newLRSHarness(t, false, lrsReportingInterval, lrsMaxStreams)
++		stream, _ := lrsStream(t, h.conn)
++		lrsWantError(t, stream, codes.Unauthenticated, "LRS authentication required")
++	})
++	t.Run("TLS without client certificate", func(t *testing.T) {
++		h := newLRSHarness(t, true, lrsReportingInterval, lrsMaxStreams)
++		stream, _ := lrsStream(t, h.dial(t, false))
++		lrsWantError(t, stream, codes.Unauthenticated, "LRS authentication required")
++	})
++	t.Run("XDSAuth disabled still fails closed", func(t *testing.T) {
++		h := newLRSHarness(t, true, lrsReportingInterval, lrsMaxStreams)
++		test.SetForTest(t, &features.XDSAuth, false)
++		stream, _ := lrsStream(t, h.conn)
++		lrsWantError(t, stream, codes.Unauthenticated, "LRS authentication required")
++	})
++	for _, ids := range [][]string{nil, {}, {""}} {
++		t.Run(fmt.Sprintf("empty authenticated identities %v", ids), func(t *testing.T) {
++			h := newLRSHarness(t, true, lrsReportingInterval, lrsMaxStreams)
++			h.discovery.Authenticators = []security.Authenticator{lrsTestAuthenticator{ids: ids}}
++			stream, _ := lrsStream(t, h.conn)
++			lrsWantError(t, stream, codes.Unauthenticated, "LRS authentication required")
++		})
++	}
++	cases := []struct {
++		name string
++		node func() *core.Node
++		code codes.Code
++	}{
++		{"missing first node", func() *core.Node { return nil }, codes.InvalidArgument},
++		{"missing metadata", func() *core.Node { n := lrsNode(); n.Metadata = nil; return n }, codes.InvalidArgument},
++		{"empty metadata", func() *core.Node { n := lrsNode(); n.Metadata = &structpb.Struct{}; return n }, codes.PermissionDenied},
++		{"spoof account", func() *core.Node {
++			n := lrsNode()
++			n.Metadata.Fields["SERVICE_ACCOUNT"] = structpb.NewStringValue("spoof")
++			return n
++		}, codes.PermissionDenied},
++		{"missing account", func() *core.Node { n := lrsNode(); delete(n.Metadata.Fields, "SERVICE_ACCOUNT"); return n }, codes.PermissionDenied},
++		{"spoof namespace", func() *core.Node {
++			n := lrsNode()
++			n.Metadata.Fields["NAMESPACE"] = structpb.NewStringValue("spoof")
++			return n
++		}, codes.PermissionDenied},
++		{"metadata hides node namespace", func() *core.Node {
++			n := lrsNode()
++			n.Id = "sidecar~127.0.0.1~test.spoof~spoof.svc.cluster.local"
++			return n
++		}, codes.PermissionDenied},
++		{"invalid node format", func() *core.Node { n := lrsNode(); n.Id = "private-invalid-node"; return n }, codes.InvalidArgument},
++		{"invalid metadata type", func() *core.Node {
++			n := lrsNode()
++			n.Metadata.Fields["SERVICE_ACCOUNT"] = structpb.NewNumberValue(1)
++			return n
++		}, codes.InvalidArgument},
++		{"oversized node", func() *core.Node { n := lrsNode(); n.Cluster = strings.Repeat("x", lrsMaxNodeBytes); return n }, codes.ResourceExhausted},
++	}
++	for _, tc := range cases {
++		t.Run(tc.name, func(t *testing.T) {
++			mt := monitortest.New(t)
++			h := newLRSHarness(t, true, lrsReportingInterval, lrsMaxStreams)
++			stream, _ := lrsStream(t, h.conn)
++			_ = stream.Send(&loadstats.LoadStatsRequest{Node: tc.node(), ClusterStats: lrsPayload().ClusterStats})
++			lrsWantError(t, stream, tc.code, "")
++			mt.Assert("pilot_lrs_successful_requests_total", nil, monitortest.Exactly(0))
++			mt.Assert("pilot_lrs_active_streams", nil, monitortest.Exactly(0))
++		})
++	}
++}
++
++func TestLRSMetricsAndNodeContinuity(t *testing.T) {
++	t.Setenv("DUBBO_GRPC_LRS", "true")
++	mt := monitortest.New(t)
++	h := newLRSHarness(t, true, lrsReportingInterval, lrsMaxStreams)
++	stream, _ := lrsHandshake(t, h.conn, lrsReportingInterval)
++	payload := lrsPayload()
++	payload.Node = lrsNode() // Normal SDK repeats node on every request.
++	lrsSend(t, stream, payload)
++	mt.Assert("pilot_lrs_reports_total", nil, monitortest.Exactly(1))
++	mt.Assert("pilot_lrs_successful_requests_total", nil, monitortest.Exactly(10))
++	mt.Assert("pilot_lrs_error_requests_total", nil, monitortest.Exactly(3))
++	mt.Assert("pilot_lrs_issued_requests_total", nil, monitortest.Exactly(16))
++	mt.Assert("pilot_lrs_dropped_requests_total", nil, monitortest.Exactly(5))
++	mt.Assert("pilot_lrs_requests_in_progress", nil, monitortest.Exactly(6))
++	// A second identical batch is a new delta, not an ACK or cumulative total.
++	// Dropped categories and issued totals must not double-count other counters.
++	payload.Node = nil // Subsequent omitted node is allowed.
++	lrsSend(t, stream, payload)
++	mt.Assert("pilot_lrs_reports_total", nil, monitortest.Exactly(2))
++	mt.Assert("pilot_lrs_successful_requests_total", nil, monitortest.Exactly(20))
++	mt.Assert("pilot_lrs_error_requests_total", nil, monitortest.Exactly(6))
++	mt.Assert("pilot_lrs_issued_requests_total", nil, monitortest.Exactly(32))
++	mt.Assert("pilot_lrs_dropped_requests_total", nil, monitortest.Exactly(10))
++	mt.Assert("pilot_lrs_requests_in_progress", nil, monitortest.Exactly(6))
++	changed := lrsNode()
++	changed.Metadata.Fields["NEW_METADATA"] = structpb.NewStringValue("private-value")
++	lrsSend(t, stream, &loadstats.LoadStatsRequest{Node: changed, ClusterStats: payload.ClusterStats})
++	lrsWantError(t, stream, codes.PermissionDenied, "LRS node changed")
++	mt.Assert("pilot_lrs_reports_total", nil, monitortest.Exactly(2))
++	mt.Assert("pilot_lrs_requests_in_progress", nil, monitortest.Exactly(0))
++	mt.Assert("pilot_lrs_active_streams", nil, monitortest.Exactly(0))
++	if len(h.discovery.Clients()) != 0 || len(h.discovery.adsClients) != 0 {
++		t.Fatal("LRS registered an ADS connection")
++	}
++	count := 0
++	for _, metric := range mt.Metrics() {
++		if strings.HasPrefix(metric.Name, "pilot_lrs_") {
++			count++
++			if len(metric.Labels) != 0 {
++				t.Fatal("LRS metric contains labels")
++			}
++		}
++	}
++	if count != 7 {
++		t.Fatalf("want exactly seven LRS series, got %d", count)
++	}
++}
++
++func TestLRSInvalidReports(t *testing.T) {
++	t.Setenv("DUBBO_GRPC_LRS", "true")
++	cases := []struct {
++		name   string
++		mutate func(*loadstats.LoadStatsRequest)
++		code   codes.Code
++	}{
++		{"negative duration", func(r *loadstats.LoadStatsRequest) {
++			r.ClusterStats[0].LoadReportInterval = durationpb.New(-time.Second)
++		}, codes.InvalidArgument},
++		{"invalid nanos", func(r *loadstats.LoadStatsRequest) { r.ClusterStats[0].LoadReportInterval.Nanos = 1_000_000_000 }, codes.InvalidArgument},
++		{"invalid duration sign", func(r *loadstats.LoadStatsRequest) { r.ClusterStats[0].LoadReportInterval.Nanos = -1 }, codes.InvalidArgument},
++		{"zero duration", func(r *loadstats.LoadStatsRequest) { r.ClusterStats[0].LoadReportInterval = durationpb.New(0) }, codes.InvalidArgument},
++		{"missing duration", func(r *loadstats.LoadStatsRequest) { r.ClusterStats[0].LoadReportInterval = nil }, codes.InvalidArgument},
++		{"duration overflow", func(r *loadstats.LoadStatsRequest) { r.ClusterStats[0].LoadReportInterval.Seconds = math.MaxInt64 }, codes.InvalidArgument},
++		{"interval bounds", func(r *loadstats.LoadStatsRequest) {
++			r.ClusterStats[0].LoadReportInterval = durationpb.New(time.Hour + time.Nanosecond)
++		}, codes.InvalidArgument},
++		{"duplicate cluster", func(r *loadstats.LoadStatsRequest) {
++			r.ClusterStats = append(r.ClusterStats, proto.Clone(r.ClusterStats[0]).(*endpoint.ClusterStats))
++		}, codes.InvalidArgument},
++		{"duplicate locality", func(r *loadstats.LoadStatsRequest) {
++			c := r.ClusterStats[0]
++			c.UpstreamLocalityStats = append(c.UpstreamLocalityStats, proto.Clone(c.UpstreamLocalityStats[0]).(*endpoint.UpstreamLocalityStats))
++		}, codes.InvalidArgument},
++		{"duplicate drop", func(r *loadstats.LoadStatsRequest) {
++			c := r.ClusterStats[0]
++			c.DroppedRequests = append(c.DroppedRequests, proto.Clone(c.DroppedRequests[0]).(*endpoint.ClusterStats_DroppedRequests))
++		}, codes.InvalidArgument},
++		{"drop exceeds total", func(r *loadstats.LoadStatsRequest) { r.ClusterStats[0].DroppedRequests[0].DroppedCount = 6 }, codes.InvalidArgument},
++		{"nil cluster", func(r *loadstats.LoadStatsRequest) { r.ClusterStats = append(r.ClusterStats, nil) }, codes.InvalidArgument},
++		{"nil locality", func(r *loadstats.LoadStatsRequest) {
++			r.ClusterStats[0].UpstreamLocalityStats = append(r.ClusterStats[0].UpstreamLocalityStats, nil)
++		}, codes.InvalidArgument},
++		{"uint64 overflow", func(r *loadstats.LoadStatsRequest) {
++			r.ClusterStats[0].UpstreamLocalityStats[0].TotalSuccessfulRequests = math.MaxUint64
++		}, codes.ResourceExhausted},
++		{"aggregate overflow", func(r *loadstats.LoadStatsRequest) {
++			for _, l := range r.ClusterStats[0].UpstreamLocalityStats {
++				l.TotalSuccessfulRequests = lrsMaxReportVolume / 2
++			}
++		}, codes.ResourceExhausted},
++		{"drop overflow", func(r *loadstats.LoadStatsRequest) { r.ClusterStats[0].TotalDroppedRequests = math.MaxUint64 }, codes.ResourceExhausted},
++		{"gauge overflow", func(r *loadstats.LoadStatsRequest) {
++			r.ClusterStats[0].UpstreamLocalityStats[0].TotalRequestsInProgress = math.MaxUint64
++		}, codes.ResourceExhausted},
++		{"NaN unsupported metric", func(r *loadstats.LoadStatsRequest) {
++			r.ClusterStats[0].UpstreamLocalityStats[0].CpuUtilization = &endpoint.UnnamedEndpointLoadMetricStats{TotalMetricValue: math.NaN()}
++		}, codes.InvalidArgument},
++		{"too many clusters", func(r *loadstats.LoadStatsRequest) {
++			for len(r.ClusterStats) <= lrsMaxClusters {
++				c := proto.Clone(r.ClusterStats[0]).(*endpoint.ClusterStats)
++				c.ClusterName = fmt.Sprint(len(r.ClusterStats))
++				r.ClusterStats = append(r.ClusterStats, c)
++			}
++		}, codes.ResourceExhausted},
++		{"too many localities across clusters", func(r *loadstats.LoadStatsRequest) {
++			base := r.ClusterStats[0]
++			base.UpstreamLocalityStats = nil
++			for i := 0; i < 513; i++ {
++				base.UpstreamLocalityStats = append(base.UpstreamLocalityStats, &endpoint.UpstreamLocalityStats{Locality: &core.Locality{Region: fmt.Sprint(i)}})
++			}
++			c := proto.Clone(base).(*endpoint.ClusterStats)
++			c.ClusterName = "second-cluster"
++			r.ClusterStats = append(r.ClusterStats, c)
++		}, codes.ResourceExhausted},
++		{"too many drops", func(r *loadstats.LoadStatsRequest) {
++			c := r.ClusterStats[0]
++			c.DroppedRequests = nil
++			for i := 0; i <= lrsMaxDrops; i++ {
++				c.DroppedRequests = append(c.DroppedRequests, &endpoint.ClusterStats_DroppedRequests{Category: fmt.Sprint(i)})
++			}
++		}, codes.ResourceExhausted},
++		{"report size", func(r *loadstats.LoadStatsRequest) {
++			r.ClusterStats[0].ClusterServiceName = strings.Repeat("x", lrsMaxReportBytes)
++		}, codes.ResourceExhausted},
++	}
++	h := newLRSHarness(t, true, lrsReportingInterval, lrsMaxStreams)
++	for _, tc := range cases {
++		t.Run(tc.name, func(t *testing.T) {
++			mt := monitortest.New(t)
++			stream, _ := lrsHandshake(t, h.conn, lrsReportingInterval)
++			r := lrsPayload()
++			tc.mutate(r)
++			lrsSend(t, stream, r)
++			lrsWantError(t, stream, tc.code, "")
++			mt.Assert("pilot_lrs_reports_total", nil, monitortest.Exactly(0))
++			mt.Assert("pilot_lrs_successful_requests_total", nil, monitortest.Exactly(0))
++			mt.Assert("pilot_lrs_requests_in_progress", nil, monitortest.Exactly(0))
++			mt.Assert("pilot_lrs_active_streams", nil, monitortest.Exactly(0))
++		})
++	}
++}
++
++func TestLRSSlotsCancellationAndShutdown(t *testing.T) {
++	t.Setenv("DUBBO_GRPC_LRS", "true")
++	mt := monitortest.New(t)
++	h := newLRSHarness(t, true, lrsReportingInterval, 2)
++	first, cancelFirst := lrsHandshake(t, h.conn, lrsReportingInterval)
++	second, _ := lrsHandshake(t, h.conn, lrsReportingInterval)
++	lrsSend(t, first, lrsPayload())
++	lrsSend(t, second, lrsPayload())
++	mt.Assert("pilot_lrs_requests_in_progress", nil, monitortest.Exactly(12))
++	extra, _ := lrsStream(t, h.conn)
++	lrsWantError(t, extra, codes.ResourceExhausted, "LRS stream limit exceeded")
++	cancelFirst()
++	mt.Assert("pilot_lrs_active_streams", nil, monitortest.Exactly(1))
++	mt.Assert("pilot_lrs_requests_in_progress", nil, monitortest.Exactly(6))
++	replacement, _ := lrsHandshake(t, h.conn, lrsReportingInterval)
++	if err := replacement.CloseSend(); err != nil {
++		t.Fatal(err)
++	}
++	if _, err := replacement.Recv(); err != io.EOF {
++		t.Fatalf("want EOF, got %v", err)
++	}
++	mt.Assert("pilot_lrs_active_streams", nil, monitortest.Exactly(1))
++	h.server.Stop()
++	mt.Assert("pilot_lrs_active_streams", nil, monitortest.Exactly(0))
++	mt.Assert("pilot_lrs_requests_in_progress", nil, monitortest.Exactly(0))
++	mt.Assert("pilot_lrs_successful_requests_total", nil, monitortest.Exactly(20))
++}
++
++func TestLRSInitialReceiveCancellationAndSlowReader(t *testing.T) {
++	t.Setenv("DUBBO_GRPC_LRS", "true")
++	mt := monitortest.New(t)
++	h := newLRSHarness(t, true, lrsReportingInterval, 1)
++	_, cancel := lrsStream(t, h.conn) // Does not send the mandatory first node.
++	mt.Assert("pilot_lrs_active_streams", nil, monitortest.Exactly(1))
++	cancel()
++	mt.Assert("pilot_lrs_active_streams", nil, monitortest.Exactly(0))
++	stream, cancel := lrsStream(t, h.conn)
++	lrsSend(t, stream, &loadstats.LoadStatsRequest{Node: lrsNode()})
++	// A client not reading the sole bounded response cannot create a periodic
++	// response queue or block another receive worker; incoming flood is rejected.
++	for i := 0; i < 5; i++ {
++		_ = stream.Send(&loadstats.LoadStatsRequest{})
++	}
++	mt.Assert("pilot_lrs_active_streams", nil, monitortest.Exactly(0))
++	if _, err := stream.Recv(); err != nil { // The single configuration was sent.
++		t.Fatal(err)
++	}
++	lrsWantError(t, stream, codes.ResourceExhausted, "LRS report rate exceeded")
++	cancel()
++	mt.Assert("pilot_lrs_reports_total", nil, monitortest.Exactly(0))
++}
++
++func TestLRSGaugeSnapshotsAndEOF(t *testing.T) {
++	t.Setenv("DUBBO_GRPC_LRS", "true")
++	mt := monitortest.New(t)
++	h := newLRSHarness(t, true, lrsReportingInterval, 2)
++	first, _ := lrsHandshake(t, h.conn, lrsReportingInterval)
++	second, _ := lrsHandshake(t, h.conn, lrsReportingInterval)
++	lrsSend(t, first, lrsPayload())
++	lrsSend(t, second, lrsPayload())
++	mt.Assert("pilot_lrs_requests_in_progress", nil, monitortest.Exactly(12))
++	update := lrsPayload()
++	update.ClusterStats[0].UpstreamLocalityStats[0].TotalRequestsInProgress = 1
++	update.ClusterStats[0].UpstreamLocalityStats[1].TotalRequestsInProgress = 0
++	lrsSend(t, first, update)
++	mt.Assert("pilot_lrs_requests_in_progress", nil, monitortest.Exactly(7))
++	lrsSend(t, first, &loadstats.LoadStatsRequest{})
++	mt.Assert("pilot_lrs_requests_in_progress", nil, monitortest.Exactly(6))
++	for _, stream := range []loadstats.LoadReportingService_StreamLoadStatsClient{first, second} {
++		if err := stream.CloseSend(); err != nil {
++			t.Fatal(err)
++		}
++		if _, err := stream.Recv(); err != io.EOF {
++			t.Fatal(err)
++		}
++	}
++	mt.Assert("pilot_lrs_requests_in_progress", nil, monitortest.Exactly(0))
++	mt.Assert("pilot_lrs_active_streams", nil, monitortest.Exactly(0))
++	mt.Assert("pilot_lrs_reports_total", nil, monitortest.Exactly(3))
++	mt.Assert("pilot_lrs_successful_requests_total", nil, monitortest.Exactly(30))
++}
++
++func TestLRSSlotsSharedAcrossRegistrations(t *testing.T) {
++	t.Setenv("DUBBO_GRPC_LRS", "true")
++	mt := monitortest.New(t)
++	h := newLRSHarness(t, true, lrsReportingInterval, 1)
++	_, cancel := lrsHandshake(t, h.conn, lrsReportingInterval)
++	listener := bufconn.Listen(1 << 20)
++	other := grpc.NewServer()
++	h.discovery.Register(other)
++	done := make(chan struct{})
++	go func() { defer close(done); _ = other.Serve(listener) }()
++	t.Cleanup(func() { other.Stop(); _ = listener.Close(); <-done })
++	conn, err := grpc.NewClient("passthrough:///other-lrs.test", grpc.WithTransportCredentials(insecure.NewCredentials()),
++		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) { return listener.DialContext(ctx) }))
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { _ = conn.Close() })
++	stream, _ := lrsStream(t, conn)
++	lrsWantError(t, stream, codes.ResourceExhausted, "LRS stream limit exceeded")
++	cancel()
++	mt.Assert("pilot_lrs_active_streams", nil, monitortest.Exactly(0))
++	stream, _ = lrsStream(t, conn)
++	// The shared permit is now free; plaintext authentication still fails closed.
++	lrsWantError(t, stream, codes.Unauthenticated, "LRS authentication required")
++	mt.Assert("pilot_lrs_active_streams", nil, monitortest.Exactly(0))
++}
++
++type lrsBlockedSend struct {
++	grpc.ServerStream
++	entered chan struct{}
++}
++
++func (s *lrsBlockedSend) SendMsg(any) error {
++	close(s.entered)
++	<-s.Context().Done()
++	return status.FromContextError(s.Context().Err()).Err()
++}
++
++func TestLRSBlockedSendCancellation(t *testing.T) {
++	t.Setenv("DUBBO_GRPC_LRS", "true")
++	mt := monitortest.New(t)
++	entered := make(chan struct{})
++	h := newLRSHarness(t, true, lrsReportingInterval, 1, grpc.StreamInterceptor(
++		func(srv any, stream grpc.ServerStream, _ *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
++			return handler(srv, &lrsBlockedSend{ServerStream: stream, entered: entered})
++		}))
++	stream, cancel := lrsStream(t, h.conn)
++	lrsSend(t, stream, &loadstats.LoadStatsRequest{Node: lrsNode()})
++	select {
++	case <-entered:
++	case <-time.After(5 * time.Second):
++		t.Fatal("handler did not enter the backpressured send")
++	}
++	mt.Assert("pilot_lrs_active_streams", nil, monitortest.Exactly(1))
++	cancel()
++	mt.Assert("pilot_lrs_active_streams", nil, monitortest.Exactly(0))
++	mt.Assert("pilot_lrs_requests_in_progress", nil, monitortest.Exactly(0))
++	mt.Assert("pilot_lrs_reports_total", nil, monitortest.Exactly(0))
++}
++
++func TestLRSInternalIntervalAndCumulativeBounds(t *testing.T) {
++	t.Setenv("DUBBO_GRPC_LRS", "true")
++	h := newLRSHarness(t, true, time.Millisecond, 1)
++	stream, _ := lrsHandshake(t, h.conn, time.Millisecond)
++	_ = stream.CloseSend()
++	if _, err := stream.Recv(); err != io.EOF {
++		t.Fatal(err)
++	}
++	// Edge states cannot be reached cheaply via billions of real batches.
++	// Test the cumulative guard in isolation; rejection must precede all metric
++	// writes. Actual metrics above are verified only via the real exporter.
++	m := &lrsMetricState{totals: [5]uint64{0, lrsMaxMetricValue, 0, 0, 0}}
++	if err := m.record(lrsBatch{reports: 1, success: 1}, 0); status.Code(err) != codes.ResourceExhausted || m.totals[0] != 0 {
++		t.Fatal("cumulative overflow partially recorded a batch")
++	}
++	m = &lrsMetricState{inProgress: lrsMaxMetricValue}
++	if err := m.record(lrsBatch{inProgress: 1}, 0); status.Code(err) != codes.ResourceExhausted {
++		t.Fatal("global gauge overflow was not rejected")
++	}
++}
+diff --git a/pilot/pkg/xds/lrs_ads_test.go b/pilot/pkg/xds/lrs_ads_test.go
+new file mode 100644
+index 0000000000..1c18e51277
+--- /dev/null
++++ b/pilot/pkg/xds/lrs_ads_test.go
+@@ -0,0 +1,130 @@
++// Copyright Istio Authors
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//     http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++package xds_test
++
++import (
++	"context"
++	"io"
++	"net"
++	"testing"
++	"time"
++
++	core "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
++	discovery "github.com/envoyproxy/go-control-plane/envoy/service/discovery/v3"
++	loadstats "github.com/envoyproxy/go-control-plane/envoy/service/load_stats/v3"
++	"google.golang.org/grpc"
++	"google.golang.org/grpc/codes"
++	"google.golang.org/grpc/credentials/insecure"
++	"google.golang.org/grpc/status"
++
++	"istio.io/istio/pilot/pkg/features"
++	"istio.io/istio/pilot/pkg/model"
++	"istio.io/istio/pilot/pkg/xds"
++	xdsfake "istio.io/istio/pilot/test/xds"
++	"istio.io/istio/pkg/monitoring/monitortest"
++	"istio.io/istio/pkg/security"
++	"istio.io/istio/pkg/test"
++)
++
++// Transport/authentication coverage with real TLS is in lrs_test.go. This test
++// uses a test-only authenticator on the fake control plane to exercise actual
++// ADS pushes and LRS on the very same HTTP/2 connection, without live Kubernetes.
++type lrsADSAuthenticator struct{}
++
++func (lrsADSAuthenticator) AuthenticatorType() string { return "LRS-ADS-test" }
++
++func (lrsADSAuthenticator) Authenticate(security.AuthContext) (*security.Caller, error) {
++	return &security.Caller{Identities: []string{"spiffe://cluster.local/ns/default/sa/test"}}, nil
++}
++
++func TestLRSDoesNotAffectADS(t *testing.T) {
++	for _, enabled := range []string{"false", "true"} {
++		t.Run(enabled, func(t *testing.T) {
++			t.Setenv("DUBBO_GRPC_LRS", enabled)
++			test.SetForTest(t, &features.XDSAuth, true)
++			test.SetForTest(t, &security.AuthPlaintext, true)
++			s := xdsfake.NewFakeDiscoveryServer(t, xdsfake.FakeOptions{})
++			s.Discovery.Authenticators = []security.Authenticator{lrsADSAuthenticator{}}
++			conn, err := grpc.NewClient("passthrough:///lrs-ads.test", grpc.WithTransportCredentials(insecure.NewCredentials()),
++				grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) { return s.BufListener.DialContext(ctx) }))
++			if err != nil {
++				t.Fatal(err)
++			}
++			ads := xds.NewAdsTest(t, conn).WithMetadata(model.NodeMetadata{
++				Namespace: "default", ServiceAccount: "test", IstioVersion: "1.31.1"})
++			initial := ads.RequestResponseAck(t, nil)
++			ads.ExpectNoResponse(t)
++			clients := s.Discovery.AllClients()
++			if len(clients) != 1 {
++				t.Fatalf("want one ADS connection, got %d", len(clients))
++			}
++			inbound := s.Discovery.InboundUpdates.Load()
++			committed := s.Discovery.CommittedUpdates.Load()
++			mt := monitortest.New(t)
++			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
++			defer cancel()
++			lrs, err := loadstats.NewLoadReportingServiceClient(conn).StreamLoadStats(ctx)
++			if err != nil {
++				t.Fatal(err)
++			}
++			node := &core.Node{Id: ads.ID, Metadata: (&model.NodeMetadata{
++				Namespace: "default", ServiceAccount: "test", IstioVersion: "1.31.1"}).ToStruct()}
++			_ = lrs.Send(&loadstats.LoadStatsRequest{Node: node})
++			resp, err := lrs.Recv()
++			if enabled == "false" {
++				if status.Code(err) != codes.Unimplemented {
++					t.Fatalf("default-off LRS returned %v", err)
++				}
++			} else {
++				if err != nil || !resp.SendAllClusters || resp.LoadReportingInterval.AsDuration() != 10*time.Second {
++					t.Fatalf("LRS handshake failed: %v", err)
++				}
++				if err := lrs.CloseSend(); err != nil {
++					t.Fatal(err)
++				}
++				if _, err := lrs.Recv(); err != io.EOF {
++					t.Fatalf("LRS close failed: %v", err)
++				}
++				mt.Assert("pilot_lrs_active_streams", nil, monitortest.Exactly(0))
++				// A second LRS stream fails node authorization. Neither failure
++				// nor EOF may close, add, or reinitialize the ADS connection.
++				bad, err := loadstats.NewLoadReportingServiceClient(conn).StreamLoadStats(ctx)
++				if err != nil {
++					t.Fatal(err)
++				}
++				node.Metadata = (&model.NodeMetadata{Namespace: "default", ServiceAccount: "spoof", IstioVersion: "1.31.1"}).ToStruct()
++				_ = bad.Send(&loadstats.LoadStatsRequest{Node: node})
++				if _, err := bad.Recv(); status.Code(err) != codes.PermissionDenied {
++					t.Fatalf("spoofed node was not rejected: %v", err)
++				}
++				mt.Assert("pilot_lrs_active_streams", nil, monitortest.Exactly(0))
++			}
++			ads.ExpectNoResponse(t)
++			after := s.Discovery.AllClients()
++			if len(after) != 1 || after[0] != clients[0] || s.Discovery.InboundUpdates.Load() != inbound ||
++				s.Discovery.CommittedUpdates.Load() != committed {
++				t.Fatal("LRS changed ADS connections or triggered a configuration push")
++			}
++			// A real control-plane push still reaches the original ADS stream.
++			s.Discovery.ConfigUpdate(&model.PushRequest{Forced: true, Reason: model.NewReasonStats(model.UnknownTrigger)})
++			pushed := ads.ExpectResponse(t)
++			if pushed.Nonce == initial.Nonce {
++				t.Fatal("ADS did not receive a new push")
++			}
++			ads.Request(t, &discovery.DiscoveryRequest{ResponseNonce: pushed.Nonce, VersionInfo: pushed.VersionInfo})
++			ads.ExpectNoResponse(t)
++		})
++	}
++}

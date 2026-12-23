@@ -272,6 +272,9 @@ public @interface DubboReference {
      */
     String[] parameters() default {};
 
+    /** Preferred Triple request media type. */
+    String contentType() default "";
+
     /**
      * Application name
      *

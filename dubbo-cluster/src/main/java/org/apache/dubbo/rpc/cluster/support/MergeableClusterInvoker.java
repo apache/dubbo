@@ -88,7 +88,10 @@ public class MergeableClusterInvoker<T> extends AbstractClusterInvoker<T> {
                     .getMethod(invocation.getMethodName(), invocation.getParameterTypes())
                     .getReturnType();
         } catch (NoSuchMethodException e) {
-            returnType = null;
+            // A generated Triple stub invokes the Protobuf wire name (e.g. Unary),
+            // which need not match the Java method name. The stub carries the
+            // exact return type from its MethodDescriptor.
+            returnType = invocation instanceof RpcInvocation ? ((RpcInvocation) invocation).getReturnType() : null;
         }
 
         Map<String, Result> results = new HashMap<>();
@@ -101,7 +104,7 @@ public class MergeableClusterInvoker<T> extends AbstractClusterInvoker<T> {
                 if (e.isNoInvokerAvailableAfterFilter()) {
                     log.warn(
                             LoggerCodeConstants.CLUSTER_NO_VALID_PROVIDER,
-                            e.getCause().getMessage(),
+                            e.getCause() == null ? e.getMessage() : e.getCause().getMessage(),
                             "",
                             "No available provider for service" + getUrl().getServiceKey() + " on group "
                                     + invoker.getUrl().getGroup() + ", will continue to try another group.",
@@ -115,12 +118,16 @@ public class MergeableClusterInvoker<T> extends AbstractClusterInvoker<T> {
         Object result;
 
         List<Result> resultList = new ArrayList<>(results.size());
+        Throwable firstFailure = null;
 
         for (Map.Entry<String, Result> entry : results.entrySet()) {
             Result asyncResult = entry.getValue();
             try {
                 Result r = asyncResult.get(Integer.MAX_VALUE, TimeUnit.MILLISECONDS);
                 if (r.hasException()) {
+                    if (firstFailure == null) {
+                        firstFailure = r.getException();
+                    }
                     log.error(
                             LoggerCodeConstants.CLUSTER_FAILED_GROUP_MERGE,
                             "Invoke " + getGroupDescFromServiceKey(entry.getKey()) + " failed: "
@@ -136,11 +143,29 @@ public class MergeableClusterInvoker<T> extends AbstractClusterInvoker<T> {
         }
 
         if (resultList.isEmpty()) {
+            if (firstFailure != null) {
+                int code = firstFailure instanceof RpcException
+                        ? ((RpcException) firstFailure).getCode()
+                        : RpcException.UNKNOWN_EXCEPTION;
+                throw new RpcException(
+                        code,
+                        "Failed to invoke service " + getUrl().getServiceKey() + ", all groups failed: "
+                                + firstFailure.getMessage(),
+                        firstFailure);
+            }
+            if (results.isEmpty()) {
+                throw new RpcException(
+                        RpcException.NO_INVOKER_AVAILABLE_AFTER_FILTER,
+                        "No available provider for service " + getUrl().getServiceKey());
+            }
             return AsyncRpcResult.newDefaultAsyncResult(invocation);
         } else if (resultList.size() == 1) {
             return AsyncRpcResult.newDefaultAsyncResult(resultList.get(0).getValue(), invocation);
         }
 
+        if (returnType == null) {
+            throw new RpcException("Cannot resolve the return type for merger on " + invocation.getMethodName());
+        }
         if (returnType == void.class) {
             return AsyncRpcResult.newDefaultAsyncResult(invocation);
         }

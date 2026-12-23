@@ -24,6 +24,7 @@ import org.apache.dubbo.common.utils.StringUtils;
 import org.apache.dubbo.metadata.InstanceMetadataChangedListener;
 import org.apache.dubbo.metadata.MetadataInfo;
 import org.apache.dubbo.metadata.MetadataService;
+import org.apache.dubbo.metadata.RevisionResolver;
 import org.apache.dubbo.registry.client.ServiceDiscovery;
 import org.apache.dubbo.registry.support.RegistryManager;
 import org.apache.dubbo.remoting.http12.HttpStatus;
@@ -173,6 +174,27 @@ public class MetadataServiceDelegation implements MetadataService, Disposable {
     @Override
     public String getServiceDefinition(String serviceKey) {
         return "";
+    }
+
+    @Override
+    public String getMetadataRevision() {
+        // getLocalMetadata(revision) also serves historical revisions. Only the
+        // current, unambiguous snapshot can confirm which one this endpoint runs.
+        String revision = "";
+        for (ServiceDiscovery discovery : registryManager.getServiceDiscoveries()) {
+            MetadataInfo current = discovery.getLocalMetadata();
+            if (current == null || current.getServices().isEmpty()) {
+                continue;
+            }
+            String candidate = current.getRevision();
+            if (StringUtils.isEmpty(candidate)
+                    || RevisionResolver.EMPTY_REVISION.equals(candidate)
+                    || (!revision.isEmpty() && !revision.equals(candidate))) {
+                return "";
+            }
+            revision = candidate;
+        }
+        return revision;
     }
 
     @Override

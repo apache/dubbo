@@ -21,7 +21,8 @@ import org.apache.dubbo.common.config.Configuration;
 import org.apache.dubbo.common.constants.LoggerCodeConstants;
 import org.apache.dubbo.common.logger.FluentLogger;
 import org.apache.dubbo.common.utils.ClassUtils;
-import org.apache.dubbo.common.utils.ConcurrentHashMapUtils;
+import org.apache.dubbo.config.context.ConfigManager;
+import org.apache.dubbo.config.nested.TripleConfig;
 import org.apache.dubbo.remoting.ChannelHandler;
 import org.apache.dubbo.remoting.RemotingException;
 import org.apache.dubbo.remoting.RemotingServer;
@@ -29,10 +30,12 @@ import org.apache.dubbo.remoting.api.connection.AbstractConnectionClient;
 import org.apache.dubbo.remoting.http12.netty4.HttpWriteQueueHandler;
 import org.apache.dubbo.remoting.http3.netty4.NettyHttp3FrameCodec;
 import org.apache.dubbo.remoting.http3.netty4.NettyHttp3ProtocolSelectorHandler;
+import org.apache.dubbo.remoting.transport.AbstractPeer;
 import org.apache.dubbo.remoting.transport.ChannelHandlerAdapter;
 import org.apache.dubbo.remoting.transport.netty4.NettyHttp3Server;
 import org.apache.dubbo.remoting.utils.UrlUtils;
 import org.apache.dubbo.rpc.Constants;
+import org.apache.dubbo.rpc.model.FrameworkModel;
 import org.apache.dubbo.rpc.model.ScopeModelUtil;
 import org.apache.dubbo.rpc.protocol.tri.h3.Http3ClientFrameCodec;
 import org.apache.dubbo.rpc.protocol.tri.h3.Http3TripleServerConnectionHandler;
@@ -40,6 +43,7 @@ import org.apache.dubbo.rpc.protocol.tri.h3.negotiation.Helper;
 
 import java.util.ArrayList;
 import java.util.Map;
+import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
@@ -81,14 +85,27 @@ public final class Http3Exchanger {
 
     public static RemotingServer bind(URL url) {
         if (isEnabled(url)) {
-            return ConcurrentHashMapUtils.computeIfAbsent(SERVERS, url.getAddress(), addr -> {
+            synchronized (SERVERS) {
+                String addr = url.getAddress();
+                RemotingServer server = SERVERS.get(addr);
+                if (server != null) {
+                    if (server.getUrl().getOrDefaultFrameworkModel() != url.getOrDefaultFrameworkModel()) {
+                        throw new IllegalStateException("Http3 address " + addr + " belongs to another framework");
+                    }
+                    if (server.isClosed() || ((AbstractPeer) server).isClosing()) {
+                        throw new IllegalStateException("Http3 server at " + addr + " is closing or closed");
+                    }
+                    return server;
+                }
                 try {
                     URL serverUrl = url.putAttribute(PIPELINE_CONFIGURATOR_KEY, configServerPipeline(url));
-                    return new NettyHttp3Server(serverUrl, HANDLER);
+                    server = new NettyHttp3Server(serverUrl, HANDLER);
+                    SERVERS.put(addr, server);
+                    return server;
                 } catch (RemotingException e) {
                     throw new RuntimeException(e);
                 }
-            });
+            }
         }
         return null;
     }
@@ -97,6 +114,7 @@ public final class Http3Exchanger {
         NettyHttp3ProtocolSelectorHandler selectorHandler =
                 new NettyHttp3ProtocolSelectorHandler(url, ScopeModelUtil.getFrameworkModel(url.getScopeModel()));
         return pipeline -> {
+            TripleConfig tripleConfig = ConfigManager.getProtocolOrDefault(url).getTripleOrDefault();
             pipeline.addLast(new Http3ServerConnectionHandler(new ChannelInitializer<QuicStreamChannel>() {
                 @Override
                 protected void initChannel(QuicStreamChannel ch) {
@@ -107,7 +125,8 @@ public final class Http3Exchanger {
                             .addLast(selectorHandler);
                 }
             }));
-            pipeline.addLast(new Http3TripleServerConnectionHandler());
+            pipeline.addLast(new Http3TripleServerConnectionHandler(
+                    tripleConfig.getMaxConnectionAgeOrDefault(), tripleConfig.getMaxConnectionAgeGraceOrDefault()));
         };
     }
 
@@ -138,16 +157,35 @@ public final class Http3Exchanger {
     }
 
     public static void close() {
-        if (SERVERS.isEmpty()) {
-            return;
-        }
-        ArrayList<RemotingServer> toClose = new ArrayList<>(SERVERS.values());
-        SERVERS.clear();
-        for (RemotingServer server : toClose) {
-            try {
-                server.close();
-            } catch (Throwable t) {
-                LOGGER.error(LoggerCodeConstants.PROTOCOL_ERROR_CLOSE_SERVER, "Close http3 server failed", t);
+        closeServers(null);
+    }
+
+    public static void close(FrameworkModel frameworkModel) {
+        closeServers(Objects.requireNonNull(frameworkModel, "frameworkModel"));
+    }
+
+    private static void closeServers(FrameworkModel frameworkModel) {
+        for (Map.Entry<String, RemotingServer> entry : new ArrayList<>(SERVERS.entrySet())) {
+            synchronized (SERVERS) {
+                RemotingServer server = SERVERS.get(entry.getKey());
+                try {
+                    // Keep ownership locked through close, and ignore replacements after the snapshot.
+                    if (server != entry.getValue()
+                            || frameworkModel != null
+                                    && server.getUrl().getOrDefaultFrameworkModel() != frameworkModel) {
+                        continue;
+                    }
+                    server.startClose();
+                    server.close();
+                    if (server.isClosed()) {
+                        SERVERS.remove(entry.getKey(), server);
+                    } else {
+                        throw new IllegalStateException("Http3 server at " + entry.getKey() + " is not closed");
+                    }
+                } catch (Throwable t) {
+                    // A failed or incomplete close must not release the address for another owner.
+                    LOGGER.error(LoggerCodeConstants.PROTOCOL_ERROR_CLOSE_SERVER, "Close http3 server failed", t);
+                }
             }
         }
     }

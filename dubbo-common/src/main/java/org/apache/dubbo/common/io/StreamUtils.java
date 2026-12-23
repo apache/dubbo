@@ -77,7 +77,7 @@ public final class StreamUtils {
 
             @Override
             public long skip(long len) throws IOException {
-                if (mPosition + len > mLimit) {
+                if (len > mLimit - mPosition) {
                     len = mLimit - mPosition;
                 }
 

@@ -1,0 +1,20 @@
+{
+  "format": "1",
+  "service": "org.apache.dubbo.js.interop.TripleInterop",
+  "method": "Unary",
+  "group": "interop",
+  "version": "2.1.0",
+  "legacy": "org.apache.dubbo.js.interop.LegacyService",
+  "legacyMethod": "describe",
+  "contentType": "application/grpc+proto",
+  "wrapperContentType": "application/triple+wrapper",
+  "fixedHessianContentType": "application/triple+hessian2",
+  "codecContentType": "application/vnd.triple.base64",
+  "protoJson": "{\"text\":\"OK\",\"count\":\"7\"}",
+  "proto": "0a024f4b1007",
+  "protoFrame": "00000000060a024f4b1007",
+  "jsonFrame": "00000000197b2274657874223a224f4b222c22636f756e74223a2237227d",
+  "legacyJson": "[\"Ada\",3]",
+  "wrapperFrame": "000000002a0a086865737369616e341204034164611201931a106a6176612e6c616e672e537472696e671a03696e74",
+  "wrapperReplyFrame": "00000000240a086865737369616e341206054164613a331a106a6176612e6c616e672e537472696e67"
+}

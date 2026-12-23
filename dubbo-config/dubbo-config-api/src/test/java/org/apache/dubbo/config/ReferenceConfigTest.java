@@ -38,6 +38,7 @@ import org.apache.dubbo.rpc.ProxyFactory;
 import org.apache.dubbo.rpc.cluster.filter.FilterChainBuilder;
 import org.apache.dubbo.rpc.cluster.support.registry.ZoneAwareClusterInvoker;
 import org.apache.dubbo.rpc.cluster.support.wrapper.ScopeClusterInvoker;
+import org.apache.dubbo.rpc.diagnostics.DiagnosticInvoker;
 import org.apache.dubbo.rpc.listener.ListenerInvokerWrapper;
 import org.apache.dubbo.rpc.model.ApplicationModel;
 import org.apache.dubbo.rpc.model.FrameworkModel;
@@ -507,11 +508,15 @@ class ReferenceConfigTest {
                             instanceof InjvmInvoker);
         }
         if (withFilter instanceof FilterChainBuilder.CallbackRegistrationInvoker) {
-            Invoker filterInvoker = ((FilterChainBuilder.CallbackRegistrationInvoker) withFilter).getFilterInvoker();
-            FilterChainBuilder.CopyOfFilterChainNode filterInvoker1 =
-                    (FilterChainBuilder.CopyOfFilterChainNode) filterInvoker;
-            ListenerInvokerWrapper originalInvoker = (ListenerInvokerWrapper) filterInvoker1.getOriginalInvoker();
-            Invoker invoker = originalInvoker.getInvoker();
+            Invoker<?> filterInvoker =
+                    ((FilterChainBuilder.CallbackRegistrationInvoker<?, ?>) withFilter).getFilterInvoker();
+            if (filterInvoker instanceof DiagnosticInvoker) {
+                filterInvoker = ((DiagnosticInvoker<?>) filterInvoker).getDelegate();
+            }
+            FilterChainBuilder.CopyOfFilterChainNode<?, ?, ?> filterNode =
+                    (FilterChainBuilder.CopyOfFilterChainNode<?, ?, ?>) filterInvoker;
+            ListenerInvokerWrapper<?> originalInvoker = (ListenerInvokerWrapper<?>) filterNode.getOriginalInvoker();
+            Invoker<?> invoker = originalInvoker.getInvoker();
             Assertions.assertTrue(invoker instanceof InjvmInvoker);
         }
         URL url = withFilter.getUrl();

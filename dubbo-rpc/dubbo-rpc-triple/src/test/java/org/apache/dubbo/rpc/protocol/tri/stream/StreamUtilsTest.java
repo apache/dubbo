@@ -18,10 +18,12 @@ package org.apache.dubbo.rpc.protocol.tri.stream;
 
 import org.apache.dubbo.common.utils.JsonUtils;
 import org.apache.dubbo.remoting.http12.HttpHeaderNames;
+import org.apache.dubbo.remoting.http12.HttpHeaders;
 import org.apache.dubbo.rpc.TriRpcStatus;
 import org.apache.dubbo.rpc.protocol.tri.TripleHeaderEnum;
 
 import java.nio.charset.StandardCharsets;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
@@ -32,8 +34,42 @@ import java.util.concurrent.TimeUnit;
 import io.netty.handler.codec.http2.DefaultHttp2Headers;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 class StreamUtilsTest {
+
+    @ParameterizedTest
+    @ValueSource(strings = {"content-length", "Content-Length"})
+    void preservesTransportContentLengthWhenWritingAttachments(String key) {
+        Map<String, Object> attachments = new HashMap<>();
+        attachments.put(key, "12");
+        attachments.put("app-metadata", "forwarded");
+        DefaultHttp2Headers h2Headers = new DefaultHttp2Headers();
+        HttpHeaders httpHeaders = HttpHeaders.create();
+        httpHeaders.set(HttpHeaderNames.CONTENT_LENGTH.getKey(), "42");
+
+        StreamUtils.putHeaders(h2Headers, attachments, true);
+        StreamUtils.putHeaders(httpHeaders, attachments, true);
+
+        Assertions.assertNull(h2Headers.get(HttpHeaderNames.CONTENT_LENGTH.getKey()));
+        Assertions.assertEquals("42", httpHeaders.getFirst(HttpHeaderNames.CONTENT_LENGTH.getKey()));
+        Assertions.assertEquals("forwarded", h2Headers.get("app-metadata"));
+        Assertions.assertEquals("forwarded", httpHeaders.getFirst("app-metadata"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"content-length", "Content-Length"})
+    void excludesContentLengthFromIncomingAttachments(String key) {
+        HttpHeaders headers = HttpHeaders.create();
+        headers.set(key, "42");
+        headers.set("app-metadata", "forwarded");
+
+        Assertions.assertEquals(
+                Collections.singletonMap("app-metadata", "forwarded"), StreamUtils.toAttachments(headers));
+        Assertions.assertTrue(
+                StreamUtils.toAttachments(Collections.singletonMap(key, "42")).isEmpty());
+    }
 
     @Test
     void encodeBase64ASCII() {

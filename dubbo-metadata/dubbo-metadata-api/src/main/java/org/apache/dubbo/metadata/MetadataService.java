@@ -164,6 +164,14 @@ public interface MetadataService {
 
     String getServiceDefinition(String serviceKey);
 
+    /**
+     * Current application metadata revision for a point-to-point probe.
+     * An empty result requires the caller to use the full V1 lookup.
+     */
+    default String getMetadataRevision() {
+        return "";
+    }
+
     MetadataInfo getMetadataInfo(String revision);
 
     List<MetadataInfo> getMetadataInfos();

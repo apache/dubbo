@@ -16,12 +16,18 @@
  */
 package org.apache.dubbo.rpc.protocol.tri.call;
 
+import org.apache.dubbo.common.URL;
+import org.apache.dubbo.common.diagnostics.DiagnosticSpan;
 import org.apache.dubbo.common.logger.ErrorTypeAwareLogger;
 import org.apache.dubbo.common.logger.LoggerFactory;
 import org.apache.dubbo.remoting.api.connection.AbstractConnectionClient;
+import org.apache.dubbo.remoting.api.connection.ConnectionStateProvider;
 import org.apache.dubbo.rpc.TriRpcStatus;
+import org.apache.dubbo.rpc.diagnostics.RpcDiagnostics;
 import org.apache.dubbo.rpc.model.FrameworkModel;
+import org.apache.dubbo.rpc.model.MethodDescriptor;
 import org.apache.dubbo.rpc.protocol.tri.RequestMetadata;
+import org.apache.dubbo.rpc.protocol.tri.TripleContentType;
 import org.apache.dubbo.rpc.protocol.tri.compressor.Compressor;
 import org.apache.dubbo.rpc.protocol.tri.compressor.Identity;
 import org.apache.dubbo.rpc.protocol.tri.stream.ClientStream;
@@ -31,7 +37,9 @@ import org.apache.dubbo.rpc.protocol.tri.transport.TripleWriteQueue;
 
 import java.io.InputStream;
 import java.util.Map;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.Executor;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import io.netty.handler.codec.http2.Http2Exception.StreamException;
 
@@ -47,14 +55,21 @@ public class TripleClientCall implements ClientCall, ClientStream.Listener {
     private final Executor executor;
     private final FrameworkModel frameworkModel;
     private final TripleWriteQueue writeQueue;
-    private RequestMetadata requestMetadata;
-    private ClientStream stream;
+    private volatile RequestMetadata requestMetadata;
+    private Compressor pendingCompressor;
+    private volatile ClientStream stream;
+    private final AtomicBoolean transportCancelled = new AtomicBoolean();
+    private final AtomicBoolean connectionReleased = new AtomicBoolean();
+    private volatile boolean connectionRetained;
     private ClientCall.Listener listener;
-    private boolean canceled;
+    private volatile boolean canceled;
+    private Throwable cancellationCause;
+    private boolean readyScheduled;
+    private boolean readyPending;
     private boolean headerSent;
     private boolean autoRequest = true;
     private int initialRequest = 1;
-    private boolean done;
+    private volatile boolean done;
     private boolean streamingResponse;
     private StreamException streamException;
 
@@ -87,6 +102,11 @@ public class TripleClientCall implements ClientCall, ClientStream.Listener {
     @Override
     public void onMessage(InputStream message, int messageLength, boolean isReturnTriException) {
         if (done) {
+            diagnostic(
+                    "transport.lateResponse",
+                    "failure",
+                    "LATE_RESPONSE",
+                    RpcDiagnostics.fields("messageLength", messageLength));
             LOGGER.warn(
                     PROTOCOL_STREAM_LISTENER,
                     "",
@@ -95,16 +115,29 @@ public class TripleClientCall implements ClientCall, ClientStream.Listener {
                             + requestMetadata.service + " method=" + requestMetadata.method.getMethodName());
             return;
         }
+        boolean decoded = false;
         try {
             // Use the new InputStream-based parseResponse method
             Object unpacked = requestMetadata.packableMethod.parseResponse(message, isReturnTriException);
+            decoded = true;
+            diagnostic(
+                    "codec.client.decode",
+                    "success",
+                    "",
+                    RpcDiagnostics.fields("messageLength", messageLength, "protocol", "tri"));
             listener.onMessage(unpacked, messageLength);
         } catch (Throwable t) {
+            diagnostic(
+                    decoded ? "callback.failure" : "codec.client.decode",
+                    "failure",
+                    decoded ? "RPC_ERROR" : "SERIALIZATION",
+                    RpcDiagnostics.fields(
+                            "protocol", "tri", "exceptionType", t.getClass().getName()));
             TriRpcStatus status = TriRpcStatus.INTERNAL
                     .withDescription("Deserialize response failed")
                     .withCause(t);
             cancelByLocal(status.asException());
-            listener.onClose(status, null, false);
+            onComplete(status, null, null, false);
             LOGGER.error(
                     PROTOCOL_FAILED_RESPONSE,
                     "",
@@ -134,10 +167,27 @@ public class TripleClientCall implements ClientCall, ClientStream.Listener {
             Map<String, Object> attachments,
             Map<CharSequence, String> excludeHeaders,
             boolean isReturnTriException) {
-        if (done) {
-            return;
+        synchronized (this) {
+            if (done) {
+                return;
+            }
+            done = true;
         }
-        done = true;
+        finishStreamResources(status.isOk() ? null : status.asException());
+        diagnostic(
+                "stream.complete",
+                status.isOk() ? "success" : "failure",
+                status.isOk()
+                        ? ""
+                        : status.code == TriRpcStatus.Code.CANCELLED
+                                ? "CANCELLED"
+                                : RpcDiagnostics.reason(status.asException()),
+                RpcDiagnostics.fields("status", status.code));
+        if (requestMetadata != null
+                && requestMetadata.method != null
+                && requestMetadata.method.getRpcType() != MethodDescriptor.RpcType.UNARY) {
+            RpcDiagnostics.streamCompleted(requestMetadata.diagnosticSpan, status.isOk() ? null : status.asException());
+        }
         try {
             listener.onClose(status, StreamUtils.toAttachments(attachments), isReturnTriException);
         } catch (Throwable t) {
@@ -152,36 +202,47 @@ public class TripleClientCall implements ClientCall, ClientStream.Listener {
     }
 
     /**
-     * Called when the stream becomes ready for writing.
-     * This method is invoked synchronously from the transport layer (AbstractTripleClientStream.onWritabilityChanged),
-     * and it asynchronously dispatches the callback to the business executor to avoid blocking the Netty EventLoop.
-     *
-     * <p>The call chain is:
-     * <pre>
-     * Netty channelWritabilityChanged
-     *   → AbstractTripleClientStream.onWritabilityChanged() [sync]
-     *   → TripleClientCall.onReady() [this method, schedules async execution]
-     *   → executor.execute(() → listener.onReady())
-     *   → ObserverToClientCallListenerAdapter.onReady() [triggers onReadyHandler]
-     * </pre>
+     * Writability and write completion can both signal readiness on the same stream.
+     * Run only one application writer at a time and retain a wakeup if readiness changes
+     * during a send. Never run the handler under the call lock.
      */
     @Override
     public void onReady() {
-        if (listener == null) {
-            return;
+        synchronized (this) {
+            if (listener == null || canceled || done) {
+                return;
+            }
+            readyPending = true;
+            if (readyScheduled) {
+                return;
+            }
+            readyScheduled = true;
         }
-        // ObserverToClientCallListenerAdapter.onReady() triggers the onReadyHandler.
-        // Note: We do NOT check isReady() here because of the async dispatch model.
-        // The handler is always called (following gRPC's "spurious notifications" semantics),
-        // and it should check isReady() internally via while(isReady()) { send(); }.
-        // Subsequent channelWritabilityChanged events will trigger onReady() again if needed.
-        executor.execute(() -> {
+        try {
+            executor.execute(this::notifyReady);
+        } catch (RuntimeException | Error failure) {
+            synchronized (this) {
+                readyScheduled = false;
+            }
+            throw failure;
+        }
+    }
+
+    private void notifyReady() {
+        for (; ; ) {
+            synchronized (this) {
+                if (!readyPending || canceled || done) {
+                    readyScheduled = false;
+                    return;
+                }
+                readyPending = false;
+            }
             try {
                 listener.onReady();
             } catch (Throwable t) {
                 LOGGER.warn(PROTOCOL_STREAM_LISTENER, "", "", "Error executing listener.onReady()", t);
             }
-        });
+        }
     }
 
     @Override
@@ -189,7 +250,23 @@ public class TripleClientCall implements ClientCall, ClientStream.Listener {
         if (done) {
             return;
         }
-        onCancelByRemote(TriRpcStatus.CANCELLED);
+        // Only reached when the stream channel dies with its connection (channelInactive).
+        // Report the transport failure as UNAVAILABLE with the disconnection reason so that
+        // callers and retry policies can treat it as retryable, matching gRPC semantics
+        // (grpc-java NettyClientHandler#channelInactive reports
+        // UNAVAILABLE "Network closed for unknown reason"). Stream-level RST_STREAM cancel
+        // from the remote keeps its own cancelByRemote path with CANCELLED.
+        onCancelByRemote(TriRpcStatus.UNAVAILABLE.withDescription("Connection closed"));
+    }
+
+    @Override
+    public int maxResponseBodySize() {
+        return requestMetadata.maxResponseBodySize;
+    }
+
+    @Override
+    public TripleContentType expectedContentType() {
+        return requestMetadata == null ? TripleContentType.LEGACY : requestMetadata.contentType;
     }
 
     @Override
@@ -204,31 +281,60 @@ public class TripleClientCall implements ClientCall, ClientStream.Listener {
 
     @Override
     public void cancelByLocal(Throwable t) {
-        if (canceled) {
+        synchronized (this) {
+            if (canceled) {
+                return;
+            }
+            cancellationCause = t;
+            canceled = true;
+        }
+        Throwable diagnosticFailure = t == null ? new CancellationException("Cancelled by client") : t;
+        diagnostic("transport.cancel", "failure", RpcDiagnostics.reason(diagnosticFailure), RpcDiagnostics.fields());
+        if (requestMetadata != null) {
+            RpcDiagnostics.streamCompleted(requestMetadata.diagnosticSpan, diagnosticFailure);
+        }
+        // A stream can exist before its first request header, especially for client streaming.
+        // Cancellation must also close that stream and prevent a later send from reviving the call.
+        cancelAllocatedStream(t);
+    }
+
+    private void cancelAllocatedStream(Throwable t) {
+        ClientStream allocated = stream;
+        if (allocated == null) {
+            finishStreamResources(t);
             return;
         }
-        // did not create stream
-        if (!headerSent) {
+        if (!transportCancelled.compareAndSet(false, true)) {
             return;
         }
-        canceled = true;
-        if (stream == null) {
-            return;
+        try {
+            if (t instanceof StreamException && ((StreamException) t).error().equals(FLOW_CONTROL_ERROR)) {
+                TriRpcStatus status = TriRpcStatus.CANCELLED
+                        .withCause(t)
+                        .withDescription("Due flowcontrol over pendingbytes, Cancelled by client");
+                allocated.cancelByLocal(status);
+                streamException = (StreamException) t;
+            } else {
+                TriRpcStatus status = TriRpcStatus.CANCELLED.withCause(t).withDescription("Cancelled by client");
+                allocated.cancelByLocal(status);
+            }
+            if (requestMetadata.cancellationContext != null) {
+                requestMetadata.cancellationContext.cancel(t);
+            }
+        } finally {
+            finishStreamResources(t);
         }
-        if (t instanceof StreamException && ((StreamException) t).error().equals(FLOW_CONTROL_ERROR)) {
-            TriRpcStatus status = TriRpcStatus.CANCELLED
-                    .withCause(t)
-                    .withDescription("Due flowcontrol over pendingbytes, Cancelled by client");
-            stream.cancelByLocal(status);
-            streamException = (StreamException) t;
-        } else {
-            TriRpcStatus status = TriRpcStatus.CANCELLED.withCause(t).withDescription("Cancelled by client");
-            stream.cancelByLocal(status);
-        }
-        TriRpcStatus status = TriRpcStatus.CANCELLED.withCause(t).withDescription("Cancelled by client");
-        stream.cancelByLocal(status);
-        if (requestMetadata.cancellationContext != null) {
-            requestMetadata.cancellationContext.cancel(t);
+    }
+
+    private void finishStreamResources(Throwable cause) {
+        try {
+            if (requestMetadata != null && requestMetadata.streamCancellation != null) {
+                requestMetadata.streamCancellation.cancel(cause);
+            }
+        } finally {
+            if (connectionRetained && connectionReleased.compareAndSet(false, true)) {
+                connectionClient.release();
+            }
         }
     }
 
@@ -244,21 +350,59 @@ public class TripleClientCall implements ClientCall, ClientStream.Listener {
         } else if (canceled) {
             throw new IllegalStateException("Call already canceled");
         }
-        if (!headerSent) {
-            headerSent = true;
-            stream.sendHeader(requestMetadata.toHeaders());
-        }
         final byte[] data;
+        boolean encoded = false;
+        SerializedRequest.ByteCopy requestCopy = null;
+        boolean copyHandedOff = false;
         try {
-            data = requestMetadata.packableMethod.packRequest(message);
+            byte[] retained = requestMetadata.retryAttempt == null
+                    ? null
+                    : requestMetadata.retryAttempt.getState().getRequest();
+            if (retained == null && message instanceof SerializedRequest)
+                requestCopy = ((SerializedRequest) message).copyForSend();
+            data = retained != null
+                    ? retained
+                    : requestCopy != null ? requestCopy.bytes : requestMetadata.packableMethod.packRequest(message);
+            if (requestMetadata.contentType.isHttp() && data.length > requestMetadata.maxBodySize) {
+                throw TriRpcStatus.fromCode(TriRpcStatus.Code.RESOURCE_EXHAUSTED)
+                        .withDescription("Triple HTTP request too large")
+                        .asException();
+            }
+            if (!headerSent) {
+                headerSent = true;
+                stream.sendHeader(requestMetadata.toHeaders());
+            }
+            if (retained == null && requestMetadata.retryAttempt != null) {
+                requestMetadata.retryAttempt.getState().remember(data);
+            }
+            diagnostic(
+                    "codec.client.encode",
+                    "success",
+                    "",
+                    RpcDiagnostics.fields("protocol", "tri", "messageLength", data.length));
             int compressed = Identity.MESSAGE_ENCODING.equals(requestMetadata.compressor.getMessageEncoding()) ? 0 : 1;
             final byte[] compress = requestMetadata.compressor.compress(data);
+            encoded = true;
+            final SerializedRequest.ByteCopy writeCopy = requestCopy;
             stream.sendMessage(compress, compressed).addListener(f -> {
+                if (writeCopy != null) writeCopy.close();
+                diagnostic(
+                        "transport.write",
+                        f.isSuccess() ? "success" : "failure",
+                        f.isSuccess() ? "" : "NETWORK",
+                        RpcDiagnostics.fields());
                 if (!f.isSuccess()) {
                     cancelByLocal(f.cause());
                 }
             });
+            copyHandedOff = true;
         } catch (Throwable t) {
+            diagnostic(
+                    encoded ? "transport.write" : "codec.client.encode",
+                    "failure",
+                    encoded ? "NETWORK" : "SERIALIZATION",
+                    RpcDiagnostics.fields(
+                            "protocol", "tri", "exceptionType", t.getClass().getName()));
             LOGGER.error(
                     PROTOCOL_FAILED_SERIALIZE_TRIPLE,
                     "",
@@ -268,12 +412,18 @@ public class TripleClientCall implements ClientCall, ClientStream.Listener {
                             requestMetadata.service, requestMetadata.method.getMethodName()),
                     t);
             cancelByLocal(t);
-            listener.onClose(
-                    TriRpcStatus.INTERNAL
-                            .withDescription("Serialize request failed")
-                            .withCause(t),
+            TriRpcStatus failure = TriRpcStatus.getStatus(t);
+            onComplete(
+                    failure.code == TriRpcStatus.Code.RESOURCE_EXHAUSTED
+                            ? failure
+                            : TriRpcStatus.INTERNAL
+                                    .withDescription("Serialize request failed")
+                                    .withCause(t),
+                    null,
                     null,
                     false);
+        } finally {
+            if (!copyHandedOff && requestCopy != null) requestCopy.close();
         }
     }
     // stream listener end
@@ -295,30 +445,89 @@ public class TripleClientCall implements ClientCall, ClientStream.Listener {
 
     @Override
     public void setCompression(String compression) {
-        requestMetadata.compressor = Compressor.getCompressor(frameworkModel, compression);
+        Compressor selected = Compressor.getCompressor(frameworkModel, compression);
+        synchronized (this) {
+            pendingCompressor = selected;
+            if (requestMetadata != null) requestMetadata.compressor = selected;
+        }
+    }
+
+    private ClientStream createStream(RequestMetadata metadata) {
+        if (metadata.http1 != null) return metadata.http1.open(this, executor);
+        for (ClientStreamFactory factory : frameworkModel.getActivateExtensions(ClientStreamFactory.class)) {
+            ClientStream candidate =
+                    factory.createClientStream(connectionClient, frameworkModel, executor, this, writeQueue);
+            if (candidate != null) return candidate;
+        }
+        throw new IllegalStateException("No available ClientStreamFactory");
     }
 
     @Override
     public void start(RequestMetadata metadata, ClientCall.Listener responseListener) {
         // Set listener BEFORE creating stream, so onReady() can access it
-        this.requestMetadata = metadata;
-        this.listener = responseListener;
-        this.streamingResponse = responseListener.streamingResponse();
-
-        ClientStream stream;
-        for (ClientStreamFactory factory : frameworkModel.getActivateExtensions(ClientStreamFactory.class)) {
-            stream = factory.createClientStream(connectionClient, frameworkModel, executor, this, writeQueue);
-            if (stream != null) {
-                // Set this.stream BEFORE initStream() to avoid race condition:
-                // initStream() triggers onReady callback asynchronously, which may execute
-                // in another thread before this.stream is set if we set it after initStream().
-                // This would cause isReady() to return false because it checks stream == null.
-                this.stream = stream;
-                stream.initStream();
-                return;
-            }
+        synchronized (this) {
+            if (pendingCompressor != null) metadata.compressor = pendingCompressor;
+            this.requestMetadata = metadata;
+            this.listener = responseListener;
+            this.streamingResponse = responseListener.streamingResponse();
         }
-        throw new IllegalStateException("No available ClientStreamFactory");
+
+        try {
+            // Native xDS address withdrawal retires an Invoker, not its already dispatched calls.
+            // Each call keeps the physical connection alive until its own terminal/cancel event.
+            URL connectionUrl = connectionClient == null ? null : connectionClient.getUrl();
+            synchronized (this) {
+                if (!canceled
+                        && !done
+                        && connectionUrl != null
+                        && Boolean.TRUE.equals(connectionUrl.getAttribute(ConnectionStateProvider.BACKOFF_ATTRIBUTE))) {
+                    if (!connectionClient.retain()) {
+                        throw TriRpcStatus.UNAVAILABLE
+                                .withDescription("Native connection has been retired")
+                                .asException();
+                    }
+                    connectionRetained = true;
+                }
+            }
+            ClientStream stream = createStream(metadata);
+            // Set this.stream BEFORE initStream() to avoid race condition:
+            // initStream() triggers onReady callback asynchronously, which may execute
+            // in another thread before this.stream is set if we set it after initStream().
+            // This would cause isReady() to return false because it checks stream == null.
+            this.stream = stream;
+            stream.initStream();
+            diagnostic("stream.open", "success", "", RpcDiagnostics.fields("protocol", "tri"));
+            if (metadata.streamCancellation != null) {
+                metadata.streamCancellation.addListener(ignored -> {
+                    Throwable cause = metadata.streamCancellation.getCancellationCause();
+                    if (cause != null && !done) {
+                        cancelByLocal(cause);
+                        TriRpcStatus status = TriRpcStatus.getStatus(cause);
+                        TriRpcStatus terminal = status.code == TriRpcStatus.Code.UNKNOWN
+                                ? TriRpcStatus.CANCELLED.withCause(cause)
+                                : status;
+                        executor.execute(() -> onComplete(terminal, null, null, false));
+                    }
+                });
+            }
+            if (canceled && !done) {
+                cancelAllocatedStream(cancellationCause);
+            }
+
+        } catch (RuntimeException | Error error) {
+            try {
+                cancelByLocal(error);
+            } finally {
+                if (responseListener instanceof DeadlineClientCallListener)
+                    ((DeadlineClientCallListener) responseListener).startFailed();
+            }
+            throw error;
+        }
+    }
+
+    private void diagnostic(String phase, String outcome, String reason, Map<String, ?> details) {
+        DiagnosticSpan.observe(
+                requestMetadata == null ? null : requestMetadata.diagnosticSpan, phase, outcome, reason, details);
     }
 
     @Override

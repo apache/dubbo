@@ -23,14 +23,22 @@ import org.apache.dubbo.common.ssl.AuthPolicy;
 import org.apache.dubbo.common.ssl.Cert;
 import org.apache.dubbo.common.ssl.CertManager;
 import org.apache.dubbo.common.ssl.ProviderCert;
+import org.apache.dubbo.common.ssl.impl.SSLConfigCertProvider;
+import org.apache.dubbo.remoting.transport.netty4.ssl.RefreshingTcpSslContexts.PreparedClientCert;
+import org.apache.dubbo.remoting.transport.netty4.ssl.RefreshingTcpSslContexts.PreparedServerCert;
+import org.apache.dubbo.rpc.model.ApplicationModel;
 
 import javax.net.ssl.SSLException;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.net.SocketAddress;
 import java.security.Provider;
 import java.security.Security;
+import java.util.concurrent.Executor;
+import java.util.function.Supplier;
 
+import io.netty.buffer.ByteBufAllocator;
 import io.netty.handler.codec.http2.Http2SecurityUtil;
 import io.netty.handler.ssl.ApplicationProtocolConfig;
 import io.netty.handler.ssl.ApplicationProtocolNames;
@@ -38,6 +46,7 @@ import io.netty.handler.ssl.ClientAuth;
 import io.netty.handler.ssl.OpenSsl;
 import io.netty.handler.ssl.SslContext;
 import io.netty.handler.ssl.SslContextBuilder;
+import io.netty.handler.ssl.SslHandler;
 import io.netty.handler.ssl.SslProvider;
 import io.netty.handler.ssl.SupportedCipherSuiteFilter;
 
@@ -46,6 +55,54 @@ import static org.apache.dubbo.common.constants.LoggerCodeConstants.TRANSPORT_FA
 public class SslContexts {
 
     private static final ErrorTypeAwareLogger logger = LoggerFactory.getErrorTypeAwareLogger(SslContexts.class);
+
+    public static SslContext buildServerSslContext(URL url, ProviderCert providerCert) {
+        if (providerCert instanceof PreparedServerCert) {
+            return ((PreparedServerCert) providerCert).context;
+        }
+        if (providerCert.getClass() != ProviderCert.class) {
+            return buildServerSslContext(providerCert);
+        }
+        return getContextCache(url).getServer(providerCert);
+    }
+
+    public static ProviderCert getServerCertificate(URL url, SocketAddress peer) {
+        CertManager manager = certManager(url);
+        int interval = refreshInterval(url);
+        if (interval <= 0) {
+            return manager.getProviderConnectionConfig(url, peer);
+        }
+        RefreshingTcpSslContexts existing =
+                url.getOrDefaultApplicationModel().getBeanFactory().getBean(RefreshingTcpSslContexts.class);
+        if ((existing == null || !existing.hasServer()) && !hasServerIdentity(url)) {
+            return manager.getProviderConnectionConfig(url, peer);
+        }
+        return manager.getProviderConnectionConfig(
+                url,
+                peer,
+                provider -> provider.getClass() == SSLConfigCertProvider.class
+                        ? refreshingContexts(url).server(() -> provider.getProviderConnectionConfig(url), interval)
+                        : provider.getProviderConnectionConfig(url, peer));
+    }
+
+    public static void prepareServerRefresh(URL url) {
+        int interval = refreshInterval(url);
+        if (interval > 0 && hasServerIdentity(url)) {
+            SSLConfigCertProvider provider = new SSLConfigCertProvider();
+            refreshingContexts(url).server(() -> provider.getProviderConnectionConfig(url), interval);
+        }
+    }
+
+    public static SslHandler newServerSslHandler(URL url, SslContext context, ByteBufAllocator allocator) {
+        ApplicationModel application = url.getOrDefaultApplicationModel();
+        Executor executor = application
+                .getBeanFactory()
+                .getOrRegisterBean(ServerTlsHandshakeExecutor.class)
+                .executor();
+        SslHandler handler = executor == null ? context.newHandler(allocator) : context.newHandler(allocator, executor);
+        handler.setHandshakeTimeoutMillis(handshakeTimeout(url));
+        return handler;
+    }
 
     public static SslContext buildServerSslContext(ProviderCert providerConnectionConfig) {
         SslContextBuilder sslClientContextBuilder;
@@ -73,6 +130,9 @@ public class SslContexts {
                     sslClientContextBuilder.clientAuth(ClientAuth.OPTIONAL);
                 }
             }
+            if (providerConnectionConfig.getTrustManagerFactory() != null) {
+                sslClientContextBuilder.trustManager(providerConnectionConfig.getTrustManagerFactory());
+            }
         } catch (Exception e) {
             throw new IllegalArgumentException("Could not find certificate file or the certificate is invalid.", e);
         } finally {
@@ -81,6 +141,10 @@ public class SslContexts {
             safeCloseStream(serverPrivateKeyPathStream);
         }
         try {
+            String[] protocols = providerConnectionConfig.getApplicationProtocols();
+            if (protocols.length == 0) {
+                protocols = new String[] {ApplicationProtocolNames.HTTP_2, ApplicationProtocolNames.HTTP_1_1};
+            }
             return sslClientContextBuilder
                     .sslProvider(findSslProvider())
                     .ciphers(Http2SecurityUtil.CIPHERS, SupportedCipherSuiteFilter.INSTANCE)
@@ -88,8 +152,7 @@ public class SslContexts {
                             ApplicationProtocolConfig.Protocol.ALPN,
                             ApplicationProtocolConfig.SelectorFailureBehavior.NO_ADVERTISE,
                             ApplicationProtocolConfig.SelectedListenerFailureBehavior.ACCEPT,
-                            ApplicationProtocolNames.HTTP_2,
-                            ApplicationProtocolNames.HTTP_1_1))
+                            protocols))
                     .build();
         } catch (SSLException e) {
             throw new IllegalStateException("Build SslSession failed.", e);
@@ -97,13 +160,71 @@ public class SslContexts {
     }
 
     public static SslContext buildClientSslContext(URL url) {
-        CertManager certManager =
-                url.getOrDefaultFrameworkModel().getBeanFactory().getBean(CertManager.class);
-        Cert consumerConnectionConfig = certManager.getConsumerConnectionConfig(url);
-        if (consumerConnectionConfig == null) {
-            return null;
-        }
+        return clientSslContexts(url).get();
+    }
 
+    public static Supplier<SslContext> clientSslContexts(URL url) {
+        int interval = refreshInterval(url);
+        CertManager manager = certManager(url);
+        Cert consumerConnectionConfig = interval <= 0 || !hasClientIdentity(url)
+                ? manager.getConsumerConnectionConfig(url)
+                : manager.getConsumerConnectionConfig(
+                        url,
+                        provider -> provider.getClass() == SSLConfigCertProvider.class
+                                ? new PreparedClientCert(refreshingContexts(url)
+                                        .client(() -> provider.getConsumerConnectionConfig(url), interval))
+                                : provider.getConsumerConnectionConfig(url));
+        if (consumerConnectionConfig instanceof PreparedClientCert) {
+            return ((PreparedClientCert) consumerConnectionConfig).context;
+        }
+        if (consumerConnectionConfig == null || !consumerConnectionConfig.isTlsEnabled()) {
+            return () -> null;
+        }
+        SslContext context;
+        if (consumerConnectionConfig.getClass() == Cert.class && consumerConnectionConfig.getTrustCert() != null) {
+            context = getContextCache(url).getClient(consumerConnectionConfig);
+        } else {
+            context = buildClientSslContext(consumerConnectionConfig);
+        }
+        return () -> context;
+    }
+
+    private static CertManager certManager(URL url) {
+        return url.getOrDefaultFrameworkModel().getBeanFactory().getBean(CertManager.class);
+    }
+
+    private static int refreshInterval(URL url) {
+        return url.getOrDefaultApplicationModel()
+                .modelEnvironment()
+                .getConfiguration()
+                .getInt("dubbo.ssl.refresh-interval-ms", 0);
+    }
+
+    public static int handshakeTimeout(URL url) {
+        return url.getPositiveParameter("ssl.handshake.timeout", 10000);
+    }
+
+    private static boolean hasServerIdentity(URL url) {
+        return url.getOrDefaultApplicationModel()
+                .getApplicationConfigManager()
+                .getSsl()
+                .map(config -> config.getServerKeyCertChainPath() != null && config.getServerPrivateKeyPath() != null)
+                .orElse(false);
+    }
+
+    private static boolean hasClientIdentity(URL url) {
+        return url.getOrDefaultApplicationModel()
+                .getApplicationConfigManager()
+                .getSsl()
+                .map(config -> config.getClientKeyCertChainPath() != null && config.getClientPrivateKeyPath() != null)
+                .orElse(false);
+    }
+
+    private static RefreshingTcpSslContexts refreshingContexts(URL url) {
+        return url.getOrDefaultApplicationModel().getBeanFactory().getOrRegisterBean(RefreshingTcpSslContexts.class);
+    }
+
+    static SslContext buildClientSslContext(Cert consumerConnectionConfig) {
         SslContextBuilder builder = SslContextBuilder.forClient();
         InputStream clientTrustCertCollectionPath = null;
         InputStream clientCertChainFilePath = null;
@@ -112,6 +233,17 @@ public class SslContexts {
             clientTrustCertCollectionPath = consumerConnectionConfig.getTrustCertInputStream();
             if (clientTrustCertCollectionPath != null) {
                 builder.trustManager(clientTrustCertCollectionPath);
+            }
+            if (consumerConnectionConfig.getTrustManagerFactory() != null) {
+                builder.trustManager(consumerConnectionConfig.getTrustManagerFactory());
+            }
+            String[] protocols = consumerConnectionConfig.getApplicationProtocols();
+            if (protocols.length > 0) {
+                builder.applicationProtocolConfig(new ApplicationProtocolConfig(
+                        ApplicationProtocolConfig.Protocol.ALPN,
+                        ApplicationProtocolConfig.SelectorFailureBehavior.NO_ADVERTISE,
+                        ApplicationProtocolConfig.SelectedListenerFailureBehavior.ACCEPT,
+                        protocols));
             }
 
             clientCertChainFilePath = consumerConnectionConfig.getKeyCertChainInputStream();
@@ -136,6 +268,10 @@ public class SslContexts {
         } catch (SSLException e) {
             throw new IllegalStateException("Build SslSession failed.", e);
         }
+    }
+
+    private static TcpSslContextCache getContextCache(URL url) {
+        return url.getOrDefaultApplicationModel().getBeanFactory().getOrRegisterBean(TcpSslContextCache.class);
     }
 
     /**

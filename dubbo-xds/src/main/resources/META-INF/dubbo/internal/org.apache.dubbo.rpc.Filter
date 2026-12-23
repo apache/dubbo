@@ -1,0 +1,1 @@
+xds-managed-provider=org.apache.dubbo.xds.managed.ManagedProviderFilter

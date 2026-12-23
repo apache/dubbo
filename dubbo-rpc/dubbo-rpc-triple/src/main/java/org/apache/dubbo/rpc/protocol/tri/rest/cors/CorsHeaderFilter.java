@@ -71,6 +71,17 @@ public class CorsHeaderFilter extends RestHeaderFilterAdapter {
             RpcInvocation invocation,
             HttpRequest request,
             HttpResponse response) throws RpcException {
+        applyCors(request, response);
+    }
+
+    /** OPTIONS can finish in the mapping layer before normal request filters run. */
+    public static void handlePreflight(HttpRequest request, HttpResponse response) {
+        if (isPreFlightRequest(request, request.header(ORIGIN))) {
+            applyCors(request, response);
+        }
+    }
+
+    private static void applyCors(HttpRequest request, HttpResponse response) {
         RequestMapping mapping = request.attribute(RestConstants.MAPPING_ATTRIBUTE);
         CorsMeta cors = mapping.getCors();
         String origin = request.header(ORIGIN);
@@ -95,7 +106,7 @@ public class CorsHeaderFilter extends RestHeaderFilterAdapter {
                 .build());
     }
 
-    private boolean process(CorsMeta cors, HttpRequest request, HttpResponse response) {
+    private static boolean process(CorsMeta cors, HttpRequest request, HttpResponse response) {
         setVaryHeader(response);
 
         String origin = request.header(ORIGIN);
@@ -226,15 +237,22 @@ public class CorsHeaderFilter extends RestHeaderFilterAdapter {
 
         boolean allowAny = ArrayUtils.contains(allowedHeaders, ANY_VALUE);
         List<String> result = new ArrayList<>(headers.size());
-        for (String header : headers) {
-            if (allowAny) {
-                result.add(header);
-                continue;
-            }
-            for (String allowedHeader : allowedHeaders) {
-                if (header.equalsIgnoreCase(allowedHeader)) {
+        // Browsers commonly send a single comma-separated Access-Control-Request-Headers field.
+        for (String field : headers) {
+            for (String token : field.split(",")) {
+                String header = token.trim();
+                if (header.isEmpty()) {
+                    continue;
+                }
+                if (allowAny) {
                     result.add(header);
-                    break;
+                    continue;
+                }
+                for (String allowedHeader : allowedHeaders) {
+                    if (header.equalsIgnoreCase(allowedHeader)) {
+                        result.add(header);
+                        break;
+                    }
                 }
             }
         }

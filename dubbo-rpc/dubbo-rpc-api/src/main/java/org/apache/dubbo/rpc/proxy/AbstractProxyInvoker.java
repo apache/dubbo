@@ -30,6 +30,7 @@ import org.apache.dubbo.rpc.Invoker;
 import org.apache.dubbo.rpc.Result;
 import org.apache.dubbo.rpc.RpcContext;
 import org.apache.dubbo.rpc.RpcException;
+import org.apache.dubbo.rpc.diagnostics.RpcDiagnostics;
 
 import java.lang.reflect.InvocationTargetException;
 import java.util.concurrent.CompletableFuture;
@@ -97,11 +98,18 @@ public abstract class AbstractProxyInvoker<T> implements Invoker<T> {
                 }
             }
 
+            RpcDiagnostics.stage(invocation, "provider.business.start", "pending", "", RpcDiagnostics.fields());
             Object value = doInvoke(
                     proxy, invocation.getMethodName(), invocation.getParameterTypes(), invocation.getArguments());
 
             CompletableFuture<Object> future = wrapWithFuture(value, invocation);
             CompletableFuture<AppResponse> appResponseFuture = future.handle((obj, t) -> {
+                RpcDiagnostics.stage(
+                        invocation,
+                        "provider.business.complete",
+                        t == null ? "success" : "failure",
+                        t == null ? "" : "BUSINESS",
+                        RpcDiagnostics.fields());
                 AppResponse result = new AppResponse(invocation);
                 if (t != null) {
                     if (t instanceof CompletionException) {
@@ -116,6 +124,13 @@ public abstract class AbstractProxyInvoker<T> implements Invoker<T> {
             });
             return new AsyncRpcResult(appResponseFuture, invocation);
         } catch (InvocationTargetException e) {
+            RpcDiagnostics.stage(
+                    invocation,
+                    "provider.business.complete",
+                    "failure",
+                    "BUSINESS",
+                    RpcDiagnostics.fields(
+                            "exceptionType", e.getTargetException().getClass().getName()));
             if (RpcContext.getServiceContext().isAsyncStarted()
                     && !RpcContext.getServiceContext().stopAsync()) {
                 logger.error(

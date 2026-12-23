@@ -36,6 +36,7 @@ import org.apache.dubbo.rpc.RpcServiceContext;
 import org.apache.dubbo.rpc.cluster.ClusterInvoker;
 import org.apache.dubbo.rpc.cluster.Directory;
 import org.apache.dubbo.rpc.cluster.LoadBalance;
+import org.apache.dubbo.rpc.diagnostics.RpcDiagnostics;
 import org.apache.dubbo.rpc.model.ApplicationModel;
 import org.apache.dubbo.rpc.model.ScopeModelUtil;
 import org.apache.dubbo.rpc.support.RpcUtils;
@@ -171,6 +172,18 @@ public abstract class AbstractClusterInvoker<T> implements ClusterInvoker<T> {
         // ignore concurrency problem
         if (sticky && stickyInvoker != null && (selected == null || !selected.contains(stickyInvoker))) {
             if (availableCheck && stickyInvoker.isAvailable()) {
+                RpcDiagnostics.stage(
+                        invocation,
+                        "loadbalance.select",
+                        "success",
+                        "STICKY",
+                        RpcDiagnostics.fields(
+                                "policy",
+                                loadbalance.getClass().getSimpleName(),
+                                "peer",
+                                stickyInvoker.getUrl().getAddress(),
+                                "candidates",
+                                invokers.size()));
                 return stickyInvoker;
             }
         }
@@ -181,6 +194,18 @@ public abstract class AbstractClusterInvoker<T> implements ClusterInvoker<T> {
             stickyInvoker = invoker;
         }
 
+        RpcDiagnostics.stage(
+                invocation,
+                "loadbalance.select",
+                invoker == null ? "failure" : "success",
+                invoker == null ? "NO_SELECTION" : "",
+                RpcDiagnostics.fields(
+                        "policy",
+                        loadbalance.getClass().getSimpleName(),
+                        "peer",
+                        invoker == null ? "" : invoker.getUrl().getAddress(),
+                        "candidates",
+                        invokers.size()));
         return invoker;
     }
 
@@ -343,29 +368,44 @@ public abstract class AbstractClusterInvoker<T> implements ClusterInvoker<T> {
 
     @Override
     public Result invoke(final Invocation invocation) throws RpcException {
-        checkWhetherDestroyed();
-
-        // binding attachments into invocation.
-        //        Map<String, Object> contextAttachments = RpcContext.getClientAttachment().getObjectAttachments();
-        //        if (contextAttachments != null && contextAttachments.size() != 0) {
-        //            ((RpcInvocation) invocation).addObjectAttachmentsIfAbsent(contextAttachments);
-        //        }
-
-        InvocationProfilerUtils.enterDetailProfiler(invocation, () -> "Router route.");
-        List<Invoker<T>> invokers = list(invocation);
-        InvocationProfilerUtils.releaseDetailProfiler(invocation);
-
-        checkInvokers(invokers, invocation);
-
-        LoadBalance loadbalance = initLoadBalance(invokers, invocation);
-        RpcUtils.attachInvocationIdIfAsync(getUrl(), invocation);
-
-        InvocationProfilerUtils.enterDetailProfiler(
-                invocation, () -> "Cluster " + this.getClass().getName() + " invoke.");
+        RpcDiagnostics.Call diagnosticCall = RpcDiagnostics.start(getUrl(), invocation, "consumer");
         try {
-            return doInvoke(invocation, invokers, loadbalance);
-        } finally {
+            checkWhetherDestroyed();
+
+            // binding attachments into invocation.
+            //        Map<String, Object> contextAttachments = RpcContext.getClientAttachment().getObjectAttachments();
+            //        if (contextAttachments != null && contextAttachments.size() != 0) {
+            //            ((RpcInvocation) invocation).addObjectAttachmentsIfAbsent(contextAttachments);
+            //        }
+
+            InvocationProfilerUtils.enterDetailProfiler(invocation, () -> "Router route.");
+            List<Invoker<T>> invokers = list(invocation);
             InvocationProfilerUtils.releaseDetailProfiler(invocation);
+
+            checkInvokers(invokers, invocation);
+
+            LoadBalance loadbalance = initLoadBalance(invokers, invocation);
+            RpcUtils.attachInvocationIdIfAsync(getUrl(), invocation);
+
+            InvocationProfilerUtils.enterDetailProfiler(
+                    invocation, () -> "Cluster " + this.getClass().getName() + " invoke.");
+            try {
+                Result result = doInvoke(invocation, invokers, loadbalance);
+                if (diagnosticCall != null) {
+                    RpcDiagnostics.whenComplete(
+                            result,
+                            (response, error) -> diagnosticCall.complete(
+                                    error != null ? error : response == null ? null : response.getException()));
+                }
+                return result;
+            } finally {
+                InvocationProfilerUtils.releaseDetailProfiler(invocation);
+            }
+        } catch (RuntimeException | Error error) {
+            if (diagnosticCall != null) {
+                diagnosticCall.complete(error);
+            }
+            throw error;
         }
     }
 
@@ -400,6 +440,7 @@ public abstract class AbstractClusterInvoker<T> implements ClusterInvoker<T> {
     }
 
     protected Result invokeWithContext(Invoker<T> invoker, Invocation invocation) {
+        RpcDiagnostics.Attempt diagnosticAttempt = RpcDiagnostics.beginAttempt(invoker.getUrl(), invocation);
         Invoker<T> originInvoker = setContext(invoker);
         Result result;
         try {
@@ -410,6 +451,17 @@ public abstract class AbstractClusterInvoker<T> implements ClusterInvoker<T> {
             }
             setRemote(invoker, invocation);
             result = invoker.invoke(invocation);
+            if (diagnosticAttempt != null) {
+                RpcDiagnostics.whenComplete(
+                        result,
+                        (response, error) -> diagnosticAttempt.complete(
+                                error != null ? error : response == null ? null : response.getException()));
+            }
+        } catch (RuntimeException | Error error) {
+            if (diagnosticAttempt != null) {
+                diagnosticAttempt.complete(error);
+            }
+            throw error;
         } finally {
             clearContext(originInvoker);
             InvocationProfilerUtils.releaseSimpleProfiler(invocation);
@@ -435,10 +487,22 @@ public abstract class AbstractClusterInvoker<T> implements ClusterInvoker<T> {
      * @return
      */
     protected Result invokeWithContextAsync(Invoker<T> invoker, Invocation invocation, URL consumerUrl) {
+        RpcDiagnostics.Attempt diagnosticAttempt = RpcDiagnostics.beginAttempt(invoker.getUrl(), invocation);
         Invoker<T> originInvoker = setContext(invoker, consumerUrl);
         Result result;
         try {
             result = invoker.invoke(invocation);
+            if (diagnosticAttempt != null) {
+                RpcDiagnostics.whenComplete(
+                        result,
+                        (response, error) -> diagnosticAttempt.complete(
+                                error != null ? error : response == null ? null : response.getException()));
+            }
+        } catch (RuntimeException | Error error) {
+            if (diagnosticAttempt != null) {
+                diagnosticAttempt.complete(error);
+            }
+            throw error;
         } finally {
             clearContext(originInvoker);
         }

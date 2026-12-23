@@ -19,5 +19,8 @@ package org.apache.dubbo.metadata;
 public interface MappingListener {
     void onEvent(MappingChangedEvent event);
 
+    /** Optional deletion signal. Existing registry listeners retain their previous behavior. */
+    default void onMappingDeleted(String serviceKey) {}
+
     void stop();
 }

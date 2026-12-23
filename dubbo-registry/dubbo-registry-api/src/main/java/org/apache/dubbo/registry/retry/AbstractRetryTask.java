@@ -24,6 +24,8 @@ import org.apache.dubbo.common.timer.Timer;
 import org.apache.dubbo.common.timer.TimerTask;
 import org.apache.dubbo.common.utils.StringUtils;
 import org.apache.dubbo.registry.support.FailbackRegistry;
+import org.apache.dubbo.registry.support.RegistryDiagnostics;
+import org.apache.dubbo.rpc.diagnostics.RpcDiagnostics;
 
 import java.util.concurrent.TimeUnit;
 
@@ -100,6 +102,13 @@ public abstract class AbstractRetryTask implements TimerTask {
             return;
         }
         times++;
+        RegistryDiagnostics.record(
+                registry.getUrl(),
+                url,
+                "registry.retry",
+                "scheduled",
+                "REGISTRY_UNAVAILABLE",
+                RpcDiagnostics.fields("operation", taskName, "attempt", times, "delayMillis", tick));
         timer.newTimeout(timeout.task(), tick, TimeUnit.MILLISECONDS);
     }
 
@@ -110,6 +119,13 @@ public abstract class AbstractRetryTask implements TimerTask {
             return;
         }
         if (retryTimes > 0 && times > retryTimes) {
+            RegistryDiagnostics.record(
+                    registry.getUrl(),
+                    url,
+                    "registry.retry",
+                    "failure",
+                    "RETRY_EXHAUSTED",
+                    RpcDiagnostics.fields("operation", taskName, "attempt", times, "retryLimit", retryTimes));
             // 1-13 - failed to execute the retrying task.
 
             logger.warn(
@@ -128,7 +144,34 @@ public abstract class AbstractRetryTask implements TimerTask {
                 throw new IllegalStateException("Registry is not available.");
             }
             doRetry(url, registry, timeout);
+            RegistryDiagnostics.record(
+                    registry.getUrl(),
+                    url,
+                    taskName.replace("retry ", "registry."),
+                    "success",
+                    "",
+                    RpcDiagnostics.fields("remoteAccepted", true, "retryAttempt", times));
+            RegistryDiagnostics.record(
+                    registry.getUrl(),
+                    url,
+                    "registry.retry",
+                    "success",
+                    "",
+                    RpcDiagnostics.fields("operation", taskName, "attempt", times));
         } catch (Throwable t) { // Ignore all the exceptions and wait for the next retry
+            RegistryDiagnostics.record(
+                    registry.getUrl(),
+                    url,
+                    "registry.retry",
+                    "failure",
+                    "REGISTRY_UNAVAILABLE",
+                    RpcDiagnostics.fields(
+                            "operation",
+                            taskName,
+                            "attempt",
+                            times,
+                            "exceptionType",
+                            t.getClass().getName()));
 
             // 1-13 - failed to execute the retrying task.
 

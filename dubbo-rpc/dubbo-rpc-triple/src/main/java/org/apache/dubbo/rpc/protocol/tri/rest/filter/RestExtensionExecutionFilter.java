@@ -43,6 +43,7 @@ import org.apache.dubbo.rpc.protocol.tri.rest.RestConstants;
 import org.apache.dubbo.rpc.protocol.tri.rest.RestInitializeException;
 import org.apache.dubbo.rpc.protocol.tri.rest.mapping.RadixTree;
 import org.apache.dubbo.rpc.protocol.tri.rest.mapping.RadixTree.Match;
+import org.apache.dubbo.rpc.protocol.tri.rest.util.RequestUtils;
 import org.apache.dubbo.rpc.protocol.tri.rest.util.RestUtils;
 
 import java.util.ArrayList;
@@ -75,7 +76,8 @@ public class RestExtensionExecutionFilter extends RestFilterAdapter {
     @Override
     protected Result invoke(Invoker<?> invoker, Invocation invocation, HttpRequest request, HttpResponse response)
             throws RpcException {
-        RestFilter[] filters = matchFilters(getFilters(invoker), request.path());
+        String path = RequestUtils.decodePath(request.attribute(RestConstants.PATH_ATTRIBUTE));
+        RestFilter[] filters = matchFilters(getFilters(invoker), path);
         DefaultFilterChain chain = new DefaultFilterChain(filters, invocation, () -> invoker.invoke(invocation));
         invocation.put(KEY, chain);
         try {

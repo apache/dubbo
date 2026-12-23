@@ -34,6 +34,7 @@ import org.apache.dubbo.rpc.RpcException;
 import org.apache.dubbo.rpc.cluster.Cluster;
 import org.apache.dubbo.rpc.cluster.ClusterInvoker;
 import org.apache.dubbo.rpc.cluster.Directory;
+import org.apache.dubbo.rpc.diagnostics.RpcDiagnostics;
 import org.apache.dubbo.rpc.model.ConsumerModel;
 import org.apache.dubbo.rpc.model.ScopeModelUtil;
 
@@ -288,12 +289,12 @@ public class MigrationInvoker<T> implements MigrationClusterInvoker<T> {
                 // call ratio calculation based on random value
                 if (promotion < 100 && ThreadLocalRandom.current().nextDouble(100) > promotion) {
                     // fall back to interface mode
-                    return invoker.invoke(invocation);
+                    return invokeSelected(invoker, invocation, "PROMOTION_INTERFACE");
                 }
                 // check if invoker available for each time
-                return decideInvoker().invoke(invocation);
+                return invokeSelected(decideInvoker(), invocation, "AVAILABILITY_CHECK");
             }
-            return currentAvailableInvoker.invoke(invocation);
+            return invokeSelected(currentAvailableInvoker, invocation, "RULE_SELECTION");
         }
 
         switch (step) {
@@ -308,7 +309,38 @@ public class MigrationInvoker<T> implements MigrationClusterInvoker<T> {
                 currentAvailableInvoker = invoker;
         }
 
-        return currentAvailableInvoker.invoke(invocation);
+        return invokeSelected(currentAvailableInvoker, invocation, "RULE_SELECTION");
+    }
+
+    private Result invokeSelected(ClusterInvoker<T> selected, Invocation invocation, String reason) {
+        RpcDiagnostics.Call owner = RpcDiagnostics.start(getUrl(), invocation, "consumer");
+        RpcDiagnostics.stage(
+                invocation,
+                "migration.choose",
+                "success",
+                reason,
+                RpcDiagnostics.fields(
+                        "migrationStep",
+                        step,
+                        "promotion",
+                        promotion,
+                        "discoveryMode",
+                        selected == serviceDiscoveryInvoker ? "application" : "interface"));
+        try {
+            Result result = selected.invoke(invocation);
+            if (owner != null) {
+                RpcDiagnostics.whenComplete(
+                        result,
+                        (response, error) -> owner.complete(
+                                error != null ? error : response == null ? null : response.getException()));
+            }
+            return result;
+        } catch (RuntimeException | Error error) {
+            if (owner != null) {
+                owner.complete(error);
+            }
+            throw error;
+        }
     }
 
     private ClusterInvoker<T> decideInvoker() {

@@ -1,0 +1,1149 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements. See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership. The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License. You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied. See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+diff --git a/pilot/pkg/networking/grpcgen/lds.go b/pilot/pkg/networking/grpcgen/lds.go
+index ece9793..2720f81 100644
+--- a/pilot/pkg/networking/grpcgen/lds.go
++++ b/pilot/pkg/networking/grpcgen/lds.go
+@@ -24,19 +24,25 @@ import (
+ 	listener "github.com/envoyproxy/go-control-plane/envoy/config/listener/v3"
+ 	rbacpb "github.com/envoyproxy/go-control-plane/envoy/config/rbac/v3"
+ 	route "github.com/envoyproxy/go-control-plane/envoy/config/route/v3"
++	extauthzhttp "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/http/ext_authz/v3"
+ 	rbachttp "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/http/rbac/v3"
+ 	hcm "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/network/http_connection_manager/v3"
+ 	tls "github.com/envoyproxy/go-control-plane/envoy/extensions/transport_sockets/tls/v3"
+ 	discovery "github.com/envoyproxy/go-control-plane/envoy/service/discovery/v3"
+ 	wrappers "google.golang.org/protobuf/types/known/wrapperspb"
+ 
++	"istio.io/api/annotation"
+ 	"istio.io/api/label"
++	meshconfig "istio.io/api/mesh/v1alpha1"
+ 	"istio.io/istio/pilot/pkg/model"
+ 	"istio.io/istio/pilot/pkg/networking/util"
+ 	"istio.io/istio/pilot/pkg/security/authn"
++	authzbuilder "istio.io/istio/pilot/pkg/security/authz/builder"
+ 	authzmodel "istio.io/istio/pilot/pkg/security/authz/model"
++	"istio.io/istio/pilot/pkg/security/trustdomain"
+ 	"istio.io/istio/pilot/pkg/util/protoconv"
+ 	xdsfilters "istio.io/istio/pilot/pkg/xds/filters"
++	"istio.io/istio/pkg/env"
+ 	"istio.io/istio/pkg/istio-agent/grpcxds"
+ 	"istio.io/istio/pkg/util/sets"
+ )
+@@ -52,8 +58,19 @@ var supportedFilters = []*hcm.HttpFilter{
+ const (
+ 	RBACHTTPFilterName     = "envoy.filters.http.rbac"
+ 	RBACHTTPFilterNameDeny = "envoy.filters.http.rbac.DENY"
++
++	grpcAdvancedSecurityFeature   = "dubbo.xds.inbound.jwt-custom"
++	grpcUnsupportedSecurityFilter = "dubbo.xds.inbound.security.unsupported"
+ )
+ 
++var grpcAdvancedSecurity = env.RegisterBoolVar("DUBBO_GRPC_ADVANCED_SECURITY", false,
++	"Experimental Istio JWT/CUSTOM inbound LDS for clients advertising dubbo.xds.inbound.jwt-custom; not stock gRPC compatible")
++
++func advancedSecurityEnabled(node *model.Proxy) bool {
++	return grpcAdvancedSecurity.Get() && node != nil && node.XdsNode != nil &&
++		sets.New(node.XdsNode.ClientFeatures...).Contains(grpcAdvancedSecurityFeature)
++}
++
+ // BuildListeners handles a LDS request, returning listeners of ApiListener type.
+ // The request may include a list of resource names, using the full_hostname[:port] format to select only
+ // specific services.
+@@ -163,43 +180,54 @@ func buildInboundFilterChains(node *model.Proxy, push *model.PushContext, si mod
+ 	var out []*listener.FilterChain
+ 	switch mode {
+ 	case model.MTLSDisable:
+-		out = append(out, buildInboundFilterChain(node, push, "plaintext", nil))
++		out = append(out, buildInboundFilterChainForService(node, push, si, "plaintext", nil))
+ 	case model.MTLSStrict:
+-		out = append(out, buildInboundFilterChain(node, push, "mtls", tlsContext))
++		out = append(out, buildInboundFilterChainForService(node, push, si, "mtls", tlsContext))
+ 		// TODO permissive builts both plaintext and mtls; when tlsContext is present add a match for protocol
+ 	}
+ 
+ 	return out
+ }
+ 
++// Keep the existing helper contract for callers without a service target.
+ func buildInboundFilterChain(node *model.Proxy, push *model.PushContext, nameSuffix string, tlsContext *tls.DownstreamTlsContext) *listener.FilterChain {
++	return buildInboundFilterChainForService(node, push, model.ServiceTarget{}, nameSuffix, tlsContext)
++}
++
++func buildInboundFilterChainForService(node *model.Proxy, push *model.PushContext, si model.ServiceTarget,
++	nameSuffix string, tlsContext *tls.DownstreamTlsContext,
++) *listener.FilterChain {
+ 	fc := []*hcm.HttpFilter{}
+-	// See security/authz/builder and grpc internal/xds/rbac
+-	// grpc supports ALLOW and DENY actions (fail if it is not one of them), so we can't use the normal generator
+-	selectionOpts := model.PolicyMatcherForProxy(node)
+-	policies := push.AuthzPolicies.ListAuthorizationPolicies(selectionOpts)
+-	if len(policies.Deny)+len(policies.Allow) > 0 {
+-		rules := buildRBAC(rbacpb.RBAC_DENY, policies.Deny)
+-		if rules != nil && len(rules.Policies) > 0 {
+-			rbac := &rbachttp.RBAC{
+-				Rules: rules,
++	if advancedSecurityEnabled(node) {
++		fc = buildAdvancedInboundHTTPFilters(node, push, si)
++	} else {
++		// See security/authz/builder and grpc internal/xds/rbac
++		// grpc supports ALLOW and DENY actions (fail if it is not one of them), so we can't use the normal generator
++		selectionOpts := model.PolicyMatcherForProxy(node)
++		policies := push.AuthzPolicies.ListAuthorizationPolicies(selectionOpts)
++		if len(policies.Deny)+len(policies.Allow) > 0 {
++			rules := buildRBAC(rbacpb.RBAC_DENY, policies.Deny)
++			if rules != nil && len(rules.Policies) > 0 {
++				rbac := &rbachttp.RBAC{
++					Rules: rules,
++				}
++				fc = append(fc,
++					&hcm.HttpFilter{
++						Name:       RBACHTTPFilterNameDeny,
++						ConfigType: &hcm.HttpFilter_TypedConfig{TypedConfig: protoconv.MessageToAny(rbac)},
++					})
+ 			}
+-			fc = append(fc,
+-				&hcm.HttpFilter{
+-					Name:       RBACHTTPFilterNameDeny,
+-					ConfigType: &hcm.HttpFilter_TypedConfig{TypedConfig: protoconv.MessageToAny(rbac)},
+-				})
+-		}
+-		arules := buildRBAC(rbacpb.RBAC_ALLOW, policies.Allow)
+-		if arules != nil && len(arules.Policies) > 0 {
+-			rbac := &rbachttp.RBAC{
+-				Rules: arules,
++			arules := buildRBAC(rbacpb.RBAC_ALLOW, policies.Allow)
++			if arules != nil && len(arules.Policies) > 0 {
++				rbac := &rbachttp.RBAC{
++					Rules: arules,
++				}
++				fc = append(fc,
++					&hcm.HttpFilter{
++						Name:       RBACHTTPFilterName,
++						ConfigType: &hcm.HttpFilter_TypedConfig{TypedConfig: protoconv.MessageToAny(rbac)},
++					})
+ 			}
+-			fc = append(fc,
+-				&hcm.HttpFilter{
+-					Name:       RBACHTTPFilterName,
+-					ConfigType: &hcm.HttpFilter_TypedConfig{TypedConfig: protoconv.MessageToAny(rbac)},
+-				})
+ 		}
+ 	}
+ 
+@@ -245,6 +273,152 @@ func buildInboundFilterChain(node *model.Proxy, push *model.PushContext, nameSuf
+ 	return out
+ }
+ 
++// buildAdvancedInboundHTTPFilters is an opt-in control-plane experiment, not a
++// claim of SDK support. All filters are mandatory. Stock gRPC keeps the legacy
++// path above. Authentication and authorization are generated by Istio itself.
++func buildAdvancedInboundHTTPFilters(node *model.Proxy, push *model.PushContext, si model.ServiceTarget) []*hcm.HttpFilter {
++	if si.Service != nil && si.Service.Attributes.Namespace != node.ConfigNamespace {
++		return []*hcm.HttpFilter{unsupportedInboundSecurity("cross-namespace-service")}
++	}
++	// An inbound socket cannot distinguish two services sharing a target port.
++	// Do not select one service's policy based on map iteration order.
++	for _, other := range node.ServiceTargets {
++		if si.Service != nil && other.Service != nil && other.Port.TargetPort == si.Port.TargetPort &&
++			other.Service.Hostname != si.Service.Hostname {
++			return []*hcm.HttpFilter{unsupportedInboundSecurity("ambiguous-service-port")}
++		}
++	}
++
++	matcher := model.PolicyMatcherForProxy(node).WithService(si.Service).WithRootNamespace(push.Mesh.RootNamespace)
++	policies := push.AuthzPolicies.ListAuthorizationPolicies(matcher)
++	// Istio's Service targetRefs are waypoint-only. Preserve that contract; never
++	// reinterpret a targetRef as a workload selector on an ordinary gRPC proxy.
++	for _, cfg := range push.AuthnPolicies.GetJwtPoliciesForWorkload(matcher) {
++		if hasCrossNamespaceSecurityTarget(cfg.Spec.(model.TargetablePolicy), cfg.Namespace) {
++			return []*hcm.HttpFilter{unsupportedInboundSecurity("cross-namespace-target")}
++		}
++	}
++	for _, group := range [][]model.AuthorizationPolicy{policies.Custom, policies.Deny, policies.Allow, policies.Audit} {
++		for _, policy := range group {
++			if hasCrossNamespaceSecurityTarget(policy.Spec, policy.Namespace) {
++				return []*hcm.HttpFilter{unsupportedInboundSecurity("cross-namespace-target")}
++			}
++		}
++	}
++
++	var filters []*hcm.HttpFilter
++	if jwtFilter := authn.NewPolicyApplier(push, node, si.Service).JwtFilter(false); jwtFilter != nil {
++		filters = append(filters, jwtFilter)
++	}
++	bundle := trustdomain.NewBundle(push.Mesh.TrustDomain, push.Mesh.TrustDomainAliases)
++	if reason := unsupportedAdvancedAuthorization(push, policies); reason != "" {
++		filters = append(filters, unsupportedInboundSecurity(reason))
++	} else if custom := authzbuilder.New(bundle, push, policies, authzbuilder.Option{IsCustomBuilder: true}); custom != nil {
++		built := custom.BuildHTTP()
++		// Bad provider resolution in the real builder returns DENY, not ext_authz.
++		// Keep that real output, but also make unsupported generation explicit,
++		// including zero-rule policies whose fallback DENY would never match.
++		if len(built) != 2 {
++			filters = append(filters, unsupportedInboundSecurity("custom-generation"))
++		} else {
++			ext := &extauthzhttp.ExtAuthz{}
++			shadow := &rbachttp.RBAC{}
++			expectedRules := 0
++			for _, policy := range policies.Custom {
++				expectedRules += max(1, len(policy.Spec.Rules))
++			}
++			if built[0].GetTypedConfig().UnmarshalTo(shadow) != nil || shadow.Rules != nil || shadow.ShadowRules == nil ||
++				len(shadow.GetShadowRules().GetPolicies()) != expectedRules ||
++				built[1].GetTypedConfig().UnmarshalTo(ext) != nil || ext.GetGrpcService().GetEnvoyGrpc() == nil || ext.FailureModeAllow {
++				filters = append(filters, unsupportedInboundSecurity("custom-generation"))
++			}
++		}
++		// Keep the CUSTOM RBAC name unchanged: ext_authz consumes its metadata
++		// under envoy.filters.http.rbac. Use distinct names for local rules below.
++		filters = append(filters, built...)
++	}
++	if local := authzbuilder.New(bundle, push, policies, authzbuilder.Option{}); local != nil {
++		for _, filter := range local.BuildHTTP() {
++			rbac := &rbachttp.RBAC{}
++			if err := filter.GetTypedConfig().UnmarshalTo(rbac); err != nil {
++				filters = append(filters, unsupportedInboundSecurity("local-generation"))
++				continue
++			}
++			rules := rbac.Rules
++			if rules == nil {
++				rules = rbac.ShadowRules
++			}
++			filter.Name = RBACHTTPFilterName + "." + rules.GetAction().String()
++			filters = append(filters, filter)
++		}
++	}
++	return filters
++}
++
++func hasCrossNamespaceSecurityTarget(policy model.TargetablePolicy, namespace string) bool {
++	for _, ref := range model.GetTargetRefs(policy) {
++		if ref.Namespace != "" && ref.Namespace != namespace {
++			return true
++		}
++	}
++	return false
++}
++
++func unsupportedAdvancedAuthorization(push *model.PushContext, policies model.AuthorizationPoliciesResult) string {
++	for _, group := range [][]model.AuthorizationPolicy{policies.Custom, policies.Deny, policies.Allow, policies.Audit} {
++		for _, policy := range group {
++			if value, ok := policy.Annotations[annotation.IoIstioDryRun.Name]; ok {
++				dryRun, err := strconv.ParseBool(value)
++				if err != nil || dryRun {
++					return "dry-run"
++				}
++			}
++		}
++	}
++	if len(policies.Audit) > 0 {
++		return "audit"
++	}
++	if len(policies.Custom) == 0 {
++		return ""
++	}
++	providers := sets.New[string]()
++	for _, policy := range policies.Custom {
++		providers.Insert(policy.Spec.GetProvider().GetName())
++	}
++	if len(providers) != 1 {
++		return "multiple-providers"
++	}
++	var selected *meshconfig.MeshConfig_ExtensionProvider
++	for _, provider := range push.Mesh.ExtensionProviders {
++		if providers.Contains(provider.Name) {
++			if selected != nil {
++				return "duplicate-provider"
++			}
++			selected = provider
++		}
++	}
++	if selected == nil || selected.Name == "" || selected.GetEnvoyExtAuthzGrpc() == nil {
++		return "grpc-provider-required"
++	}
++	if selected.GetEnvoyExtAuthzGrpc().FailOpen {
++		return "fail-open-provider"
++	}
++	return ""
++}
++
++// Unsupported experimental semantics must not turn into permit. The unknown,
++// mandatory filter name is an explicit unsupported-filter NACK contract; its
++// standard empty ALLOW rules also deny all if a decoder dispatches by type URL.
++func unsupportedInboundSecurity(reason string) *hcm.HttpFilter {
++	log.Errorf("grpcgen advanced inbound security unsupported: %s", reason)
++	return &hcm.HttpFilter{
++		Name: grpcUnsupportedSecurityFilter + "." + reason,
++		ConfigType: &hcm.HttpFilter_TypedConfig{TypedConfig: protoconv.MessageToAny(&rbachttp.RBAC{
++			Rules: &rbacpb.RBAC{Action: rbacpb.RBAC_ALLOW, Policies: map[string]*rbacpb.Policy{}},
++		})},
++	}
++}
++
+ // buildRBAC builds the RBAC config expected by gRPC.
+ //
+ // See: xds/internal/httpfilter/rbac
+diff --git a/pilot/pkg/networking/grpcgen/lds_advanced_security_test.go b/pilot/pkg/networking/grpcgen/lds_advanced_security_test.go
+new file mode 100644
+index 0000000..34c8112
+--- /dev/null
++++ b/pilot/pkg/networking/grpcgen/lds_advanced_security_test.go
+@@ -0,0 +1,668 @@
++// Copyright Istio Authors
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//     http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++package grpcgen
++
++import (
++	"encoding/base64"
++	"encoding/json"
++	"fmt"
++	"os"
++	"path/filepath"
++	"reflect"
++	"strings"
++	"testing"
++
++	core "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
++	listener "github.com/envoyproxy/go-control-plane/envoy/config/listener/v3"
++	rbacpb "github.com/envoyproxy/go-control-plane/envoy/config/rbac/v3"
++	route "github.com/envoyproxy/go-control-plane/envoy/config/route/v3"
++	extauthz "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/http/ext_authz/v3"
++	jwt "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/http/jwt_authn/v3"
++	rbachttp "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/http/rbac/v3"
++	hcm "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/network/http_connection_manager/v3"
++	tls "github.com/envoyproxy/go-control-plane/envoy/extensions/transport_sockets/tls/v3"
++	discovery "github.com/envoyproxy/go-control-plane/envoy/service/discovery/v3"
++	"google.golang.org/protobuf/proto"
++	"google.golang.org/protobuf/types/known/anypb"
++
++	"istio.io/api/annotation"
++	"istio.io/api/label"
++	meshconfig "istio.io/api/mesh/v1alpha1"
++	security "istio.io/api/security/v1beta1"
++	typepb "istio.io/api/type/v1beta1"
++	"istio.io/istio/pilot/pkg/features"
++	"istio.io/istio/pilot/pkg/model"
++	corexds "istio.io/istio/pilot/pkg/networking/core"
++	"istio.io/istio/pilot/pkg/serviceregistry/provider"
++	"istio.io/istio/pkg/config"
++	"istio.io/istio/pkg/config/host"
++	"istio.io/istio/pkg/config/labels"
++	"istio.io/istio/pkg/config/mesh"
++	"istio.io/istio/pkg/config/protocol"
++	"istio.io/istio/pkg/config/schema/gvk"
++	"istio.io/istio/pkg/istio-agent/grpcxds"
++	"istio.io/istio/pkg/test"
++	"istio.io/istio/pkg/util/sets"
++)
++
++const advancedSecurityFixtureDir = "testdata/advanced-security"
++
++func securityFixture(t *testing.T, name string) string {
++	t.Helper()
++	data, err := os.ReadFile(filepath.Join(advancedSecurityFixtureDir, name))
++	if err != nil {
++		t.Fatal(err)
++	}
++	return string(data)
++}
++
++// Real Istio ConfigStore, authn/authz indexes and service discovery, with an
++// isolated in-memory MeshConfig. No ADS server, JWKS fetch or Kubernetes access.
++func newAdvancedSecurityTest(t *testing.T, yaml string, mc *meshconfig.MeshConfig) (*corexds.ConfigGenTest, *model.Proxy) {
++	t.Helper()
++	if mc == nil {
++		var err error
++		mc, err = mesh.ApplyMeshConfigDefaults(securityFixture(t, "mesh.yaml"))
++		if err != nil {
++			t.Fatal(err)
++		}
++	}
++	service := func(name string, port int) *model.Service {
++		return &model.Service{
++			Hostname: host.Name(name + ".test.svc.cluster.local"),
++			Attributes: model.ServiceAttributes{
++				Name: name, Namespace: "test", ServiceRegistry: provider.Kubernetes,
++			},
++			Ports: model.PortList{{Name: "grpc", Port: port, Protocol: protocol.GRPC}},
++		}
++	}
++	echo, other, check := service("echo", 80), service("other", 90), service("check", 9000)
++	instances := []*model.ServiceInstance{}
++	for i, svc := range []*model.Service{echo, other} {
++		instances = append(instances, &model.ServiceInstance{
++			Service: svc, ServicePort: svc.Ports[0],
++			Endpoint: &model.IstioEndpoint{
++				Addresses: []string{"1.1.1.1"}, EndpointPort: uint32(8080 + i*1010),
++				Labels: labels.Instance{"app": "echo"},
++			},
++		})
++	}
++	cg := corexds.NewConfigGenTest(t, corexds.TestOptions{
++		ConfigString: yaml, MeshConfig: mc,
++		Services: []*model.Service{echo, other, check}, Instances: instances,
++	})
++	p := cg.SetupProxy(&model.Proxy{
++		ID: "echo.test", ConfigNamespace: "test", Labels: labels.Instance{"app": "echo"},
++		Metadata: &model.NodeMetadata{Namespace: "test", Generator: "grpc", IstioVersion: "1.31.1"},
++		XdsNode:  &core.Node{ClientFeatures: []string{grpcAdvancedSecurityFeature}},
++	})
++	if len(p.ServiceTargets) != 2 {
++		t.Fatalf("service discovery returned %d targets, want 2", len(p.ServiceTargets))
++	}
++	return cg, p
++}
++
++func advancedSecurityResource(t *testing.T, cg *corexds.ConfigGenTest, p *model.Proxy, port int) (*discovery.Resource, *listener.Listener, *hcm.HttpConnectionManager) {
++	t.Helper()
++	name := fmt.Sprintf(grpcxds.ServerListenerNameTemplate, fmt.Sprintf("0.0.0.0:%d", port))
++	resources := (&GrpcConfigGenerator{}).BuildListeners(p, cg.PushContext(), []string{name})
++	if len(resources) != 1 || resources[0].Name != name {
++		t.Fatalf("BuildListeners(%q): %v", name, resources)
++	}
++	l := &listener.Listener{}
++	if err := resources[0].Resource.UnmarshalTo(l); err != nil {
++		t.Fatal(err)
++	}
++	if l.Name != name || l.Address.GetSocketAddress().Address != "0.0.0.0" || l.Address.GetSocketAddress().GetPortValue() != uint32(port) ||
++		l.ApiListener != nil || l.ListenerFilters != nil || l.UseOriginalDst != nil || len(l.FilterChains) != 1 {
++		t.Fatalf("changed inbound socket/template: %v", l)
++	}
++	manager := &hcm.HttpConnectionManager{}
++	if err := l.FilterChains[0].Filters[0].GetTypedConfig().UnmarshalTo(manager); err != nil {
++		t.Fatal(err)
++	}
++	r := manager.GetRouteConfig()
++	if r.Name != "inbound" || len(r.VirtualHosts) != 1 || !reflect.DeepEqual(r.VirtualHosts[0].Domains, []string{"*"}) ||
++		len(r.VirtualHosts[0].Routes) != 1 || r.VirtualHosts[0].Routes[0].GetMatch().GetPrefix() != "/" {
++		t.Fatalf("changed inbound routing: %v", r)
++	}
++	if _, ok := r.VirtualHosts[0].Routes[0].Action.(*route.Route_NonForwardingAction); !ok {
++		t.Fatal("inbound route is forwarding")
++	}
++	for _, f := range manager.HttpFilters {
++		if f.IsOptional || f.GetTypedConfig() == nil {
++			t.Fatalf("security filter must be mandatory and typed: %v", f)
++		}
++	}
++	return resources[0], l, manager
++}
++
++func securityFilterNames(manager *hcm.HttpConnectionManager) []string {
++	out := []string{}
++	for _, f := range manager.HttpFilters {
++		out = append(out, f.Name)
++	}
++	return out
++}
++
++func wantSecurityFilters(t *testing.T, manager *hcm.HttpConnectionManager, names ...string) {
++	t.Helper()
++	if got := securityFilterNames(manager); !reflect.DeepEqual(got, names) {
++		t.Fatalf("filters: got %v, want %v", got, names)
++	}
++}
++
++func decodeSecurityFilter(t *testing.T, manager *hcm.HttpConnectionManager, name string, message proto.Message) {
++	t.Helper()
++	for _, f := range manager.HttpFilters {
++		if f.Name == name {
++			if err := f.GetTypedConfig().UnmarshalTo(message); err != nil {
++				t.Fatal(err)
++			}
++			return
++		}
++	}
++	t.Fatalf("missing %s", name)
++}
++
++func refreshAdvancedSecurity(t *testing.T, cg *corexds.ConfigGenTest, p *model.Proxy, cfg config.Config) {
++	t.Helper()
++	k, ok := gvk.ToKind(cfg.GroupVersionKind)
++	if !ok {
++		t.Fatalf("unknown GVK: %v", cfg.GroupVersionKind)
++	}
++	push := model.NewPushContext()
++	push.InitContext(cg.Env(), cg.PushContext(), &model.PushRequest{
++		ConfigsUpdated: sets.New(model.ConfigKey{Kind: k, Name: cfg.Name, Namespace: cfg.Namespace}),
++	})
++	cg.Env().SetPushContext(push)
++	p.SetSidecarScope(push)
++}
++
++func updateAdvancedSecurity(t *testing.T, cg *corexds.ConfigGenTest, p *model.Proxy, cfg config.Config) {
++	t.Helper()
++	cfg.ResourceVersion = cg.Store().Get(cfg.GroupVersionKind, cfg.Name, cfg.Namespace).ResourceVersion
++	if _, err := cg.Store().Update(cfg); err != nil {
++		t.Fatal(err)
++	}
++	refreshAdvancedSecurity(t, cg, p, cfg)
++}
++
++func TestAdvancedSecurityGates(t *testing.T) {
++	cg, p := newAdvancedSecurityTest(t, securityFixture(t, "policies.yaml"), nil)
++	legacyNames := []string{RBACHTTPFilterNameDeny, RBACHTTPFilterName, "envoy.filters.http.router"}
++	var legacy *listener.Listener
++	for _, tc := range []struct {
++		name, env string
++		features  []string
++		nilNode   bool
++	}{
++		{"default-off", "", []string{grpcAdvancedSecurityFeature}, false},
++		{"explicit-off", "false", []string{grpcAdvancedSecurityFeature}, false},
++		{"invalid-env", "not-a-bool", []string{grpcAdvancedSecurityFeature}, false},
++		{"feature-off", "true", nil, false},
++		{"wrong-feature", "true", []string{"dubbo.xds.inbound.jwt-custom-extra"}, false},
++		{"nil-node", "true", nil, true},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			t.Setenv("DUBBO_GRPC_ADVANCED_SECURITY", tc.env)
++			p.XdsNode = &core.Node{ClientFeatures: tc.features}
++			if tc.nilNode {
++				p.XdsNode = nil
++			}
++			_, l, manager := advancedSecurityResource(t, cg, p, 8080)
++			wantSecurityFilters(t, manager, legacyNames...)
++			if legacy == nil {
++				legacy = l
++			} else if !proto.Equal(legacy, l) {
++				t.Fatal("gate-off changed upstream LDS")
++			}
++		})
++	}
++	t.Setenv("DUBBO_GRPC_ADVANCED_SECURITY", "true")
++	p.XdsNode = &core.Node{ClientFeatures: []string{grpcAdvancedSecurityFeature}}
++	_, enabled, manager := advancedSecurityResource(t, cg, p, 8080)
++	wantSecurityFilters(t, manager, "envoy.filters.http.jwt_authn", RBACHTTPFilterName, "envoy.filters.http.ext_authz",
++		RBACHTTPFilterNameDeny, RBACHTTPFilterName+".ALLOW", "envoy.filters.http.router")
++	if !proto.Equal(legacy.FilterChains[0].TransportSocket, enabled.FilterChains[0].TransportSocket) ||
++		!proto.Equal(legacy.Address, enabled.Address) || legacy.FilterChains[0].Name != enabled.FilterChains[0].Name || enabled.FilterChains[0].FilterChainMatch != nil {
++		t.Fatal("advanced filters altered TLS, address or filter-chain matching")
++	}
++	ds := &tls.DownstreamTlsContext{}
++	if err := enabled.FilterChains[0].TransportSocket.GetTypedConfig().UnmarshalTo(ds); err != nil {
++		t.Fatal(err)
++	}
++	if !ds.GetRequireClientCertificate().GetValue() {
++		t.Fatal("mTLS client certificate requirement lost")
++	}
++}
++
++func TestAdvancedSecurityRealJWTAndCustom(t *testing.T) {
++	t.Setenv("DUBBO_GRPC_ADVANCED_SECURITY", "true")
++	cg, p := newAdvancedSecurityTest(t, securityFixture(t, "policies.yaml"), nil)
++	_, _, manager := advancedSecurityResource(t, cg, p, 8080)
++	jp := &jwt.JwtAuthentication{}
++	decodeSecurityFilter(t, manager, "envoy.filters.http.jwt_authn", jp)
++	provider := jp.Providers["origins-0"]
++	ra := cg.Store().Get(gvk.RequestAuthentication, "request-jwt", "test").Spec.(*security.RequestAuthentication).JwtRules[0]
++	if len(jp.Providers) != 1 || provider.Issuer != ra.Issuer || !reflect.DeepEqual(provider.Audiences, ra.Audiences) ||
++		provider.GetLocalJwks().GetInlineString() != ra.Jwks || provider.PayloadInMetadata != "payload" ||
++		!reflect.DeepEqual(provider.NormalizePayloadInMetadata.SpaceDelimitedClaims, []string{"permission", "roles", "scope"}) ||
++		provider.ClearRouteCache || provider.ForwardPayloadHeader != "" || provider.Forward ||
++		len(provider.FromHeaders) != 1 || provider.FromHeaders[0].Name != "authorization" || provider.FromHeaders[0].ValuePrefix != "Bearer " {
++		t.Fatalf("authn did not preserve issuer/audience/JWKS/trusted payload/normalize: %v", provider)
++	}
++	if len(jp.Rules) != 1 || jp.Rules[0].Match.GetPrefix() != "/" || len(jp.Rules[0].GetRequires().GetRequiresAny().Requirements) != 2 ||
++		jp.Rules[0].GetRequires().GetRequiresAny().Requirements[1].GetAllowMissing() == nil || !jp.BypassCorsPreflight {
++		t.Fatalf("unexpected real Istio JWT requirements: %v", jp.Rules)
++	}
++	shadow := &rbachttp.RBAC{}
++	decodeSecurityFilter(t, manager, RBACHTTPFilterName, shadow)
++	id := "istio-ext-authz-grpc-check-ns[test]-policy[custom-check]-rule[0]"
++	if shadow.Rules != nil || shadow.ShadowRules.GetAction() != rbacpb.RBAC_DENY || len(shadow.ShadowRules.Policies) != 1 ||
++		shadow.ShadowRules.Policies[id] == nil || shadow.ShadowRulesStatPrefix != "istio_ext_authz_" {
++		t.Fatalf("missing real CUSTOM shadow ID: %v", shadow)
++	}
++	ext := &extauthz.ExtAuthz{}
++	decodeSecurityFilter(t, manager, "envoy.filters.http.ext_authz", ext)
++	if ext.GetGrpcService().GetEnvoyGrpc().GetClusterName() != "outbound|9000||check.test.svc.cluster.local" ||
++		ext.GetGrpcService().GetEnvoyGrpc().Authority != "check.test.svc.cluster.local" || ext.GetGrpcService().Timeout.AsDuration().Milliseconds() != 750 ||
++		ext.FailureModeAllow || ext.TransportApiVersion != core.ApiVersion_V3 || ext.GetStatusOnError().GetCode() != 503 ||
++		ext.FilterEnabledMetadata.Filter != RBACHTTPFilterName || len(ext.FilterEnabledMetadata.Path) != 1 ||
++		ext.FilterEnabledMetadata.Path[0].GetKey() != "istio_ext_authz_shadow_effective_policy_id" ||
++		ext.FilterEnabledMetadata.Value.GetStringMatch().GetPrefix() != "istio-ext-authz-grpc-check" {
++		t.Fatalf("missing real EnvoyGrpc provider/metadata contract: %v", ext)
++	}
++	deny, allow := &rbachttp.RBAC{}, &rbachttp.RBAC{}
++	decodeSecurityFilter(t, manager, RBACHTTPFilterNameDeny, deny)
++	decodeSecurityFilter(t, manager, RBACHTTPFilterName+".ALLOW", allow)
++	if deny.Rules.GetAction() != rbacpb.RBAC_DENY || allow.Rules.GetAction() != rbacpb.RBAC_ALLOW ||
++		deny.Rules.Policies["ns[test]-policy[deny-blocked]-rule[0]"] == nil || allow.Rules.Policies["ns[test]-policy[allow-scope]-rule[0]"] == nil {
++		t.Fatal("local rules did not use the real authz builder")
++	}
++	wire, _ := json.Marshal(allow)
++	if !strings.Contains(string(wire), "envoy.filters.http.jwt_authn") || !strings.Contains(string(wire), "scope") || !strings.Contains(string(wire), "payload") {
++		t.Fatalf("ALLOW did not consume trusted JWT metadata: %s", wire)
++	}
++}
++
++func TestAdvancedSecurityWithdrawalAndJWTUpdate(t *testing.T) {
++	t.Setenv("DUBBO_GRPC_ADVANCED_SECURITY", "true")
++	cg, p := newAdvancedSecurityTest(t, securityFixture(t, "policies.yaml"), nil)
++	cfg := cg.Store().Get(gvk.RequestAuthentication, "request-jwt", "test").DeepCopy()
++	ra := cfg.Spec.(*security.RequestAuthentication).JwtRules[0]
++	ra.Issuer = "https://rotated.example.test"
++	ra.Audiences = []string{"rotated-audience"}
++	ra.SpaceDelimitedClaims = []string{"groups"}
++	updateAdvancedSecurity(t, cg, p, cfg)
++	_, _, manager := advancedSecurityResource(t, cg, p, 8080)
++	jp := &jwt.JwtAuthentication{}
++	decodeSecurityFilter(t, manager, "envoy.filters.http.jwt_authn", jp)
++	if jp.Providers["origins-0"].Issuer != ra.Issuer || !reflect.DeepEqual(jp.Providers["origins-0"].Audiences, ra.Audiences) ||
++		!reflect.DeepEqual(jp.Providers["origins-0"].NormalizePayloadInMetadata.SpaceDelimitedClaims, []string{"groups", "permission", "scope"}) {
++		t.Fatal("incremental RequestAuthentication update retained old JWT config")
++	}
++	for _, name := range []string{"custom-check", "deny-blocked", "allow-scope"} {
++		cfg := cg.Store().Get(gvk.AuthorizationPolicy, name, "test").DeepCopy()
++		if err := cg.Store().Delete(gvk.AuthorizationPolicy, name, "test", nil); err != nil {
++			t.Fatal(err)
++		}
++		refreshAdvancedSecurity(t, cg, p, cfg)
++	}
++	_, _, manager = advancedSecurityResource(t, cg, p, 8080)
++	wantSecurityFilters(t, manager, "envoy.filters.http.jwt_authn", "envoy.filters.http.router")
++	if err := cg.Store().Delete(gvk.RequestAuthentication, cfg.Name, cfg.Namespace, nil); err != nil {
++		t.Fatal(err)
++	}
++	refreshAdvancedSecurity(t, cg, p, cfg)
++	_, l, manager := advancedSecurityResource(t, cg, p, 8080)
++	wantSecurityFilters(t, manager, "envoy.filters.http.router")
++	if l.FilterChains[0].TransportSocket == nil {
++		t.Fatal("policy withdrawal removed mTLS")
++	}
++}
++
++func TestAdvancedSecuritySelectorNamespaceAndPortIsolation(t *testing.T) {
++	t.Setenv("DUBBO_GRPC_ADVANCED_SECURITY", "true")
++	base := securityFixture(t, "policies.yaml")
++	for _, tc := range []struct {
++		name, yaml string
++		labels     labels.Instance
++	}{
++		{"selector", base, labels.Instance{"app": "not-echo"}},
++		{"namespace", strings.ReplaceAll(base, "namespace: test", "namespace: elsewhere"), labels.Instance{"app": "echo"}},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			cg, p := newAdvancedSecurityTest(t, tc.yaml, nil)
++			p.Labels = tc.labels
++			p.SetSidecarScope(cg.PushContext())
++			_, _, manager := advancedSecurityResource(t, cg, p, 8080)
++			wantSecurityFilters(t, manager, "envoy.filters.http.router")
++		})
++	}
++	cg, p := newAdvancedSecurityTest(t, base, nil)
++	_, _, manager := advancedSecurityResource(t, cg, p, 9090)
++	for _, f := range manager.HttpFilters {
++		if f.GetTypedConfig().MessageIs(&rbachttp.RBAC{}) {
++			r := &rbachttp.RBAC{}
++			if err := f.GetTypedConfig().UnmarshalTo(r); err != nil {
++				t.Fatal(err)
++			}
++			wire, _ := json.Marshal(r)
++			if !strings.Contains(string(wire), "8080") || strings.Contains(string(wire), "9090") {
++				t.Fatalf("operation port predicate leaked/rewritten: %s", wire)
++			}
++		}
++	}
++	// No service instance means no inbound resource; do not borrow another port.
++	resources := (&GrpcConfigGenerator{}).BuildListeners(p, cg.PushContext(), []string{fmt.Sprintf(grpcxds.ServerListenerNameTemplate, "0.0.0.0:7070")})
++	if len(resources) != 0 {
++		t.Fatalf("unknown port borrowed policy: %v", resources)
++	}
++}
++
++func TestAdvancedSecurityServiceTargetRefs(t *testing.T) {
++	t.Setenv("DUBBO_GRPC_ADVANCED_SECURITY", "true")
++	cg, p := newAdvancedSecurityTest(t, securityFixture(t, "policies.yaml"), nil)
++	for _, g := range []config.GroupVersionKind{gvk.RequestAuthentication, gvk.AuthorizationPolicy} {
++		for _, cfg := range cg.Store().List(g, "test") {
++			cfg = cfg.DeepCopy()
++			ref := []*typepb.PolicyTargetReference{{Group: "", Kind: "Service", Name: "echo"}}
++			switch s := cfg.Spec.(type) {
++			case *security.RequestAuthentication:
++				s.Selector = nil
++				s.TargetRefs = ref
++			case *security.AuthorizationPolicy:
++				s.Selector = nil
++				s.TargetRefs = ref
++			}
++			updateAdvancedSecurity(t, cg, p, cfg)
++		}
++	}
++	// Real Istio does not attach Service targetRefs to a normal sidecar.
++	_, _, manager := advancedSecurityResource(t, cg, p, 8080)
++	wantSecurityFilters(t, manager, "envoy.filters.http.router")
++	p.Type = model.Waypoint
++	p.Labels = labels.Instance{label.IoK8sNetworkingGatewayGatewayName.Name: "waypoint"}
++	p.SetSidecarScope(cg.PushContext())
++	_, _, manager = advancedSecurityResource(t, cg, p, 8080)
++	wantSecurityFilters(t, manager, "envoy.filters.http.jwt_authn", RBACHTTPFilterName, "envoy.filters.http.ext_authz",
++		RBACHTTPFilterNameDeny, RBACHTTPFilterName+".ALLOW", "envoy.filters.http.router")
++	_, _, manager = advancedSecurityResource(t, cg, p, 9090)
++	wantSecurityFilters(t, manager, "envoy.filters.http.router")
++	// Same service name in another namespace must not attach.
++	for _, g := range []config.GroupVersionKind{gvk.RequestAuthentication, gvk.AuthorizationPolicy} {
++		for _, cfg := range cg.Store().List(g, "test") {
++			cfg = cfg.DeepCopy()
++			cfg.Namespace = "elsewhere"
++			cfg.ResourceVersion = ""
++			if _, err := cg.Store().Create(cfg); err != nil {
++				t.Fatal(err)
++			}
++			refreshAdvancedSecurity(t, cg, p, cfg)
++			if err := cg.Store().Delete(g, cfg.Name, "test", nil); err != nil {
++				t.Fatal(err)
++			}
++			cfg.Namespace = "test"
++			refreshAdvancedSecurity(t, cg, p, cfg)
++		}
++	}
++	_, _, manager = advancedSecurityResource(t, cg, p, 8080)
++	wantSecurityFilters(t, manager, "envoy.filters.http.router")
++}
++
++func securityTestProvider(t *testing.T, cg *corexds.ConfigGenTest) *meshconfig.MeshConfig_ExtensionProvider {
++	t.Helper()
++	for _, provider := range cg.PushContext().Mesh.ExtensionProviders {
++		if provider.Name == "grpc-check" {
++			return provider
++		}
++	}
++	t.Fatal("missing grpc-check provider")
++	return nil
++}
++
++func assertUnsupportedSecurity(t *testing.T, manager *hcm.HttpConnectionManager, reason string) {
++	t.Helper()
++	guard := &rbachttp.RBAC{}
++	decodeSecurityFilter(t, manager, grpcUnsupportedSecurityFilter+"."+reason, guard)
++	if guard.Rules == nil || guard.Rules.Action != rbacpb.RBAC_ALLOW || len(guard.Rules.Policies) != 0 || guard.ShadowRules != nil {
++		t.Fatalf("unsupported semantics not fail-closed: %v", guard)
++	}
++	// Empty ALLOW has no matching policy: its decision is DENY for every request.
++	// This is a resource-level fail-closed assertion, not an SDK acceptance claim.
++	if manager.HttpFilters[len(manager.HttpFilters)-1].Name != "envoy.filters.http.router" {
++		t.Fatal("router is not last")
++	}
++}
++
++func TestAdvancedSecurityUnsupportedBoundaries(t *testing.T) {
++	t.Setenv("DUBBO_GRPC_ADVANCED_SECURITY", "true")
++	for _, tc := range []struct {
++		name, reason string
++		mutate       func(*testing.T, *corexds.ConfigGenTest, *model.Proxy)
++	}{
++		{"custom-dry-run", "dry-run", func(t *testing.T, cg *corexds.ConfigGenTest, p *model.Proxy) {
++			cfg := cg.Store().Get(gvk.AuthorizationPolicy, "custom-check", "test").DeepCopy()
++			cfg.Annotations = map[string]string{annotation.IoIstioDryRun.Name: "true"}
++			updateAdvancedSecurity(t, cg, p, cfg)
++		}},
++		{"invalid-dry-run", "dry-run", func(t *testing.T, cg *corexds.ConfigGenTest, p *model.Proxy) {
++			cfg := cg.Store().Get(gvk.AuthorizationPolicy, "deny-blocked", "test").DeepCopy()
++			cfg.Annotations = map[string]string{annotation.IoIstioDryRun.Name: "invalid"}
++			updateAdvancedSecurity(t, cg, p, cfg)
++		}},
++		{"local-dry-run", "dry-run", func(t *testing.T, cg *corexds.ConfigGenTest, p *model.Proxy) {
++			cfg := cg.Store().Get(gvk.AuthorizationPolicy, "allow-scope", "test").DeepCopy()
++			cfg.Annotations = map[string]string{annotation.IoIstioDryRun.Name: "true"}
++			updateAdvancedSecurity(t, cg, p, cfg)
++		}},
++		{"audit", "audit", func(t *testing.T, cg *corexds.ConfigGenTest, p *model.Proxy) {
++			cfg := cg.Store().Get(gvk.AuthorizationPolicy, "deny-blocked", "test").DeepCopy()
++			cfg.Spec.(*security.AuthorizationPolicy).Action = security.AuthorizationPolicy_AUDIT
++			updateAdvancedSecurity(t, cg, p, cfg)
++		}},
++		{"missing-provider", "grpc-provider-required", func(t *testing.T, cg *corexds.ConfigGenTest, p *model.Proxy) {
++			cfg := cg.Store().Get(gvk.AuthorizationPolicy, "custom-check", "test").DeepCopy()
++			cfg.Spec.(*security.AuthorizationPolicy).ActionDetail = nil
++			updateAdvancedSecurity(t, cg, p, cfg)
++		}},
++		{"unknown-provider", "grpc-provider-required", func(t *testing.T, cg *corexds.ConfigGenTest, p *model.Proxy) {
++			cfg := cg.Store().Get(gvk.AuthorizationPolicy, "custom-check", "test").DeepCopy()
++			cfg.Spec.(*security.AuthorizationPolicy).GetProvider().Name = "unknown"
++			updateAdvancedSecurity(t, cg, p, cfg)
++		}},
++		{"multiple-providers", "multiple-providers", func(t *testing.T, cg *corexds.ConfigGenTest, p *model.Proxy) {
++			// Phase 1 remains single-provider even if Istio's independent multi-provider flag is on.
++			test.SetForTest(t, &features.EnableMultipleCustomAuthzProviders, true)
++			cfg := cg.Store().Get(gvk.AuthorizationPolicy, "custom-check", "test").DeepCopy()
++			cfg.Name = "second-check"
++			cfg.ResourceVersion = ""
++			cfg.Spec.(*security.AuthorizationPolicy).GetProvider().Name = "second"
++			if _, err := cg.Store().Create(cfg); err != nil {
++				t.Fatal(err)
++			}
++			refreshAdvancedSecurity(t, cg, p, cfg)
++		}},
++		{"invalid-custom-rule", "custom-generation", func(t *testing.T, cg *corexds.ConfigGenTest, p *model.Proxy) {
++			cfg := cg.Store().Get(gvk.AuthorizationPolicy, "custom-check", "test").DeepCopy()
++			cfg.Spec.(*security.AuthorizationPolicy).Rules[0].When = []*security.Condition{{Key: "unsupported.condition", Values: []string{"x"}}}
++			updateAdvancedSecurity(t, cg, p, cfg)
++		}},
++		{"unresolved-cluster", "custom-generation", func(t *testing.T, cg *corexds.ConfigGenTest, p *model.Proxy) {
++			securityTestProvider(t, cg).GetEnvoyExtAuthzGrpc().Service = "missing.test.svc.cluster.local"
++		}},
++		{"unresolved-zero-rules", "custom-generation", func(t *testing.T, cg *corexds.ConfigGenTest, p *model.Proxy) {
++			cfg := cg.Store().Get(gvk.AuthorizationPolicy, "custom-check", "test").DeepCopy()
++			cfg.Spec.(*security.AuthorizationPolicy).Rules = nil
++			updateAdvancedSecurity(t, cg, p, cfg)
++			securityTestProvider(t, cg).GetEnvoyExtAuthzGrpc().Service = "missing.test.svc.cluster.local"
++		}},
++		{"http-provider", "grpc-provider-required", func(t *testing.T, cg *corexds.ConfigGenTest, p *model.Proxy) {
++			securityTestProvider(t, cg).Provider = &meshconfig.MeshConfig_ExtensionProvider_EnvoyExtAuthzHttp{
++				EnvoyExtAuthzHttp: &meshconfig.MeshConfig_ExtensionProvider_EnvoyExternalAuthorizationHttpProvider{Service: "check.test.svc.cluster.local", Port: 9000},
++			}
++		}},
++		{"duplicate-provider", "duplicate-provider", func(t *testing.T, cg *corexds.ConfigGenTest, p *model.Proxy) {
++			mc := cg.PushContext().Mesh
++			mc.ExtensionProviders = append(mc.ExtensionProviders, proto.Clone(securityTestProvider(t, cg)).(*meshconfig.MeshConfig_ExtensionProvider))
++		}},
++		{"fail-open", "fail-open-provider", func(t *testing.T, cg *corexds.ConfigGenTest, p *model.Proxy) {
++			securityTestProvider(t, cg).GetEnvoyExtAuthzGrpc().FailOpen = true
++		}},
++		{"cross-namespace-service", "cross-namespace-service", func(t *testing.T, cg *corexds.ConfigGenTest, p *model.Proxy) {
++			for i := range p.ServiceTargets {
++				p.ServiceTargets[i].Service = p.ServiceTargets[i].Service.DeepCopy()
++				p.ServiceTargets[i].Service.Attributes.Namespace = "elsewhere"
++			}
++		}},
++		{"ambiguous-service-port", "ambiguous-service-port", func(t *testing.T, cg *corexds.ConfigGenTest, p *model.Proxy) {
++			p.ServiceTargets[1].Port.TargetPort = 8080
++		}},
++		{"cross-namespace-target", "cross-namespace-target", func(t *testing.T, cg *corexds.ConfigGenTest, p *model.Proxy) {
++			p.Type = model.Waypoint
++			p.Labels = labels.Instance{label.IoK8sNetworkingGatewayGatewayName.Name: "waypoint"}
++			cfg := cg.Store().Get(gvk.RequestAuthentication, "request-jwt", "test").DeepCopy()
++			s := cfg.Spec.(*security.RequestAuthentication)
++			s.Selector = nil
++			s.TargetRefs = []*typepb.PolicyTargetReference{{Kind: "Service", Name: "echo", Namespace: "elsewhere"}}
++			updateAdvancedSecurity(t, cg, p, cfg)
++		}},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			cg, p := newAdvancedSecurityTest(t, securityFixture(t, "policies.yaml"), nil)
++			tc.mutate(t, cg, p)
++			_, _, manager := advancedSecurityResource(t, cg, p, 8080)
++			assertUnsupportedSecurity(t, manager, tc.reason)
++			if tc.reason == "audit" {
++				audit := &rbachttp.RBAC{}
++				decodeSecurityFilter(t, manager, RBACHTTPFilterName+".LOG", audit)
++				if audit.Rules.GetAction() != rbacpb.RBAC_LOG {
++					t.Fatal("real AUDIT builder output lost")
++				}
++			}
++		})
++	}
++}
++
++func TestAdvancedSecurityNoPolicyAndSingleProvider(t *testing.T) {
++	t.Setenv("DUBBO_GRPC_ADVANCED_SECURITY", "true")
++	cg, p := newAdvancedSecurityTest(t, "", nil)
++	_, l, manager := advancedSecurityResource(t, cg, p, 8080)
++	wantSecurityFilters(t, manager, "envoy.filters.http.router")
++	if l.FilterChains[0].TransportSocket != nil {
++		t.Fatal("advanced no-policy changed default permissive/plaintext behavior")
++	}
++	cg, p = newAdvancedSecurityTest(t, securityFixture(t, "policies.yaml"), nil)
++	cfg := cg.Store().Get(gvk.AuthorizationPolicy, "custom-check", "test").DeepCopy()
++	cfg.Name = "same-provider-second-policy"
++	cfg.ResourceVersion = ""
++	cfg.Annotations = map[string]string{annotation.IoIstioDryRun.Name: "false"}
++	if _, err := cg.Store().Create(cfg); err != nil {
++		t.Fatal(err)
++	}
++	refreshAdvancedSecurity(t, cg, p, cfg)
++	_, _, manager = advancedSecurityResource(t, cg, p, 8080)
++	wantSecurityFilters(t, manager, "envoy.filters.http.jwt_authn", RBACHTTPFilterName, "envoy.filters.http.ext_authz",
++		RBACHTTPFilterNameDeny, RBACHTTPFilterName+".ALLOW", "envoy.filters.http.router")
++	shadow := &rbachttp.RBAC{}
++	decodeSecurityFilter(t, manager, RBACHTTPFilterName, shadow)
++	if len(shadow.ShadowRules.Policies) != 2 {
++		t.Fatal("single provider lost one CUSTOM policy")
++	}
++}
++
++// These are serialized *real* BuildListeners resources, not constructed SDK
++// protos. Each Any includes its type URL and complete wire bytes. Regenerate with
++// UPDATE_GRPC_SECURITY_GOLDEN=true and run this test again without that flag.
++func TestAdvancedSecurityGolden(t *testing.T) {
++	t.Setenv("DUBBO_GRPC_ADVANCED_SECURITY", "true")
++	type entry struct {
++		Name      string   `json:"name"`
++		TypeURL   string   `json:"typeUrl"`
++		AnyBase64 string   `json:"anyBase64"`
++		Filters   []string `json:"filters"`
++	}
++	golden := struct {
++		IstioSHA  string           `json:"istioSha"`
++		Resources map[string]entry `json:"resources"`
++	}{IstioSHA: "190ae921b848ec010b8be4457533837ed8fce258", Resources: map[string]entry{}}
++	cg, p := newAdvancedSecurityTest(t, securityFixture(t, "policies.yaml"), nil)
++	capture := func(name string) {
++		t.Helper()
++		r, _, m := advancedSecurityResource(t, cg, p, 8080)
++		wire, err := proto.MarshalOptions{Deterministic: true}.Marshal(r.Resource)
++		if err != nil {
++			t.Fatal(err)
++		}
++		// Independently decode the Any envelope to verify the golden is consumable.
++		a := &anypb.Any{}
++		if err := proto.Unmarshal(wire, a); err != nil {
++			t.Fatal(err)
++		}
++		if !proto.Equal(a, r.Resource) {
++			t.Fatal("Any envelope changed")
++		}
++		golden.Resources[name] = entry{r.Name, r.Resource.TypeUrl, base64.StdEncoding.EncodeToString(wire), securityFilterNames(m)}
++	}
++	capture("jwt-custom-deny-allow")
++	t.Setenv("DUBBO_GRPC_ADVANCED_SECURITY", "false")
++	capture("default-off")
++	t.Setenv("DUBBO_GRPC_ADVANCED_SECURITY", "true")
++	p.XdsNode.ClientFeatures = nil
++	capture("node-feature-off")
++	p.XdsNode.ClientFeatures = []string{grpcAdvancedSecurityFeature}
++	cfg := cg.Store().Get(gvk.AuthorizationPolicy, "custom-check", "test").DeepCopy()
++	cfg.Annotations = map[string]string{annotation.IoIstioDryRun.Name: "true"}
++	updateAdvancedSecurity(t, cg, p, cfg)
++	capture("unsupported-custom-dry-run")
++	cfg.Annotations = nil
++	updateAdvancedSecurity(t, cg, p, cfg)
++	cfg.Spec.(*security.AuthorizationPolicy).GetProvider().Name = "unknown"
++	updateAdvancedSecurity(t, cg, p, cfg)
++	capture("unsupported-provider")
++	for _, name := range []string{"custom-check", "deny-blocked", "allow-scope"} {
++		cfg := cg.Store().Get(gvk.AuthorizationPolicy, name, "test").DeepCopy()
++		if err := cg.Store().Delete(gvk.AuthorizationPolicy, name, "test", nil); err != nil {
++			t.Fatal(err)
++		}
++		refreshAdvancedSecurity(t, cg, p, cfg)
++	}
++	capture("jwt-only")
++	cfg = cg.Store().Get(gvk.RequestAuthentication, "request-jwt", "test").DeepCopy()
++	if err := cg.Store().Delete(gvk.RequestAuthentication, cfg.Name, cfg.Namespace, nil); err != nil {
++		t.Fatal(err)
++	}
++	refreshAdvancedSecurity(t, cg, p, cfg)
++	capture("withdrawn-no-policy")
++	data, err := json.MarshalIndent(golden, "", "  ")
++	if err != nil {
++		t.Fatal(err)
++	}
++	data = append(data, '\n')
++	path := filepath.Join(advancedSecurityFixtureDir, "listeners.golden.json")
++	if os.Getenv("UPDATE_GRPC_SECURITY_GOLDEN") == "true" {
++		if err := os.WriteFile(path, data, 0o644); err != nil {
++			t.Fatal(err)
++		}
++	}
++	want, err := os.ReadFile(path)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if string(data) != string(want) {
++		t.Fatal("real Istio LDS golden changed; regenerate intentionally")
++	}
++}
+diff --git a/pilot/pkg/networking/grpcgen/testdata/advanced-security/mesh.yaml b/pilot/pkg/networking/grpcgen/testdata/advanced-security/mesh.yaml
+new file mode 100644
+index 0000000..3d46c23
+--- /dev/null
++++ b/pilot/pkg/networking/grpcgen/testdata/advanced-security/mesh.yaml
+@@ -0,0 +1,10 @@
++rootNamespace: istio-system
++trustDomain: cluster.local
++extensionProviders:
++- name: grpc-check
++  envoyExtAuthzGrpc:
++    service: check.test.svc.cluster.local
++    port: 9000
++    timeout: 0.75s
++    failOpen: false
++    statusOnError: '503'
+diff --git a/pilot/pkg/networking/grpcgen/testdata/advanced-security/policies.yaml b/pilot/pkg/networking/grpcgen/testdata/advanced-security/policies.yaml
+new file mode 100644
+index 0000000..1b622a5
+--- /dev/null
++++ b/pilot/pkg/networking/grpcgen/testdata/advanced-security/policies.yaml
+@@ -0,0 +1,81 @@
++apiVersion: security.istio.io/v1
++kind: RequestAuthentication
++metadata:
++  name: request-jwt
++  namespace: test
++spec:
++  selector:
++    matchLabels:
++      app: echo
++  jwtRules:
++  - issuer: https://issuer.example.test
++    audiences: [dubbo-grpc]
++    jwks: '{"keys":[{"kty":"RSA","kid":"poc-public","use":"sig","alg":"RS256","n":"sXchDaQebtJbcvBLK8hM3qbP7Ch9XUBCR1ZNCXDfaM3gZ7vcReIUgGZhBjCenWZ6XBVkFWR-w5QchHfnrrOn-3eu1TTbqpKKFeXs4Cc1yeZxKdg_oTAcGkOW7XIqNXVuK8YHRY_pNa50giSjBJpzFK-QLkjzdTcKbW6_qvsTivMaQXEjOvlaMaYoIFuG-NuGDDEJhTcsrsNmqxZmZF8EkD_RlftX_LKdHpVA9Ax_LBzHX43S2ScJfURdoGszBHDcpsMTc-s7uoVbHSKzcGa9nxFgDGDhkHxH5LsCo7kDJEKdFpF-vysGJSnUHFZUlFVuxlPQYLb7YD6RgRliUcZg","e":"AQAB"}]}'
++    fromHeaders:
++    - name: authorization
++      prefix: 'Bearer '
++    spaceDelimitedClaims: [roles]
++---
++apiVersion: security.istio.io/v1
++kind: AuthorizationPolicy
++metadata:
++  name: custom-check
++  namespace: test
++spec:
++  selector:
++    matchLabels:
++      app: echo
++  action: CUSTOM
++  provider:
++    name: grpc-check
++  rules:
++  - to:
++    - operation:
++        ports: ['8080']
++        paths: ['/echo.EchoService/Echo']
++---
++apiVersion: security.istio.io/v1
++kind: AuthorizationPolicy
++metadata:
++  name: deny-blocked
++  namespace: test
++spec:
++  selector:
++    matchLabels:
++      app: echo
++  action: DENY
++  rules:
++  - to:
++    - operation:
++        ports: ['8080']
++        paths: ['/echo.EchoService/Blocked']
++---
++apiVersion: security.istio.io/v1
++kind: AuthorizationPolicy
++metadata:
++  name: allow-scope
++  namespace: test
++spec:
++  selector:
++    matchLabels:
++      app: echo
++  action: ALLOW
++  rules:
++  - from:
++    - source:
++        requestPrincipals: ['https://issuer.example.test/*']
++    to:
++    - operation:
++        ports: ['8080']
++    when:
++    - key: request.auth.claims[scope]
++      values: [echo.read]
++---
++apiVersion: security.istio.io/v1
++kind: PeerAuthentication
++metadata:
++  name: strict
++  namespace: test
++spec:
++  mtls:
++    mode: STRICT
+diff --git a/pilot/pkg/networking/grpcgen/testdata/advanced-security/listeners.golden.json b/pilot/pkg/networking/grpcgen/testdata/advanced-security/listeners.golden.json
+new file mode 100644
+index 0000000000000000000000000000000000000000..2168bff1d016889bcdc31059bc1f24f51574e2f8
+GIT binary patch
+literal 17265
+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
+UnqAQCy`$S_vEhf|@3$ZR3v45rmjD0&
+
+literal 0
+Hc$@<O00001
+

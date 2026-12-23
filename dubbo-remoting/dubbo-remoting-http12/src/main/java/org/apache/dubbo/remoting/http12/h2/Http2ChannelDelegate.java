@@ -19,6 +19,8 @@ package org.apache.dubbo.remoting.http12.h2;
 import org.apache.dubbo.remoting.http12.HttpMetadata;
 import org.apache.dubbo.remoting.http12.HttpOutputMessage;
 
+import javax.net.ssl.SSLSession;
+
 import java.net.SocketAddress;
 import java.util.concurrent.CompletableFuture;
 
@@ -55,6 +57,11 @@ public class Http2ChannelDelegate implements H2StreamChannel {
     }
 
     @Override
+    public SSLSession sslSession() {
+        return h2StreamChannel.sslSession();
+    }
+
+    @Override
     public void flush() {
         h2StreamChannel.flush();
     }
@@ -67,6 +74,11 @@ public class Http2ChannelDelegate implements H2StreamChannel {
     @Override
     public Http2OutputMessage newOutputMessage(boolean endStream) {
         return h2StreamChannel.newOutputMessage(endStream);
+    }
+
+    @Override
+    public CompletableFuture<Void> execute(Runnable task) {
+        return h2StreamChannel.execute(task);
     }
 
     @Override

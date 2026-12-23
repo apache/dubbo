@@ -16,6 +16,10 @@
  */
 package org.apache.dubbo.rpc.protocol.tri.h12.grpc;
 
+import org.apache.dubbo.remoting.http12.HttpHeaderNames;
+import org.apache.dubbo.remoting.http12.HttpHeaders;
+import org.apache.dubbo.remoting.http12.HttpStatus;
+import org.apache.dubbo.remoting.http12.HttpUtils;
 import org.apache.dubbo.remoting.http12.h2.H2StreamChannel;
 import org.apache.dubbo.remoting.http12.message.MediaType;
 import org.apache.dubbo.rpc.model.FrameworkModel;
@@ -31,7 +35,25 @@ public class GrpcStreamServerChannelObserver extends Http2StreamServerChannelObs
     protected void doOnError(Throwable throwable) {}
 
     @Override
+    protected void customizeTrailers(HttpHeaders headers, Throwable throwable) {
+        if (!isHeaderSent()) {
+            // Preserve HTTP 415 for a service that has not enabled the Triple Wrapper media type.
+            // Native gRPC errors continue to use HTTP 200 with a nonzero grpc-status.
+            boolean unsupported = throwable != null
+                    && getResponseEncoder() instanceof GrpcCompositeCodec
+                    && ((GrpcCompositeCodec) getResponseEncoder()).rejectedWrapper();
+            headers.set(
+                    HttpHeaderNames.STATUS.getKey(),
+                    unsupported ? "415" : HttpUtils.toStatusString(HttpStatus.OK.getCode()));
+        }
+        super.customizeTrailers(headers, throwable);
+    }
+
+    @Override
     protected String getContentType() {
+        if (getResponseEncoder() instanceof GrpcCompositeCodec) {
+            return getResponseEncoder().mediaType().getName();
+        }
         return MediaType.APPLICATION_GRPC.getName();
     }
 }

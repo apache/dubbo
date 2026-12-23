@@ -32,6 +32,13 @@
   </properties>
 
   <dependencies>
+    <!-- optional native xDS integration, included in aggregate coverage -->
+    <dependency>
+      <groupId>org.apache.dubbo</groupId>
+      <artifactId>dubbo-xds</artifactId>
+      <version>${project.version}</version>
+    </dependency>
+
     <!-- cluster -->
     <dependency>
       <groupId>org.apache.dubbo</groupId>

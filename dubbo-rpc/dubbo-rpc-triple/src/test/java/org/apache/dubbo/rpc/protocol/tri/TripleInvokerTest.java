@@ -23,14 +23,17 @@ import org.apache.dubbo.common.threadpool.manager.ExecutorRepository;
 import org.apache.dubbo.remoting.ChannelHandler;
 import org.apache.dubbo.remoting.api.connection.AbstractConnectionClient;
 import org.apache.dubbo.remoting.api.connection.ConnectionManager;
+import org.apache.dubbo.rpc.Constants;
 import org.apache.dubbo.rpc.RpcInvocation;
 import org.apache.dubbo.rpc.model.MethodDescriptor;
 import org.apache.dubbo.rpc.model.ReflectionMethodDescriptor;
 import org.apache.dubbo.rpc.protocol.tri.call.ClientCall;
 import org.apache.dubbo.rpc.protocol.tri.call.TripleClientCall;
+import org.apache.dubbo.rpc.protocol.tri.compressor.Gzip;
 import org.apache.dubbo.rpc.protocol.tri.compressor.Identity;
 import org.apache.dubbo.rpc.protocol.tri.support.IGreeter;
 
+import java.lang.reflect.Field;
 import java.util.HashSet;
 import java.util.concurrent.ExecutorService;
 
@@ -73,5 +76,34 @@ class TripleInvokerTest {
         invoker.invokeUnary(echoMethod, invocation, call, new ThreadlessExecutor());
         invoker.destroy();
         Assertions.assertFalse(invoker.isAvailable());
+    }
+
+    @Test
+    void readsCompressorFromSystemProperty() throws Exception {
+        // the compressor is cached in a static field the first time a request is created
+        Field cachedCompressor = TripleInvoker.class.getDeclaredField("compressor");
+        cachedCompressor.setAccessible(true);
+        cachedCompressor.set(null, null);
+        System.setProperty(Constants.COMPRESSOR_KEY, Gzip.GZIP);
+        try {
+            URL url = URL.valueOf("tri://127.0.0.1:9103/" + IGreeter.class.getName());
+            AbstractConnectionClient connectionClient = Mockito.mock(AbstractConnectionClient.class);
+            ExecutorService executorService = ExecutorRepository.getInstance(url.getOrDefaultApplicationModel())
+                    .createExecutorIfAbsent(url);
+            TripleInvoker<IGreeter> invoker = new TripleInvoker<>(
+                    IGreeter.class, url, Identity.MESSAGE_ENCODING, connectionClient, new HashSet<>(), executorService);
+            MethodDescriptor echoMethod =
+                    new ReflectionMethodDescriptor(IGreeter.class.getDeclaredMethod("echo", String.class));
+            RpcInvocation invocation = new RpcInvocation();
+            invocation.setMethodName("echo");
+
+            RequestMetadata request = invoker.createRequest(echoMethod, invocation, null);
+
+            Assertions.assertEquals(Gzip.GZIP, request.compressor.getMessageEncoding());
+            invoker.destroy();
+        } finally {
+            System.clearProperty(Constants.COMPRESSOR_KEY);
+            cachedCompressor.set(null, null);
+        }
     }
 }
