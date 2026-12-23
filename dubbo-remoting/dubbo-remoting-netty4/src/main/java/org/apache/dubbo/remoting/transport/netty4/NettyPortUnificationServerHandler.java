@@ -47,6 +47,7 @@ import io.netty.handler.ssl.ApplicationProtocolNegotiationHandler;
 import io.netty.handler.ssl.SslContext;
 import io.netty.handler.ssl.SslHandler;
 import io.netty.handler.ssl.SslHandshakeCompletionEvent;
+import io.netty.handler.timeout.IdleStateEvent;
 import io.netty.util.AttributeKey;
 
 import static org.apache.dubbo.common.constants.LoggerCodeConstants.CONFIG_SSL_CONNECT_INSECURE;
@@ -93,6 +94,13 @@ public class NettyPortUnificationServerHandler extends ByteToMessageDecoder {
 
     @Override
     public void userEventTriggered(ChannelHandlerContext ctx, Object evt) throws Exception {
+        // This handler removes itself once the protocol is detected, so it only sees idle events of connections
+        // that have not sent enough bytes to pick a protocol. After detection the protocol's handlers decide.
+        if (evt instanceof IdleStateEvent) {
+            LOGGER.info("IdleStateEvent triggered before protocol detected, close channel {}", ctx.channel());
+            ctx.close();
+            return;
+        }
         if (evt instanceof SslHandshakeCompletionEvent) {
             SslHandshakeCompletionEvent handshakeEvent = (SslHandshakeCompletionEvent) evt;
             if (handshakeEvent.isSuccess()) {

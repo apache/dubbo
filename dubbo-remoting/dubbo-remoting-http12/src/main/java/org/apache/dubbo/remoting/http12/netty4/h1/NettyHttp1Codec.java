@@ -41,10 +41,16 @@ import io.netty.handler.codec.http.HttpResponseStatus;
 import io.netty.handler.codec.http.HttpUtil;
 import io.netty.handler.codec.http.HttpVersion;
 import io.netty.handler.codec.http.LastHttpContent;
+import io.netty.handler.timeout.IdleStateEvent;
 
 public class NettyHttp1Codec extends ChannelDuplexHandler {
 
     private boolean keepAlive;
+
+    /**
+     * Requests whose response has not been completed yet.
+     */
+    private int requestsInProgress;
 
     @Override
     public void channelRead(ChannelHandlerContext ctx, Object msg) throws Exception {
@@ -52,6 +58,7 @@ public class NettyHttp1Codec extends ChannelDuplexHandler {
         if (msg instanceof FullHttpRequest) {
             FullHttpRequest request = (FullHttpRequest) msg;
             keepAlive = HttpUtil.isKeepAlive(request);
+            requestsInProgress++;
             super.channelRead(
                     ctx,
                     new DefaultHttp1Request(
@@ -63,6 +70,17 @@ public class NettyHttp1Codec extends ChannelDuplexHandler {
             return;
         }
         super.channelRead(ctx, msg);
+    }
+
+    @Override
+    public void userEventTriggered(ChannelHandlerContext ctx, Object evt) throws Exception {
+        // A response that is still in progress, such as a server-sent event stream, keeps the connection open
+        // however long it stays quiet: HTTP/1 has no way to probe the peer. Between requests the event goes on
+        // and the idle connection is closed.
+        if (evt instanceof IdleStateEvent && requestsInProgress > 0) {
+            return;
+        }
+        super.userEventTriggered(ctx, evt);
     }
 
     @Override
@@ -97,6 +115,9 @@ public class NettyHttp1Codec extends ChannelDuplexHandler {
 
     private void doWriteMessage(ChannelHandlerContext ctx, HttpOutputMessage msg, ChannelPromise promise) {
         if (HttpOutputMessage.EMPTY_MESSAGE == msg) {
+            if (requestsInProgress > 0) {
+                requestsInProgress--;
+            }
             if (keepAlive) {
                 ctx.writeAndFlush(LastHttpContent.EMPTY_LAST_CONTENT, promise);
             } else {
