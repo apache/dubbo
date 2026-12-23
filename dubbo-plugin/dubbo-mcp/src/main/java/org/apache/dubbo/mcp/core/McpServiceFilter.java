@@ -112,6 +112,12 @@ public class McpServiceFilter {
 
         McpTool methodMcpTool = getMethodMcpTool(providerModel, method);
 
+        // Service-level enablement must not expose unannotated helpers inherited from a parent.
+        if (methodMcpTool == null
+                && method.getDeclaringClass() != providerModel.getServiceModel().getServiceInterfaceClass()) {
+            return false;
+        }
+
         if (methodMcpTool != null && !methodMcpTool.enabled()) {
             return false;
         }
