@@ -267,35 +267,35 @@ public class AsyncRpcResult implements Result {
             fn.accept(v, t);
         });
 
-        if (invocation.get(TimeoutCountDown.CALL_ATTRIBUTE) != null) {
-            // CompletionStage dependents do not propagate cancellation to their source.
-            CompletableFuture<AppResponse> cancellable = new CompletableFuture<AppResponse>() {
-                @Override
-                public boolean cancel(boolean mayInterruptIfRunning) {
-                    if (isDone()) {
-                        return false;
-                    }
-                    boolean cancelled = original.cancel(mayInterruptIfRunning);
-                    return super.cancel(mayInterruptIfRunning) || cancelled;
+        // CompletionStage dependents do not propagate cancellation to their source,
+        // so always expose a wrapper whose cancel() cancels the original future:
+        // otherwise cancelling the exposed future (for example a broadcast's
+        // combined future, or any result observed for diagnostics) would leave the
+        // underlying provider call running.
+        CompletableFuture<AppResponse> cancellable = new CompletableFuture<AppResponse>() {
+            @Override
+            public boolean cancel(boolean mayInterruptIfRunning) {
+                if (isDone()) {
+                    return false;
                 }
-            };
-            observed.whenComplete((response, error) -> {
-                if (error == null) {
-                    cancellable.complete(response);
-                } else {
-                    Throwable cause = error;
-                    while (cause instanceof CompletionException && cause.getCause() != null) {
-                        cause = cause.getCause();
-                    }
-                    // Preserve Future cancellation across CompletionStage wrappers. Release the source
-                    // before notifying application callbacks, including callbacks that may block.
-                    cancellable.completeExceptionally(cause instanceof CancellationException ? cause : error);
+                boolean cancelled = original.cancel(mayInterruptIfRunning);
+                return super.cancel(mayInterruptIfRunning) || cancelled;
+            }
+        };
+        observed.whenComplete((response, error) -> {
+            if (error == null) {
+                cancellable.complete(response);
+            } else {
+                Throwable cause = error;
+                while (cause instanceof CompletionException && cause.getCause() != null) {
+                    cause = cause.getCause();
                 }
-            });
-            this.responseFuture = cancellable;
-        } else {
-            this.responseFuture = observed;
-        }
+                // Preserve Future cancellation across CompletionStage wrappers. Release the source
+                // before notifying application callbacks, including callbacks that may block.
+                cancellable.completeExceptionally(cause instanceof CancellationException ? cause : error);
+            }
+        });
+        this.responseFuture = cancellable;
 
         if (setFutureWhenSync || ((RpcInvocation) invocation).getInvokeMode() != InvokeMode.SYNC) {
             // Necessary! update future in context, see https://github.com/apache/dubbo/issues/9461
