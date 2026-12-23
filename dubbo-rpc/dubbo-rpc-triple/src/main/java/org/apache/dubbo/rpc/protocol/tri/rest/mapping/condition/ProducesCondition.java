@@ -32,6 +32,8 @@ import java.util.function.BiPredicate;
 
 public final class ProducesCondition implements Condition<ProducesCondition, HttpRequest> {
 
+    public static final ProducesCondition EMPTY = new ProducesCondition();
+
     private final List<MediaTypeExpression> expressions;
 
     public ProducesCondition(String... produces) {
@@ -147,14 +149,14 @@ public final class ProducesCondition implements Condition<ProducesCondition, Htt
             Pair<Integer, MediaTypeExpression> thisPair, otherPair;
 
             thisPair = findMediaType(mediaType, MediaTypeExpression::typesEquals);
-            otherPair = findMediaType(mediaType, MediaTypeExpression::typesEquals);
+            otherPair = other.findMediaType(mediaType, MediaTypeExpression::typesEquals);
             int result = compareMediaType(thisPair, otherPair);
             if (result != 0) {
                 return result;
             }
 
             thisPair = findMediaType(mediaType, MediaTypeExpression::compatibleWith);
-            otherPair = findMediaType(mediaType, MediaTypeExpression::compatibleWith);
+            otherPair = other.findMediaType(mediaType, MediaTypeExpression::compatibleWith);
             result = compareMediaType(thisPair, otherPair);
             if (result != 0) {
                 return result;
