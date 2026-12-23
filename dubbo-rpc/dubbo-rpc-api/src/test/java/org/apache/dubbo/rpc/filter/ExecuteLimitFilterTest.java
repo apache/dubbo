@@ -24,6 +24,7 @@ import org.apache.dubbo.rpc.Result;
 import org.apache.dubbo.rpc.RpcException;
 import org.apache.dubbo.rpc.RpcInvocation;
 import org.apache.dubbo.rpc.RpcStatus;
+import org.apache.dubbo.rpc.service.GenericService;
 import org.apache.dubbo.rpc.support.BlockMyInvoker;
 
 import java.util.concurrent.CountDownLatch;
@@ -132,5 +133,57 @@ class ExecuteLimitFilterTest {
         }
 
         Assertions.assertEquals(totalExecute - maxExecute, failed.get());
+    }
+
+    @Test
+    void testGenericServiceProviderReleasesExecuteSlotOnResponse() {
+        URL url = URL.valueOf("test://test:11/genericService?executes=1");
+        Invoker invoker = Mockito.mock(Invoker.class);
+        when(invoker.invoke(any(Invocation.class))).thenReturn(new AppResponse("result"));
+        when(invoker.getUrl()).thenReturn(url);
+        when(invoker.getInterface()).thenReturn(GenericService.class);
+
+        RpcInvocation invocation = new RpcInvocation();
+        invocation.setMethodName("$invoke");
+        invocation.setArguments(new Object[] {"sayHello", new String[0], new Object[0]});
+
+        try {
+            Result result = executeLimitFilter.invoke(invoker, invocation);
+            executeLimitFilter.onResponse(result, invoker, invocation);
+            Assertions.assertEquals(0, RpcStatus.getStatus(url, "sayHello").getActive());
+
+            // The completed call must not consume the only slot forever.
+            Result second = executeLimitFilter.invoke(invoker, invocation);
+            executeLimitFilter.onResponse(second, invoker, invocation);
+            Assertions.assertEquals(0, RpcStatus.getStatus(url, "sayHello").getActive());
+        } finally {
+            RpcStatus.removeStatus(url, "sayHello");
+            RpcStatus.removeStatus(url, "$invoke");
+            RpcStatus.removeStatus(url);
+        }
+    }
+
+    @Test
+    void testGenericServiceProviderReleasesExecuteSlotOnError() {
+        URL url = URL.valueOf("test://test:11/genericServiceError?executes=1");
+        Invoker invoker = Mockito.mock(Invoker.class);
+        when(invoker.invoke(any(Invocation.class))).thenReturn(new AppResponse("result"));
+        when(invoker.getUrl()).thenReturn(url);
+        when(invoker.getInterface()).thenReturn(GenericService.class);
+
+        RpcInvocation invocation = new RpcInvocation();
+        invocation.setMethodName("$invokeAsync");
+        invocation.setArguments(new Object[] {"sayHello", new String[0], new Object[0]});
+
+        try {
+            executeLimitFilter.invoke(invoker, invocation);
+            executeLimitFilter.onError(new RpcException("provider failed"), invoker, invocation);
+            Assertions.assertEquals(0, RpcStatus.getStatus(url, "sayHello").getActive());
+            Assertions.assertEquals(1, RpcStatus.getStatus(url, "sayHello").getFailed());
+        } finally {
+            RpcStatus.removeStatus(url, "sayHello");
+            RpcStatus.removeStatus(url, "$invokeAsync");
+            RpcStatus.removeStatus(url);
+        }
     }
 }
