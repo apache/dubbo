@@ -62,7 +62,7 @@ public class QosConfiguration {
                         try {
                             // hard code port to -1
                             return NetUtils.matchIpExpression(foreignIpPattern, foreignIp, -1);
-                        } catch (UnknownHostException ignore) {
+                        } catch (UnknownHostException | IllegalArgumentException ignore) {
                             // ignore illegal CIDR specification
                         }
                         return false;
