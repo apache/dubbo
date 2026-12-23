@@ -50,4 +50,33 @@ class CIDRUtilsTest {
         Assertions.assertFalse(cidrUtils.isInRange("3EFE:FFFE:0:C107::dd"));
         Assertions.assertFalse(cidrUtils.isInRange("1FFE:FFFE:0:CC00::dd"));
     }
+
+    @Test
+    void testInvalidPrefixLength() {
+        // A negative prefix used to produce a match-all range and an
+        // over-long prefix a single-host range, both silently.
+        Assertions.assertThrows(IllegalArgumentException.class, () -> new CIDRUtils("192.168.1.0/-1"));
+        Assertions.assertThrows(IllegalArgumentException.class, () -> new CIDRUtils("192.168.1.0/33"));
+        Assertions.assertThrows(IllegalArgumentException.class, () -> new CIDRUtils("234e:0:4567::3d/-1"));
+        Assertions.assertThrows(IllegalArgumentException.class, () -> new CIDRUtils("234e:0:4567::3d/129"));
+    }
+
+    @Test
+    void testBoundaryPrefixLengths() throws UnknownHostException {
+        Assertions.assertTrue(new CIDRUtils("192.168.1.0/0").isInRange("8.8.8.8"));
+        Assertions.assertTrue(new CIDRUtils("192.168.1.0/32").isInRange("192.168.1.0"));
+        Assertions.assertFalse(new CIDRUtils("192.168.1.0/32").isInRange("192.168.1.1"));
+        Assertions.assertTrue(new CIDRUtils("::1/128").isInRange("::1"));
+        Assertions.assertFalse(new CIDRUtils("::1/128").isInRange("::2"));
+    }
+
+    @Test
+    void testCrossFamilyNeverMatches() throws UnknownHostException {
+        // Addresses were compared numerically, so a low IPv6 address fell
+        // inside IPv4 ranges (and vice versa) purely by numeric value.
+        Assertions.assertFalse(new CIDRUtils("10.0.0.0/8").isInRange("::a00:1"));
+        Assertions.assertFalse(new CIDRUtils("0.0.0.0/0").isInRange("::1"));
+        Assertions.assertFalse(new CIDRUtils("::/0").isInRange("1.2.3.4"));
+        Assertions.assertFalse(new CIDRUtils("::1/128").isInRange("0.0.0.1"));
+    }
 }
