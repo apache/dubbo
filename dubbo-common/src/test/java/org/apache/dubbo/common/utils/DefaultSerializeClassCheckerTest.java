@@ -100,6 +100,20 @@ class DefaultSerializeClassCheckerTest {
     }
 
     @Test
+    void testScalaProcessIsBlocked() {
+        FrameworkModel.defaultModel()
+                .getBeanFactory()
+                .getBean(SerializeSecurityManager.class)
+                .setCheckStatus(SerializeCheckStatus.WARN);
+        DefaultSerializeClassChecker defaultSerializeClassChecker = DefaultSerializeClassChecker.getInstance();
+
+        Assertions.assertThrows(IllegalArgumentException.class, () -> {
+            defaultSerializeClassChecker.loadClass(
+                    Thread.currentThread().getContextClassLoader(), "scala.sys.process.ProcessBuilderImpl");
+        });
+    }
+
+    @Test
     void testAddAllow() throws ClassNotFoundException {
         SystemPropertyConfigUtils.setSystemProperty(
                 CommonConstants.DubboProperty.DUBBO_CLASS_DESERIALIZE_ALLOWED_LIST,

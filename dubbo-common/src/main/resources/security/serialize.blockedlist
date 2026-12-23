@@ -189,6 +189,7 @@ org.springframework.
 org.thymeleaf.
 org.yaml.snakeyaml.tokens.
 pstore.shaded.org.apache.commons.collections.
+scala.sys.process.
 sun.print.
 sun.rmi.
 weblogic.ejb20.internal.
