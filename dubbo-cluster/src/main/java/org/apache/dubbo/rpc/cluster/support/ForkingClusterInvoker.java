@@ -82,10 +82,13 @@ public class ForkingClusterInvoker<T> extends AbstractClusterInvoker<T> {
                 selected = new ArrayList<>(forks);
                 while (selected.size() < forks) {
                     Invoker<T> invoker = select(loadbalance, invocation, invokers, selected);
-                    if (!selected.contains(invoker)) {
-                        // Avoid add the same invoker several times.
-                        selected.add(invoker);
+                    if (selected.contains(invoker)) {
+                        invoker = selectRemaining(loadbalance, invocation, invokers, selected);
+                        if (invoker == null) {
+                            break;
+                        }
                     }
+                    selected.add(invoker);
                 }
             }
             RpcContext.getServiceContext().setInvokers((List) selected);
@@ -142,5 +145,22 @@ public class ForkingClusterInvoker<T> extends AbstractClusterInvoker<T> {
             // clear attachments which is binding to current thread.
             RpcContext.getClientAttachment().clearAttachments();
         }
+    }
+
+    // Reselection can return a previous provider when its sample misses every other available peer.
+    // Give the load balancer one pass over the remaining peers before reducing the fan-out.
+    private Invoker<T> selectRemaining(
+            LoadBalance loadbalance, Invocation invocation, List<Invoker<T>> invokers, List<Invoker<T>> selected) {
+        List<Invoker<T>> remaining = new ArrayList<>();
+        for (Invoker<T> candidate : invokers) {
+            if (!selected.contains(candidate) && (!availableCheck || candidate.isAvailable())) {
+                remaining.add(candidate);
+            }
+        }
+        if (remaining.isEmpty()) {
+            return null;
+        }
+        Invoker<T> invoker = select(loadbalance, invocation, remaining, selected);
+        return remaining.contains(invoker) ? invoker : null;
     }
 }
