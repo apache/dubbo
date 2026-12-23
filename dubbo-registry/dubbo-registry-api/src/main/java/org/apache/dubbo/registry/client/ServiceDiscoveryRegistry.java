@@ -496,34 +496,32 @@ public class ServiceDiscoveryRegistry extends FailbackRegistry {
                     return;
                 }
 
-                for (String newAppName : newApps) {
-                    if (!tempOldApps.contains(newAppName)) {
-                        serviceNameMapping.removeCachedMapping(ServiceNameMapping.buildMappingKey(url));
-                        serviceNameMapping.putCachedMapping(ServiceNameMapping.buildMappingKey(url), newApps);
-                        // old instance listener related to old app list that needs to be destroyed after subscribe
-                        // refresh.
-                        ServiceInstancesChangedListener oldListener = listener.getServiceListener();
-                        if (oldListener != null) {
-                            String appKey = toStringKeys(toTreeSet(tempOldApps));
-                            Lock appSubscriptionLock = getAppSubscription(appKey);
-                            try {
-                                appSubscriptionLock.lock();
-                                oldListener.removeListener(url.getServiceKey(), listener);
-                                if (!oldListener.hasListeners()) {
-                                    oldListener.destroy();
-                                    serviceListeners.remove(appKey);
-                                    removeAppSubscriptionLock(appKey);
-                                }
-                            } finally {
-                                appSubscriptionLock.unlock();
-                            }
+                // Any change to the application set needs a refresh, including a change that
+                // only removes applications. Otherwise the old instance listener stays in
+                // place and the consumer keeps routing to the removed application.
+                serviceNameMapping.removeCachedMapping(ServiceNameMapping.buildMappingKey(url));
+                serviceNameMapping.putCachedMapping(ServiceNameMapping.buildMappingKey(url), newApps);
+                // old instance listener related to old app list that needs to be destroyed after subscribe
+                // refresh.
+                ServiceInstancesChangedListener oldListener = listener.getServiceListener();
+                if (oldListener != null) {
+                    String appKey = toStringKeys(toTreeSet(tempOldApps));
+                    Lock appSubscriptionLock = getAppSubscription(appKey);
+                    try {
+                        appSubscriptionLock.lock();
+                        oldListener.removeListener(url.getServiceKey(), listener);
+                        if (!oldListener.hasListeners()) {
+                            oldListener.destroy();
+                            serviceListeners.remove(appKey);
+                            removeAppSubscriptionLock(appKey);
                         }
-
-                        subscribeURLs(url, listener, newApps);
-                        oldApps = newApps;
-                        return;
+                    } finally {
+                        appSubscriptionLock.unlock();
                     }
                 }
+
+                subscribeURLs(url, listener, newApps);
+                oldApps = newApps;
             } finally {
                 mappingLock.unlock();
             }
