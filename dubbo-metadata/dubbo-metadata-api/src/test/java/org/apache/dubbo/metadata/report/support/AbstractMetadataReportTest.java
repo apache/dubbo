@@ -30,7 +30,10 @@ import org.apache.dubbo.metadata.report.identifier.SubscriberMetadataIdentifier;
 import org.apache.dubbo.rpc.model.ApplicationModel;
 import org.apache.dubbo.rpc.model.FrameworkModel;
 
+import java.io.File;
+import java.nio.charset.StandardCharsets;
 import java.util.Calendar;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -79,6 +82,34 @@ class AbstractMetadataReportTest {
     public void reset() {
         // reset
         ApplicationModel.reset();
+    }
+
+    @Test
+    void testLongMetadataAddressLeavesRoomForLockFile() {
+        String host = "zookeeper-0.zookeepers.platform.svc.cluster.local:2181";
+        String address = String.join(",", Collections.nCopies(4, host));
+        URL url = URL.valueOf("zookeeper://" + address + "?application=store-demo");
+        // The cache name fits in 251 bytes, but appending .lock would require 256.
+        String name = cacheName(url);
+        assertTrue((name + ".lock").getBytes(StandardCharsets.UTF_8).length <= 255);
+        assertEquals(name, cacheName(url));
+        assertNotEquals(name, cacheName(url.setPort(2182)));
+
+        // With one fewer byte, even the lock file fits and the existing name must be preserved.
+        assertEquals(
+                "dubbo-metadata-store-app-" + address.replace(':', '-') + ".cache",
+                cacheName(url.addParameter("application", "store-app")));
+    }
+
+    @Test
+    void testShortMetadataCacheNameIsUnchanged() {
+        assertEquals(
+                "dubbo-metadata-store-demo-localhost-2181.cache",
+                cacheName(URL.valueOf("zookeeper://localhost:2181?application=store-demo")));
+    }
+
+    private String cacheName(URL url) {
+        return new File(AbstractMetadataReport.defaultCacheFilename(url)).getName();
     }
 
     @Test

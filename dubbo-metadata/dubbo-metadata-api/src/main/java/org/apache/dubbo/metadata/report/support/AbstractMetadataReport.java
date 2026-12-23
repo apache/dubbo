@@ -43,6 +43,7 @@ import java.io.InputStream;
 import java.io.RandomAccessFile;
 import java.nio.channels.FileChannel;
 import java.nio.channels.FileLock;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Calendar;
 import java.util.Iterator;
@@ -50,6 +51,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Properties;
 import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -87,6 +89,7 @@ public abstract class AbstractMetadataReport implements MetadataReport {
 
     protected static final int ONE_DAY_IN_MILLISECONDS = 60 * 24 * 60 * 1000;
     private static final int FOUR_HOURS_IN_MILLISECONDS = 60 * 4 * 60 * 1000;
+    private static final String LOCK_SUFFIX = ".lock";
     // Log output
     protected final ErrorTypeAwareLogger logger = LoggerFactory.getErrorTypeAwareLogger(getClass());
 
@@ -116,12 +119,7 @@ public abstract class AbstractMetadataReport implements MetadataReport {
         applicationModel = reportServerURL.getOrDefaultApplicationModel();
 
         boolean localCacheEnabled = reportServerURL.getParameter(REGISTRY_LOCAL_FILE_CACHE_ENABLED, true);
-        // Start file save timer
-        String defaultFilename = SystemPropertyConfigUtils.getSystemProperty(USER_HOME) + DUBBO_METADATA
-                + reportServerURL.getApplication()
-                + "-" + replace(reportServerURL.getAddress(), ":", "-")
-                + CACHE;
-        String filename = reportServerURL.getParameter(FILE_KEY, defaultFilename);
+        String filename = reportServerURL.getParameter(FILE_KEY, defaultCacheFilename(reportServerURL));
         File file = null;
         if (localCacheEnabled && ConfigUtils.isNotEmpty(filename)) {
             file = new File(filename);
@@ -156,6 +154,18 @@ public abstract class AbstractMetadataReport implements MetadataReport {
         this.reportDefinition = reportServerURL.getParameter(REPORT_DEFINITION_KEY, true);
     }
 
+    static String defaultCacheFilename(URL url) {
+        String prefix = SystemPropertyConfigUtils.getSystemProperty(USER_HOME) + DUBBO_METADATA;
+        String key = url.getApplication() + "-" + replace(url.getAddress(), ":", "-");
+        String filename = prefix + key + CACHE;
+        // Long ZooKeeper address lists can exceed the 255-byte component limit when the lock suffix is added.
+        String lockName = new File(filename).getName() + LOCK_SUFFIX;
+        if (lockName.getBytes(StandardCharsets.UTF_8).length > 255) {
+            return prefix + UUID.nameUUIDFromBytes(key.getBytes(StandardCharsets.UTF_8)) + CACHE;
+        }
+        return filename;
+    }
+
     public URL getUrl() {
         return reportURL;
     }
@@ -176,7 +186,7 @@ public abstract class AbstractMetadataReport implements MetadataReport {
         }
         // Save
         try {
-            File lockfile = new File(file.getAbsolutePath() + ".lock");
+            File lockfile = new File(file.getAbsolutePath() + LOCK_SUFFIX);
             if (!lockfile.exists()) {
                 lockfile.createNewFile();
             }
