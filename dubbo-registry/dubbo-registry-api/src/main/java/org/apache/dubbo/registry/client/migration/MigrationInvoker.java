@@ -156,13 +156,20 @@ public class MigrationInvoker<T> implements MigrationClusterInvoker<T> {
 
     private void doReSubscribe(ClusterInvoker<T> invoker, URL newSubscribeUrl) {
         DynamicDirectory<T> directory = (DynamicDirectory<T>) invoker.getDirectory();
-        URL oldSubscribeUrl = directory.getRegisteredConsumerUrl();
         Registry registry = directory.getRegistry();
-        registry.unregister(directory.getRegisteredConsumerUrl());
-        directory.unSubscribe(RegistryProtocol.toSubscribeUrl(oldSubscribeUrl));
         if (directory.isShouldRegister()) {
-            registry.register(directory.getRegisteredConsumerUrl());
+            URL oldRegisteredConsumerUrl = directory.getRegisteredConsumerUrl();
+            if (oldRegisteredConsumerUrl != null) {
+                registry.unregister(oldRegisteredConsumerUrl);
+            }
+        }
+        URL oldSubscribeUrl = directory.getSubscribeUrl();
+        if (oldSubscribeUrl != null) {
+            directory.unSubscribe(oldSubscribeUrl);
+        }
+        if (directory.isShouldRegister()) {
             directory.setRegisteredConsumerUrl(newSubscribeUrl);
+            registry.register(directory.getRegisteredConsumerUrl());
         }
         directory.buildRouterChain(newSubscribeUrl);
         directory.subscribe(RegistryProtocol.toSubscribeUrl(newSubscribeUrl));

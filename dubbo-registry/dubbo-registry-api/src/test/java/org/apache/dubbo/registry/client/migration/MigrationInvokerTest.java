@@ -19,6 +19,7 @@ package org.apache.dubbo.registry.client.migration;
 import org.apache.dubbo.common.URL;
 import org.apache.dubbo.common.status.reporter.FrameworkStatusReportService;
 import org.apache.dubbo.config.ApplicationConfig;
+import org.apache.dubbo.registry.Registry;
 import org.apache.dubbo.registry.client.migration.model.MigrationRule;
 import org.apache.dubbo.registry.client.migration.model.MigrationStep;
 import org.apache.dubbo.registry.integration.DemoService;
@@ -37,6 +38,7 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
+import org.mockito.InOrder;
 import org.mockito.Mockito;
 
 class MigrationInvokerTest {
@@ -301,5 +303,92 @@ class MigrationInvokerTest {
 
         // 独立线程invoker状态切换
 
+    }
+
+    @SuppressWarnings("all")
+    @Test
+    void testReReferRegistersNewConsumerUrl() {
+        URL oldRegisteredUrl = URL.valueOf(
+                "consumer://127.0.0.1/org.apache.dubbo.registry.integration.DemoService?application=old&category=consumers&check=false");
+        URL oldSubscribeUrl = URL.valueOf(
+                "consumer://127.0.0.1/org.apache.dubbo.registry.integration.DemoService?application=old&category=all");
+        URL newSubscribeUrl =
+                URL.valueOf("consumer://127.0.0.1/org.apache.dubbo.registry.integration.DemoService?application=new");
+        URL newRegisteredUrl = newSubscribeUrl.addParameters("category", "consumers", "check", "false");
+
+        Registry registry = Mockito.mock(Registry.class);
+        DynamicDirectory directory = Mockito.mock(DynamicDirectory.class);
+        Mockito.when(directory.getRegistry()).thenReturn(registry);
+        Mockito.when(directory.isShouldRegister()).thenReturn(true);
+        Mockito.when(directory.getSubscribeUrl()).thenReturn(oldSubscribeUrl);
+        Mockito.when(directory.getRegisteredConsumerUrl()).thenReturn(oldRegisteredUrl, newRegisteredUrl);
+
+        ClusterInvoker invoker = Mockito.mock(ClusterInvoker.class);
+        Mockito.when(invoker.getDirectory()).thenReturn(directory);
+        Mockito.when(invoker.isDestroyed()).thenReturn(false);
+
+        URL consumerUrl =
+                URL.valueOf("consumer://127.0.0.1/org.apache.dubbo.registry.integration.DemoService?application=old");
+        MigrationInvoker<?> migrationInvoker = new MigrationInvoker<>(
+                invoker,
+                null,
+                Mockito.mock(RegistryProtocol.class),
+                null,
+                registry,
+                DemoService.class,
+                consumerUrl,
+                consumerUrl);
+
+        migrationInvoker.reRefer(newSubscribeUrl);
+
+        InOrder inOrder = Mockito.inOrder(registry, directory);
+        inOrder.verify(registry).unregister(oldRegisteredUrl);
+        inOrder.verify(directory).unSubscribe(oldSubscribeUrl);
+        inOrder.verify(directory).setRegisteredConsumerUrl(newSubscribeUrl);
+        inOrder.verify(registry).register(newRegisteredUrl);
+        inOrder.verify(directory).buildRouterChain(newSubscribeUrl);
+        inOrder.verify(directory).subscribe(RegistryProtocol.toSubscribeUrl(newSubscribeUrl));
+        Mockito.verify(registry, Mockito.never()).register(oldRegisteredUrl);
+    }
+
+    @SuppressWarnings("all")
+    @Test
+    void testReReferWithoutRegisteringConsumer() {
+        URL oldSubscribeUrl = URL.valueOf(
+                "consumer://127.0.0.1/org.apache.dubbo.registry.integration.DemoService?application=old&category=all");
+        URL newSubscribeUrl = URL.valueOf(
+                "consumer://127.0.0.1/org.apache.dubbo.registry.integration.DemoService?application=new&register=false");
+
+        Registry registry = Mockito.mock(Registry.class);
+        DynamicDirectory directory = Mockito.mock(DynamicDirectory.class);
+        Mockito.when(directory.getRegistry()).thenReturn(registry);
+        Mockito.when(directory.isShouldRegister()).thenReturn(false);
+        Mockito.when(directory.getSubscribeUrl()).thenReturn(oldSubscribeUrl);
+        Mockito.when(directory.getRegisteredConsumerUrl()).thenReturn(null);
+
+        ClusterInvoker invoker = Mockito.mock(ClusterInvoker.class);
+        Mockito.when(invoker.getDirectory()).thenReturn(directory);
+        Mockito.when(invoker.isDestroyed()).thenReturn(false);
+
+        URL consumerUrl = URL.valueOf(
+                "consumer://127.0.0.1/org.apache.dubbo.registry.integration.DemoService?application=old&register=false");
+        MigrationInvoker<?> migrationInvoker = new MigrationInvoker<>(
+                invoker,
+                null,
+                Mockito.mock(RegistryProtocol.class),
+                null,
+                registry,
+                DemoService.class,
+                consumerUrl,
+                consumerUrl);
+
+        migrationInvoker.reRefer(newSubscribeUrl);
+
+        Mockito.verify(directory).unSubscribe(oldSubscribeUrl);
+        Mockito.verify(directory).buildRouterChain(newSubscribeUrl);
+        Mockito.verify(directory).subscribe(RegistryProtocol.toSubscribeUrl(newSubscribeUrl));
+        Mockito.verify(registry, Mockito.never()).unregister(Mockito.any());
+        Mockito.verify(registry, Mockito.never()).register(Mockito.any());
+        Mockito.verify(directory, Mockito.never()).setRegisteredConsumerUrl(Mockito.any());
     }
 }
