@@ -111,6 +111,23 @@ class ResultMergerTest {
         Assertions.assertEquals(0, Array.getLength(result));
     }
 
+    @Test
+    void testArrayMergerKeepsComponentTypeWhenAllArraysEmpty() {
+        // Every provider returned an empty String[]: the merged result must
+        // still be a String[] so the consumer can cast it to the declared
+        // return type instead of hitting a ClassCastException on Object[].
+        Object result = ArrayMerger.INSTANCE.merge(new String[0], new String[0]);
+        Assertions.assertEquals(String[].class, result.getClass());
+        Assertions.assertEquals(0, Array.getLength(result));
+
+        result = ArrayMerger.INSTANCE.merge(null, new Integer[0], null);
+        Assertions.assertEquals(Integer[].class, result.getClass());
+        Assertions.assertEquals(0, Array.getLength(result));
+
+        result = mergerFactory.getMerger(String[].class).merge(new String[0]);
+        Assertions.assertEquals(String[].class, result.getClass());
+    }
+
     /**
      * BooleanArrayMerger test
      */
