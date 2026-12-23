@@ -26,6 +26,8 @@ import org.apache.dubbo.registry.client.ServiceDiscovery;
 import org.apache.dubbo.registry.client.ServiceInstance;
 import org.apache.dubbo.registry.client.event.ServiceInstancesChangedEvent;
 import org.apache.dubbo.registry.client.event.listener.ServiceInstancesChangedListener;
+import org.apache.dubbo.registry.client.metadata.ServiceInstanceMetadataUtils;
+import org.apache.dubbo.rpc.RpcException;
 import org.apache.dubbo.rpc.model.ApplicationModel;
 import org.apache.dubbo.rpc.model.ScopeModelUtil;
 
@@ -61,13 +63,16 @@ import org.mockito.internal.util.collections.Sets;
 import static com.alibaba.nacos.api.common.Constants.DEFAULT_GROUP;
 import static org.apache.dubbo.registry.client.metadata.ServiceInstanceMetadataUtils.EXPORTED_SERVICES_REVISION_PROPERTY_NAME;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -353,5 +358,56 @@ class NacosServiceDiscoveryTest {
 
         assertNotNull(trace.get());
         assertNull(RegistryPushTrace.current());
+    }
+
+    @Test
+    void testDoUpdateFailurePreservesOldServiceInstanceForRetry() throws Exception {
+        ApplicationModel am = ApplicationModel.defaultModel();
+        NacosServiceDiscovery fixedSd = new NacosServiceDiscovery(am, registryUrl) {
+            @Override
+            protected ServiceInstance createServiceInstance(MetadataInfo metadataInfo) {
+                DefaultServiceInstance instance = new DefaultServiceInstance(serviceName, LOCALHOST, 20880, am);
+                instance.setServiceMetadata(metadataInfo);
+                ServiceInstanceMetadataUtils.setMetadataStorageType(instance, metadataType);
+                return instance;
+            }
+        };
+        Field namingServiceField = NacosServiceDiscovery.class.getDeclaredField("namingService");
+        namingServiceField.setAccessible(true);
+        namingServiceField.set(fixedSd, namingServiceWrapper);
+
+        try {
+            fixedSd.register(URL.valueOf("dubbo://127.0.0.1:20880/com.example.Echo1?interface=com.example.Echo1")
+                    .setScopeModel(am.getDefaultModule()));
+            fixedSd.register();
+            String rev1 = fixedSd.getLocalInstance().getMetadata(EXPORTED_SERVICES_REVISION_PROPERTY_NAME);
+
+            fixedSd.register(URL.valueOf("dubbo://127.0.0.1:20880/com.example.Echo2?interface=com.example.Echo2")
+                    .setScopeModel(am.getDefaultModule()));
+            String rev2 = fixedSd.getLocalMetadata().calRevision();
+            assertNotEquals(rev1, rev2);
+
+            doThrow(new NacosException(-401, "transient failure"))
+                    .doNothing()
+                    .when(namingServiceWrapper)
+                    .updateInstance(eq(SERVICE_NAME), eq(group), any(Instance.class), any(Instance.class));
+
+            assertThrows(RpcException.class, fixedSd::update);
+            assertEquals(rev1, fixedSd.getLocalInstance().getMetadata(EXPORTED_SERVICES_REVISION_PROPERTY_NAME));
+
+            fixedSd.update();
+            assertEquals(rev2, fixedSd.getLocalInstance().getMetadata(EXPORTED_SERVICES_REVISION_PROPERTY_NAME));
+
+            ArgumentCaptor<Instance> oldCaptor = ArgumentCaptor.forClass(Instance.class);
+            ArgumentCaptor<Instance> newCaptor = ArgumentCaptor.forClass(Instance.class);
+            verify(namingServiceWrapper, times(2))
+                    .updateInstance(eq(SERVICE_NAME), eq(group), oldCaptor.capture(), newCaptor.capture());
+            assertEquals(
+                    rev1, oldCaptor.getAllValues().get(1).getMetadata().get(EXPORTED_SERVICES_REVISION_PROPERTY_NAME));
+            assertEquals(
+                    rev2, newCaptor.getAllValues().get(1).getMetadata().get(EXPORTED_SERVICES_REVISION_PROPERTY_NAME));
+        } finally {
+            fixedSd.destroy();
+        }
     }
 }
