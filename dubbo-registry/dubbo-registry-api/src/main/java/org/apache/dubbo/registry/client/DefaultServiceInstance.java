@@ -305,34 +305,26 @@ public class DefaultServiceInstance implements ServiceInstance {
             return false;
         }
         DefaultServiceInstance that = (DefaultServiceInstance) o;
-        boolean equals = Objects.equals(getServiceName(), that.getServiceName())
+        return Objects.equals(getServiceName(), that.getServiceName())
                 && Objects.equals(getHost(), that.getHost())
-                && Objects.equals(getPort(), that.getPort());
-        for (Map.Entry<String, String> entry : this.getMetadata().entrySet()) {
-            if (entry.getKey().equals(EXPORTED_SERVICES_REVISION_PROPERTY_NAME)) {
-                continue;
-            }
-            if (entry.getValue() == null) {
-                equals = equals && (entry.getValue() == that.getMetadata().get(entry.getKey()));
-            } else {
-                equals = equals && entry.getValue().equals(that.getMetadata().get(entry.getKey()));
-            }
-        }
-
-        return equals;
+                && Objects.equals(getPort(), that.getPort())
+                && comparableMetadata().equals(that.comparableMetadata());
     }
 
     @Override
     public int hashCode() {
-        int result = Objects.hash(getServiceName(), getHost(), getPort());
-        for (Map.Entry<String, String> entry : this.getMetadata().entrySet()) {
-            if (entry.getKey().equals(EXPORTED_SERVICES_REVISION_PROPERTY_NAME)) {
-                continue;
-            }
-            result = 31 * result
-                    + (entry.getValue() == null ? 0 : entry.getValue().hashCode());
-        }
-        return result;
+        return Objects.hash(getServiceName(), getHost(), getPort(), comparableMetadata());
+    }
+
+    /**
+     * Metadata that takes part in instance identity. The exported-services revision
+     * changes on every re-export of the same instance, so it is left out; every other
+     * entry, key and value alike, must match for two instances to be the same instance.
+     */
+    private Map<String, String> comparableMetadata() {
+        Map<String, String> comparable = new HashMap<>(getMetadata());
+        comparable.remove(EXPORTED_SERVICES_REVISION_PROPERTY_NAME);
+        return comparable;
     }
 
     @Override

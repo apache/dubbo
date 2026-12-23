@@ -19,6 +19,7 @@ package org.apache.dubbo.registry.client;
 import org.apache.dubbo.rpc.model.ApplicationModel;
 
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Map;
 
 import org.junit.jupiter.api.BeforeEach;
@@ -31,6 +32,7 @@ import static org.apache.dubbo.registry.client.metadata.ServiceInstanceMetadataU
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
  * {@link DefaultServiceInstance} Test
@@ -101,5 +103,55 @@ class DefaultServiceInstanceTest {
         instance2.getMetadata().put(EXPORTED_SERVICES_REVISION_PROPERTY_NAME, "222");
         // assert instances with different revision and extend params are equal
         assertEquals(instance, instance2);
+    }
+
+    @Test
+    void testEqualsIsSymmetricWhenMetadataIsSubset() {
+        DefaultServiceInstance fewer =
+                new DefaultServiceInstance("A", "127.0.0.1", 20880, ApplicationModel.defaultModel());
+        fewer.getMetadata().put("site", "dubbo");
+        DefaultServiceInstance more =
+                new DefaultServiceInstance("A", "127.0.0.1", 20880, ApplicationModel.defaultModel());
+        more.getMetadata().put("site", "dubbo");
+        more.getMetadata().put("zone", "z1");
+        // an instance carrying extra metadata is a different instance, both ways round
+        assertFalse(fewer.equals(more));
+        assertFalse(more.equals(fewer));
+    }
+
+    @Test
+    void testEqualInstancesHaveSameHashCodeAndDedupInHashSet() {
+        DefaultServiceInstance one =
+                new DefaultServiceInstance("A", "127.0.0.1", 20880, ApplicationModel.defaultModel());
+        one.getMetadata().put("site", "dubbo");
+        one.getMetadata().put(EXPORTED_SERVICES_REVISION_PROPERTY_NAME, "111");
+        DefaultServiceInstance two =
+                new DefaultServiceInstance("A", "127.0.0.1", 20880, ApplicationModel.defaultModel());
+        two.getMetadata().put("site", "dubbo");
+        two.getMetadata().put(EXPORTED_SERVICES_REVISION_PROPERTY_NAME, "222");
+        assertEquals(one, two);
+        assertEquals(one.hashCode(), two.hashCode());
+        HashSet<DefaultServiceInstance> set = new HashSet<>();
+        set.add(one);
+        assertTrue(set.contains(two));
+        set.add(two);
+        assertEquals(1, set.size());
+    }
+
+    @Test
+    void testEqualsDistinguishesMetadataKeysAndNullValues() {
+        DefaultServiceInstance one =
+                new DefaultServiceInstance("A", "127.0.0.1", 20880, ApplicationModel.defaultModel());
+        one.getMetadata().put("site", null);
+        DefaultServiceInstance two =
+                new DefaultServiceInstance("A", "127.0.0.1", 20880, ApplicationModel.defaultModel());
+        two.getMetadata().put("zone", null);
+        assertFalse(one.equals(two));
+        assertFalse(two.equals(one));
+        DefaultServiceInstance three =
+                new DefaultServiceInstance("A", "127.0.0.1", 20880, ApplicationModel.defaultModel());
+        three.getMetadata().put("site", null);
+        assertEquals(one, three);
+        assertEquals(one.hashCode(), three.hashCode());
     }
 }
