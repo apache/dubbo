@@ -30,6 +30,7 @@ import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.text.SimpleDateFormat;
 import java.util.Date;
+import java.util.Locale;
 
 @Activate
 @Help(parameter = "level", summary = "Change log level or show log ", detail = "Change log level or show log")
@@ -47,7 +48,7 @@ public class LogTelnetHandler implements TelnetHandler {
         } else {
             String[] str = message.split(" ");
             if (!StringUtils.isNumber(str[0])) {
-                LoggerFactory.setLevel(Level.valueOf(message.toUpperCase()));
+                LoggerFactory.setLevel(Level.valueOf(message.toUpperCase(Locale.ROOT)));
             } else {
                 int showLogLength = Integer.parseInt(str[0]);
 
