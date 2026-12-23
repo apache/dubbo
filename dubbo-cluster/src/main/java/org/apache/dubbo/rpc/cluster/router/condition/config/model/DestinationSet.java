@@ -48,7 +48,7 @@ public class DestinationSet<T> {
         long sum = random.nextLong(weightSum);
         for (Destination destination : destinations) {
             sum -= destination.getWeight();
-            if (sum <= 0) {
+            if (sum < 0) {
                 return destination.getInvokers();
             }
         }

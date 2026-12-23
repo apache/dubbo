@@ -216,14 +216,16 @@ public abstract class MeshRuleRouter<T> extends AbstractStateRouter<T> implement
             BitList<Invoker<T>> availableInvokers)
             throws RpcException {
         // randomly select one DubboRouteDestination from list by weight
+        // split evenly if no weight is set, otherwise a destination without weight gets no traffic
+        int minWeight = routeDestination.stream().anyMatch(destination -> destination.getWeight() > 0) ? 0 : 1;
         int totalWeight = 0;
         for (DubboRouteDestination dubboRouteDestination : routeDestination) {
-            totalWeight += Math.max(dubboRouteDestination.getWeight(), 1);
+            totalWeight += Math.max(dubboRouteDestination.getWeight(), minWeight);
         }
         int target = ThreadLocalRandom.current().nextInt(totalWeight);
         for (DubboRouteDestination destination : routeDestination) {
-            target -= Math.max(destination.getWeight(), 1);
-            if (target <= 0) {
+            target -= Math.max(destination.getWeight(), minWeight);
+            if (target < 0) {
                 // match weight
                 String result =
                         computeDestination(meshRuleCache, appName, destination.getDestination(), availableInvokers);
