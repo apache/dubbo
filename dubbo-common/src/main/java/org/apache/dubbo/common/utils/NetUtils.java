@@ -782,7 +782,11 @@ public final class NetUtils {
         }
 
         InetAddress inetAddress = InetAddress.getByName(host);
-        boolean isIpv4 = isValidV4Address(inetAddress);
+        // Address-family check only: isValidV4Address() additionally rejects loopback,
+        // link-local and any-host addresses (it is meant for picking a usable local
+        // address), so using it here misclassifies hosts such as 127.0.0.1 or
+        // 169.254.x.x as IPv6 and every IPv4 pattern then fails to match (or throws).
+        boolean isIpv4 = inetAddress instanceof Inet4Address;
         String[] hostAndPort = getPatternHostAndPort(pattern, isIpv4);
         if (hostAndPort[1] != null && !hostAndPort[1].equals(String.valueOf(port))) {
             return false;
