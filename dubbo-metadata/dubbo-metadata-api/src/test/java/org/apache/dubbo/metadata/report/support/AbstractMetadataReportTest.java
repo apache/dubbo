@@ -34,15 +34,21 @@ import java.util.Calendar;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -148,6 +154,59 @@ class AbstractMetadataReportTest {
         assertTrue(singleMetadataReport.file.exists());
         assertTrue(singleMetadataReport.properties.containsKey(
                 providerMetadataIdentifier.getUniqueKey(KeyTypeEnum.UNIQUE_KEY)));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {CONSUMER_SIDE, PROVIDER_SIDE})
+    void testFailureAfterDestroy(String side) throws Exception {
+        CompletableFuture<Thread> started = new CompletableFuture<>();
+        CountDownLatch release = new CountDownLatch(1);
+        AtomicReference<Throwable> uncaught = new AtomicReference<>();
+        URL url = URL.valueOf("zookeeper://localhost:4444?sync-report=false&cycle-report=false");
+        NewMetadataReport report = new NewMetadataReport(url, applicationModel) {
+            @Override
+            protected void doStoreConsumerMetadata(MetadataIdentifier identifier, String data) {
+                failAfterDestroy();
+            }
+
+            @Override
+            protected void doStoreProviderMetadata(MetadataIdentifier identifier, String data) {
+                failAfterDestroy();
+            }
+
+            private void failAfterDestroy() {
+                started.complete(Thread.currentThread());
+                try {
+                    assertTrue(release.await(10, TimeUnit.SECONDS));
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new AssertionError(e);
+                }
+                throw new IllegalStateException("Simulated metadata store failure");
+            }
+        };
+        AbstractMetadataReport.MetadataReportRetry retry = report.getMetadataReportRetry();
+        try {
+            MetadataIdentifier id = new MetadataIdentifier("service", "1", "group", side, "app");
+            if (PROVIDER_SIDE.equals(side)) {
+                report.storeProviderMetadata(id, new FullServiceDefinition());
+            } else {
+                report.storeConsumerMetadata(id, new HashMap<>());
+            }
+            Thread worker = started.get(5, TimeUnit.SECONDS);
+            worker.setUncaughtExceptionHandler((thread, error) -> uncaught.set(error));
+            report.destroy();
+            release.countDown();
+            worker.join(TimeUnit.SECONDS.toMillis(5));
+            assertFalse(worker.isAlive());
+            Assertions.assertNull(uncaught.get());
+            assertTrue(report.failedReports.containsKey(id));
+            Assertions.assertNull(retry.retryScheduledFuture);
+            assertTrue(retry.getRetryExecutor().isTerminated());
+        } finally {
+            release.countDown();
+            report.destroy();
+        }
     }
 
     @Test
