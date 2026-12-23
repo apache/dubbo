@@ -281,11 +281,13 @@ public final class RequestMapping implements Condition<RequestMapping, HttpReque
                 return result;
             }
         }
-        if (producesCondition != null) {
-            result = producesCondition.compareTo(other.producesCondition, request);
-            if (result != 0) {
-                return result;
-            }
+        // A mapping without produces can produce any media type, so it still has to be compared
+        ProducesCondition produces = producesCondition == null ? ProducesCondition.EMPTY : producesCondition;
+        ProducesCondition otherProduces =
+                other.producesCondition == null ? ProducesCondition.EMPTY : other.producesCondition;
+        result = produces.compareTo(otherProduces, request);
+        if (result != 0) {
+            return result;
         }
         if (methodsCondition != null) {
             result = methodsCondition.compareTo(other.methodsCondition, request);
