@@ -42,7 +42,6 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
-import java.util.concurrent.ConcurrentHashMap;
 
 import static java.util.Optional.ofNullable;
 import static org.apache.dubbo.config.AbstractConfig.getTagName;
@@ -59,7 +58,18 @@ public class ConfigManager extends AbstractConfigManager implements ApplicationE
     public static final String BEAN_NAME = "dubboConfigManager";
     public static final String DUBBO_CONFIG_MODE = ConfigKeys.DUBBO_CONFIG_MODE;
 
-    private final ConcurrentHashMap<String, Object> protocolLocks = new ConcurrentHashMap<>();
+    private static final int PROTOCOL_LOCK_STRIPES = 64;
+    private final Object[] protocolLocks = new Object[PROTOCOL_LOCK_STRIPES];
+
+    {
+        for (int i = 0; i < protocolLocks.length; i++) {
+            protocolLocks[i] = new Object();
+        }
+    }
+
+    private Object getProtocolLock(String idOrName) {
+        return protocolLocks[Math.floorMod(idOrName.hashCode(), protocolLocks.length)];
+    }
 
     public ConfigManager(ApplicationModel applicationModel) {
         super(
@@ -216,7 +226,7 @@ public class ConfigManager extends AbstractConfigManager implements ApplicationE
             return protocol.get();
         }
 
-        synchronized (protocolLocks.computeIfAbsent(idOrName, key -> new Object())) {
+        synchronized (getProtocolLock(idOrName)) {
             // Recheck both names under the per-protocol lock; another thread may have
             // registered an explicit or default protocol while this thread was waiting.
             protocol = getProtocol(idOrName);
