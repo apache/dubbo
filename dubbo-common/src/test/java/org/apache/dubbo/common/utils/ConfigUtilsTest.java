@@ -22,6 +22,11 @@ import org.apache.dubbo.common.constants.CommonConstants;
 import org.apache.dubbo.common.threadpool.ThreadPool;
 import org.apache.dubbo.rpc.model.ApplicationModel;
 
+import java.net.URL;
+import java.net.URLClassLoader;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
@@ -231,6 +236,23 @@ class ConfigUtilsTest {
         expected.put("c", "56");
 
         assertEquals(expected, p);
+    }
+
+    @Test
+    void testLoadPropertiesFromSuppliedClassLoaderOnly() throws Exception {
+        Path dir = Files.createTempDirectory("config-utils-test");
+        Path file = dir.resolve("supplied-classloader.properties");
+        Files.write(file, "from=supplied-classloader\n".getBytes(StandardCharsets.UTF_8));
+        // parent is the bootstrap class loader, so this file is only visible
+        // through the supplied class loader, not the default one
+        try (URLClassLoader classLoader = new URLClassLoader(new URL[] {dir.toUri().toURL()}, null)) {
+            Properties p = ConfigUtils.loadProperties(
+                    Collections.singleton(classLoader), "supplied-classloader.properties", false);
+            assertEquals("supplied-classloader", p.getProperty("from"));
+        } finally {
+            Files.deleteIfExists(file);
+            Files.deleteIfExists(dir);
+        }
     }
 
     @Test

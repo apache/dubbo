@@ -232,11 +232,15 @@ public class ConfigUtils {
             List<ClassLoader> classLoadersToLoad = new LinkedList<>();
             classLoadersToLoad.add(ClassUtils.getClassLoader());
             classLoadersToLoad.addAll(classLoaders);
-            set = ClassLoaderResourceLoader.loadResources(fileName, classLoadersToLoad).values().stream()
-                    .reduce(new LinkedHashSet<>(), (a, i) -> {
-                        a.addAll(i);
-                        return a;
-                    });
+            Map<ClassLoader, Set<java.net.URL>> resources =
+                    ClassLoaderResourceLoader.loadResources(fileName, classLoadersToLoad);
+            set = new LinkedHashSet<>();
+            for (ClassLoader classLoader : classLoadersToLoad) {
+                Set<java.net.URL> urls = resources.get(classLoader);
+                if (urls != null) {
+                    set.addAll(urls);
+                }
+            }
         } catch (Throwable t) {
             logger.warn(COMMON_IO_EXCEPTION, "", "", "Fail to load " + fileName + " file: " + t.getMessage(), t);
         }
@@ -256,16 +260,17 @@ public class ConfigUtils {
                 logger.warn(COMMON_IO_EXCEPTION, "", "", errMsg);
             }
 
-            // fall back to use method getResourceAsStream
-            try {
-                properties.load(ClassUtils.getClassLoader().getResourceAsStream(fileName));
+            // load the file found above; reloading through the default class
+            // loader would miss files only visible to a supplied class loader
+            java.net.URL url = set.iterator().next();
+            try (InputStream input = url.openStream()) {
+                properties.load(input);
             } catch (Throwable e) {
                 logger.warn(
                         COMMON_IO_EXCEPTION,
                         "",
                         "",
-                        "Failed to load " + fileName + " file from " + fileName + "(ignore this file): "
-                                + e.getMessage(),
+                        "Failed to load " + fileName + " file from " + url + "(ignore this file): " + e.getMessage(),
                         e);
             }
             return properties;
