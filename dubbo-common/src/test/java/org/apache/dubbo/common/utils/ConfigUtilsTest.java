@@ -245,8 +245,8 @@ class ConfigUtilsTest {
         Files.write(file, "from=supplied-classloader\n".getBytes(StandardCharsets.UTF_8));
         // parent is the bootstrap class loader, so this file is only visible
         // through the supplied class loader, not the default one
-        try (URLClassLoader classLoader = 
-                 new URLClassLoader(new URL[] {dir.toUri().toURL()}, null)) {
+        try (URLClassLoader classLoader =
+                new URLClassLoader(new URL[] {dir.toUri().toURL()}, null)) {
             Properties p = ConfigUtils.loadProperties(
                     Collections.singleton(classLoader), "supplied-classloader.properties", false);
             assertEquals("supplied-classloader", p.getProperty("from"));
