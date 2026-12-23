@@ -18,6 +18,7 @@ package org.apache.dubbo.config.context;
 
 import org.apache.dubbo.common.serialization.PreferSerializationProvider;
 import org.apache.dubbo.common.utils.CollectionUtils;
+import org.apache.dubbo.config.AbstractConfig;
 import org.apache.dubbo.config.ApplicationConfig;
 import org.apache.dubbo.config.ConfigCenterConfig;
 import org.apache.dubbo.config.ConsumerConfig;
@@ -31,6 +32,7 @@ import org.apache.dubbo.rpc.model.ApplicationModel;
 import org.apache.dubbo.rpc.model.FrameworkModel;
 
 import java.util.Collection;
+import java.util.HashMap;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
@@ -292,6 +294,61 @@ class ConfigManagerTest {
         ProtocolConfig protocolConfig = new ProtocolConfig();
         protocolConfig.setDefault(false);
         assertFalse(ConfigManager.isDefaultConfig(protocolConfig));
+    }
+
+    // https://github.com/apache/dubbo/issues/12961
+    @Test
+    void testDefaultFromProps() {
+        try {
+            System.setProperty("dubbo.protocols.rest.default", "false");
+            System.setProperty("dubbo.protocols.tri.port", "50051");
+            ProtocolConfig rest = new ProtocolConfig("rest");
+            ProtocolConfig tri = new ProtocolConfig("tri");
+            configManager.addProtocols(asList(rest, tri));
+            rest.refresh();
+            tri.refresh();
+            assertEquals(Boolean.FALSE, rest.isDefault());
+            assertNull(tri.isDefault());
+            assertEquals(asList(tri), configManager.getDefaultProtocols());
+
+            System.setProperty("dubbo.protocols.rest.default", "true");
+            rest.refresh();
+            assertEquals(Boolean.TRUE, rest.isDefault());
+            assertEquals(asList(rest), configManager.getDefaultProtocols());
+
+            // 'default' takes no part in URL parameters, equals and hashCode
+            Map<String, String> parameters = new HashMap<>();
+            AbstractConfig.appendParameters(parameters, rest);
+            assertFalse(parameters.containsKey(DEFAULT_KEY));
+            ProtocolConfig other = new ProtocolConfig("rest");
+            other.refresh();
+            other.setDefault(false);
+            assertEquals(other, rest);
+            assertEquals(other.hashCode(), rest.hashCode());
+        } finally {
+            System.clearProperty("dubbo.protocols.rest.default");
+            System.clearProperty("dubbo.protocols.tri.port");
+        }
+    }
+
+    @Test
+    void testDefaultFromPropsWithConfigMode() {
+        try {
+            System.setProperty("dubbo.protocols.rest.default", "false");
+            for (ConfigMode configMode : ConfigMode.values()) {
+                configManager.configMode = configMode;
+                ProtocolConfig unset = new ProtocolConfig("rest");
+                unset.refresh();
+                assertEquals(Boolean.FALSE, unset.isDefault(), configMode.name());
+
+                ProtocolConfig explicit = new ProtocolConfig("rest");
+                explicit.setDefault(true);
+                explicit.refresh();
+                assertEquals(configMode == ConfigMode.OVERRIDE_IF_ABSENT, explicit.isDefault(), configMode.name());
+            }
+        } finally {
+            System.clearProperty("dubbo.protocols.rest.default");
+        }
     }
 
     @Test

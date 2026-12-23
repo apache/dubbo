@@ -67,6 +67,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 
+import static org.apache.dubbo.common.constants.CommonConstants.DEFAULT_KEY;
 import static org.apache.dubbo.common.constants.LoggerCodeConstants.COMMON_FAILED_OVERRIDE_FIELD;
 import static org.apache.dubbo.common.constants.LoggerCodeConstants.COMMON_REFLECTIVE_OPERATION_FAILED;
 import static org.apache.dubbo.common.constants.LoggerCodeConstants.COMMON_UNEXPECTED_EXCEPTION;
@@ -948,7 +949,9 @@ public abstract class AbstractConfig implements Serializable {
 
     private boolean isPropertySet(Object target, List<Method> methods, String propertyName) {
         try {
-            String getterName = calculatePropertyToGetter(propertyName);
+            // the getter of 'default' is isDefault()
+            String getterName =
+                    DEFAULT_KEY.equals(propertyName) ? "isDefault" : calculatePropertyToGetter(propertyName);
             Method getterMethod = findGetMethod(methods, getterName);
             if (getterMethod == null) {
                 return false;
@@ -1005,8 +1008,8 @@ public abstract class AbstractConfig implements Serializable {
         }
 
         Parameter parameter = getter.getAnnotation(Parameter.class);
-        // not an attribute
-        return parameter != null && !parameter.attribute();
+        // not an attribute, but 'default' can still be configured by properties
+        return parameter != null && !parameter.attribute() && !DEFAULT_KEY.equals(propertyName);
     }
 
     protected void processExtraRefresh(String preferredPrefix, InmemoryConfiguration subPropsConfiguration) {
