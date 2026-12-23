@@ -577,14 +577,16 @@ public class URLParam {
                     newExtraParams = new HashMap<>(EXTRA_PARAMS);
                 }
                 newExtraParams.put(entry.getKey(), entry.getValue());
-                String[] methodSplit = entry.getKey().split("\\.");
+                String[] methodSplit = entry.getKey().split("\\.", 2);
                 if (methodSplit.length == 2) {
                     if (newMethodParams == null) {
                         newMethodParams = new HashMap<>(METHOD_PARAMETERS);
                     }
+                    Map<String, String> existingMethodMap = newMethodParams.get(methodSplit[1]);
                     Map<String, String> methodMap =
-                            newMethodParams.computeIfAbsent(methodSplit[1], (k) -> new HashMap<>());
+                            existingMethodMap == null ? new HashMap<>() : new HashMap<>(existingMethodMap);
                     methodMap.put(methodSplit[0], entry.getValue());
+                    newMethodParams.put(methodSplit[1], methodMap);
                 }
             } else {
                 if (KEY.get(keyIndex)) {
@@ -714,14 +716,20 @@ public class URLParam {
                 }
                 newExtraParams.remove(key);
 
-                String[] methodSplit = key.split("\\.");
+                String[] methodSplit = key.split("\\.", 2);
                 if (methodSplit.length == 2) {
                     if (newMethodParams == null) {
                         newMethodParams = new HashMap<>(METHOD_PARAMETERS);
                     }
-                    Map<String, String> methodMap = newMethodParams.get(methodSplit[1]);
-                    if (CollectionUtils.isNotEmptyMap(methodMap)) {
+                    Map<String, String> existingMethodMap = newMethodParams.get(methodSplit[1]);
+                    if (CollectionUtils.isNotEmptyMap(existingMethodMap)) {
+                        Map<String, String> methodMap = new HashMap<>(existingMethodMap);
                         methodMap.remove(methodSplit[0]);
+                        if (methodMap.isEmpty()) {
+                            newMethodParams.remove(methodSplit[1]);
+                        } else {
+                            newMethodParams.put(methodSplit[1], methodMap);
+                        }
                     }
                 }
             }
