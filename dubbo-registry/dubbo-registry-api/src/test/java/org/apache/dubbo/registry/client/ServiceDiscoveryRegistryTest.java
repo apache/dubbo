@@ -19,6 +19,8 @@ package org.apache.dubbo.registry.client;
 import org.apache.dubbo.common.ProtocolServiceKey;
 import org.apache.dubbo.common.URL;
 import org.apache.dubbo.metadata.AbstractServiceNameMapping;
+import org.apache.dubbo.metadata.MappingChangedEvent;
+import org.apache.dubbo.metadata.MappingListener;
 import org.apache.dubbo.metadata.ServiceNameMapping;
 import org.apache.dubbo.registry.NotifyListener;
 import org.apache.dubbo.registry.client.event.listener.MockServiceInstancesChangedListener;
@@ -53,6 +55,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.doReturn;
@@ -312,6 +315,55 @@ class ServiceDiscoveryRegistryTest {
         verify(instanceListener, never()).onEvent(any());
         // The push snapshot survives.
         assertEquals(instanceList2, instanceListener.getAllInstances().get(APP_NAME1));
+    }
+
+    /**
+     * A mapping change that only removes an application (no application is added) must still
+     * refresh the subscription. Otherwise the consumer keeps the instance listener of the old
+     * application set and keeps routing to providers of the removed application.
+     */
+    @Test
+    void testMappingChangeRemovingApplicationRefreshesSubscription() {
+        Set<String> multiApps = new TreeSet<>();
+        multiApps.add(APP_NAME1);
+        multiApps.add(APP_NAME2);
+        Set<String> singleApp = new TreeSet<>();
+        singleApp.add(APP_NAME1);
+
+        MockServiceInstancesChangedListener multiAppsListener =
+                spy(new MockServiceInstancesChangedListener(multiApps, serviceDiscovery));
+        doNothing().when(multiAppsListener).onEvent(any());
+        MockServiceInstancesChangedListener singleAppListener =
+                spy(new MockServiceInstancesChangedListener(singleApp, serviceDiscovery));
+        doNothing().when(singleAppListener).onEvent(any());
+        when(serviceDiscovery.createListener(multiApps)).thenReturn(multiAppsListener);
+        when(serviceDiscovery.createListener(singleApp)).thenReturn(singleAppListener);
+
+        NotifyListener listener = mock(NotifyListener.class);
+        when(listener.getConsumerUrl()).thenReturn(url);
+        when(listener.getServiceListener()).thenReturn(multiAppsListener);
+        when(mapping.getMapping(url)).thenReturn(multiApps);
+        when(mapping.getAndListen(any(), any(), any())).thenReturn(multiApps);
+        clearInvocations(mapping);
+
+        serviceDiscoveryRegistry.doSubscribe(url, listener);
+        assertEquals(
+                multiAppsListener,
+                serviceDiscoveryRegistry.getServiceListeners().get(toStringKeys(multiApps)));
+
+        ArgumentCaptor<MappingListener> captor = ArgumentCaptor.forClass(MappingListener.class);
+        verify(mapping).getAndListen(any(), any(), captor.capture());
+
+        // app2 is removed from the mapping; no application is added.
+        captor.getValue().onEvent(new MappingChangedEvent(ServiceNameMapping.buildMappingKey(url), singleApp));
+
+        assertEquals(1, serviceDiscoveryRegistry.getServiceListeners().size());
+        assertEquals(
+                singleAppListener,
+                serviceDiscoveryRegistry.getServiceListeners().get(toStringKeys(singleApp)));
+        assertTrue(multiAppsListener.isDestroyed());
+        verify(mapping).putCachedMapping(ServiceNameMapping.buildMappingKey(url), singleApp);
+        verify(listener).addServiceListener(singleAppListener);
     }
 
     @Test
