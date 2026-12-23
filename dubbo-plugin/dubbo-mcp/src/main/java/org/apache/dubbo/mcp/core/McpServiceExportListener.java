@@ -25,27 +25,10 @@ import org.apache.dubbo.mcp.tool.DubboServiceToolRegistry;
 import org.apache.dubbo.rpc.model.ApplicationModel;
 import org.apache.dubbo.rpc.model.ProviderModel;
 
-import java.util.Map;
-import java.util.concurrent.ConcurrentHashMap;
-
 public class McpServiceExportListener implements ServiceListener {
 
     private static final ErrorTypeAwareLogger logger =
             LoggerFactory.getErrorTypeAwareLogger(McpServiceExportListener.class);
-
-    private final Map<String, RegisteredServiceInfo> registeredServiceTools = new ConcurrentHashMap<>();
-
-    private static class RegisteredServiceInfo {
-        final int toolCount;
-        final String interfaceName;
-        final ProviderModel providerModel;
-
-        RegisteredServiceInfo(int toolCount, String interfaceName, ProviderModel providerModel) {
-            this.toolCount = toolCount;
-            this.interfaceName = interfaceName;
-            this.providerModel = providerModel;
-        }
-    }
 
     @Override
     public void exported(ServiceConfig sc) {
@@ -75,10 +58,6 @@ public class McpServiceExportListener implements ServiceListener {
             int registeredCount = toolRegistry.registerService(providerModel);
 
             if (registeredCount > 0) {
-                registeredServiceTools.put(
-                        serviceKey,
-                        new RegisteredServiceInfo(
-                                registeredCount, providerModel.getServiceModel().getInterfaceName(), providerModel));
                 logger.info(
                         "Dynamically registered {} MCP tools for exported service: {}",
                         registeredCount,
@@ -102,21 +81,11 @@ public class McpServiceExportListener implements ServiceListener {
             }
 
             String serviceKey = sc.getUniqueServiceName();
-            RegisteredServiceInfo serviceInfo = registeredServiceTools.remove(serviceKey);
-
-            if (serviceInfo != null && serviceInfo.toolCount > 0) {
-                DubboServiceToolRegistry toolRegistry = getToolRegistry(sc);
-                if (toolRegistry == null) {
-                    return;
-                }
-
-                toolRegistry.unregisterService(serviceInfo.providerModel);
-                logger.info(
-                        "Dynamically unregistered {} MCP tools for unexported service: {}",
-                        serviceInfo.toolCount,
-                        serviceInfo.interfaceName);
+            DubboServiceToolRegistry toolRegistry = getToolRegistry(sc);
+            if (toolRegistry != null) {
+                // The registry also owns tools discovered during application startup.
+                toolRegistry.unregisterServiceByKey(serviceKey);
             }
-
         } catch (Exception e) {
             logger.error(
                     LoggerCodeConstants.COMMON_UNEXPECTED_EXCEPTION,
