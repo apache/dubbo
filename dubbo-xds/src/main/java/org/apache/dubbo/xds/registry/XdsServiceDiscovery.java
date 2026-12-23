@@ -76,6 +76,7 @@ import io.grpc.xds.shaded.io.envoyproxy.envoy.config.endpoint.v3.LocalityLbEndpo
 import static org.apache.dubbo.common.constants.CommonConstants.REGISTRY_LOCAL_FILE_CACHE_ENABLED;
 import static org.apache.dubbo.common.constants.RegistryConstants.PROVIDED_BY;
 import static org.apache.dubbo.common.constants.RegistryConstants.PROVIDER_PORT;
+import static org.apache.dubbo.common.utils.ExceptionUtils.appendFailure;
 
 /** Workload addresses come from xDS. Managed revision hints only optimize metadata retrieval. */
 public final class XdsServiceDiscovery extends AbstractServiceDiscovery {
@@ -1003,24 +1004,76 @@ public final class XdsServiceDiscovery extends AbstractServiceDiscovery {
 
     @Override
     protected void doDestroy() throws Exception {
-        certificateWatch.close();
-        state.shutdownNow();
-        graphHandoffs.forEach(accepted -> accepted.complete(null));
+        Throwable failure = null;
+        try {
+            certificateWatch.close();
+        } catch (Throwable t) {
+            failure = t;
+        }
+        try {
+            state.shutdownNow();
+        } catch (Throwable t) {
+            failure = appendFailure(failure, t);
+        }
+        for (CompletableFuture<Void> accepted : graphHandoffs) {
+            try {
+                accepted.complete(null);
+            } catch (Throwable t) {
+                failure = appendFailure(failure, t);
+            }
+        }
         graphHandoffs.clear();
         try {
             state.awaitTermination(5, TimeUnit.SECONDS);
-        } finally {
-            bindings.values().forEach(this::close);
-            bindings.clear();
-            instanceListeners.clear();
-            workers.shutdownNow();
-            if (revisionReport != null) revisionReport.close();
-            inspectionClosers.values().forEach(Runnable::run);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            failure = appendFailure(failure, e);
+        } catch (Throwable t) {
+            failure = appendFailure(failure, t);
+        }
+        for (Binding binding : bindings.values()) {
             try {
-                loadStatsLease.close();
-            } finally {
-                runtime.close();
+                close(binding);
+            } catch (Throwable t) {
+                failure = appendFailure(failure, t);
             }
+        }
+        bindings.clear();
+        instanceListeners.clear();
+        try {
+            workers.shutdownNow();
+        } catch (Throwable t) {
+            failure = appendFailure(failure, t);
+        }
+        try {
+            if (revisionReport != null) {
+                revisionReport.close();
+            }
+        } catch (Throwable t) {
+            failure = appendFailure(failure, t);
+        }
+        for (Runnable closer : inspectionClosers.values()) {
+            try {
+                closer.run();
+            } catch (Throwable t) {
+                failure = appendFailure(failure, t);
+            }
+        }
+        try {
+            loadStatsLease.close();
+        } catch (Throwable t) {
+            failure = appendFailure(failure, t);
+        }
+        try {
+            runtime.close();
+        } catch (Throwable t) {
+            failure = appendFailure(failure, t);
+        }
+        if (failure != null) {
+            if (failure instanceof Exception) {
+                throw (Exception) failure;
+            }
+            throw (Error) failure;
         }
     }
 

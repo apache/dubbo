@@ -42,6 +42,7 @@ import org.apache.dubbo.rpc.model.FrameworkModel;
 import org.apache.dubbo.rpc.model.ProviderModel;
 import org.apache.dubbo.rpc.model.ServiceDescriptor;
 import org.apache.dubbo.rpc.model.ServiceMetadata;
+import org.apache.dubbo.xds.client.XdsResourceGraph;
 import org.apache.dubbo.xds.client.XdsResourceGraph.Snapshot;
 import org.apache.dubbo.xds.client.XdsResourceType;
 import org.apache.dubbo.xds.client.XdsRuntimePool;
@@ -53,6 +54,7 @@ import org.apache.dubbo.xds.traffic.XdsLoadStats;
 
 import javax.net.ssl.SSLHandshakeException;
 
+import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.security.KeyStoreException;
@@ -124,7 +126,9 @@ import org.junit.jupiter.api.Test;
 import static org.apache.dubbo.common.constants.MetricsConstants.TAG_APPLICATION_MODULE;
 import static org.apache.dubbo.common.constants.MetricsConstants.TAG_APPLICATION_NAME;
 import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 class XdsServiceDiscoveryTest {
@@ -1778,6 +1782,149 @@ class XdsServiceDiscoveryTest {
                 }
             } finally {
                 discovery.destroy();
+            }
+        } finally {
+            framework.destroy();
+        }
+    }
+
+    @Test
+    void doDestroyContinuesWithRemainingClosersAfterFailure() throws Exception {
+        FrameworkModel framework = new FrameworkModel();
+        ApplicationModel application = framework.newApplication();
+        application.getApplicationConfigManager().setApplication(new ApplicationConfig("xds-destroy-closer-failure"));
+        try (Ads ads = new Ads()) {
+            XdsServiceDiscovery discovery = new XdsServiceDiscovery(
+                    application, ads.registry(application), (endpoint, metadataEndpoint, options) -> metadata("First"));
+            IllegalStateException failure = new IllegalStateException("closer failed");
+            AtomicInteger invocations = new AtomicInteger();
+            Runnable failingCloser = () -> {
+                invocations.incrementAndGet();
+                throw failure;
+            };
+            Map<CompletableFuture<?>, Runnable> closers =
+                    (Map<CompletableFuture<?>, Runnable>) field(discovery, "inspectionClosers");
+            closers.put(new CompletableFuture<>(), failingCloser);
+            closers.put(new CompletableFuture<>(), failingCloser);
+
+            IllegalStateException thrown = assertThrows(IllegalStateException.class, discovery::destroy);
+
+            assertSame(failure, thrown);
+            assertEquals(2, invocations.get());
+            assertTrue(((ScheduledThreadPoolExecutor) field(discovery, "state")).isShutdown());
+            assertTrue(((ThreadPoolExecutor) field(discovery, "workers")).isShutdown());
+        } finally {
+            framework.destroy();
+        }
+    }
+
+    @Test
+    void doDestroyClosesRemainingBindingsAfterOneFails() throws Exception {
+        FrameworkModel framework = new FrameworkModel();
+        ApplicationModel application = framework.newApplication();
+        application.getApplicationConfigManager().setApplication(new ApplicationConfig("xds-destroy-binding-failure"));
+        try (Ads ads = new Ads()) {
+            XdsServiceDiscovery discovery = new XdsServiceDiscovery(
+                    application, ads.registry(application), (endpoint, metadataEndpoint, options) -> metadata("First"));
+            Class<?> bindingClass = Class.forName("org.apache.dubbo.xds.registry.XdsServiceDiscovery$Binding");
+            Constructor<?> constructor =
+                    bindingClass.getDeclaredConstructor(DiscoveryTarget.class, MetadataEntryConfig.class);
+            constructor.setAccessible(true);
+            Object failingBinding =
+                    constructor.newInstance(new DiscoveryTarget("first.test.svc.cluster.local", 7070, "tri"), null);
+            Object healthyBinding =
+                    constructor.newInstance(new DiscoveryTarget("second.test.svc.cluster.local", 7070, "tri"), null);
+            Field graphField = bindingClass.getDeclaredField("graph");
+            graphField.setAccessible(true);
+            XdsResourceGraph failingGraph = mock(XdsResourceGraph.class);
+            XdsResourceGraph healthyGraph = mock(XdsResourceGraph.class);
+            IllegalStateException failure = new IllegalStateException("graph close failed");
+            doThrow(failure).when(failingGraph).close();
+            graphField.set(failingBinding, failingGraph);
+            graphField.set(healthyBinding, healthyGraph);
+            Map<String, Object> bindings = (Map<String, Object>) field(discovery, "bindings");
+            bindings.put("first", failingBinding);
+            bindings.put("second", healthyBinding);
+
+            IllegalStateException thrown = assertThrows(IllegalStateException.class, discovery::destroy);
+
+            assertSame(failure, thrown);
+            verify(healthyGraph).close();
+            assertTrue(bindings.isEmpty());
+            assertTrue(((ScheduledThreadPoolExecutor) field(discovery, "state")).isShutdown());
+            assertTrue(((ThreadPoolExecutor) field(discovery, "workers")).isShutdown());
+        } finally {
+            framework.destroy();
+        }
+    }
+
+    @Test
+    void doDestroyRestoresInterruptFlagWhenAwaitTerminationIsInterrupted() throws Exception {
+        FrameworkModel framework = new FrameworkModel();
+        ApplicationModel application = framework.newApplication();
+        application.getApplicationConfigManager().setApplication(new ApplicationConfig("xds-destroy-interrupt"));
+        try (Ads ads = new Ads()) {
+            XdsServiceDiscovery discovery = new XdsServiceDiscovery(
+                    application, ads.registry(application), (endpoint, metadataEndpoint, options) -> metadata("First"));
+            InterruptedException interrupted = new InterruptedException("interrupted");
+            ScheduledThreadPoolExecutor interruptingState = new ScheduledThreadPoolExecutor(1) {
+                @Override
+                public boolean awaitTermination(long timeout, TimeUnit unit) throws InterruptedException {
+                    throw interrupted;
+                }
+            };
+            ScheduledThreadPoolExecutor originalState = (ScheduledThreadPoolExecutor) field(discovery, "state");
+            Field stateField = XdsServiceDiscovery.class.getDeclaredField("state");
+            stateField.setAccessible(true);
+            stateField.set(discovery, interruptingState);
+            try {
+                InterruptedException thrown = assertThrows(InterruptedException.class, discovery::destroy);
+
+                assertSame(interrupted, thrown);
+                assertTrue(Thread.currentThread().isInterrupted());
+            } finally {
+                Thread.interrupted();
+                originalState.shutdownNow();
+            }
+        } finally {
+            framework.destroy();
+        }
+    }
+
+    @Test
+    void doDestroyKeepsInterruptWhenEarlierFailurePresent() throws Exception {
+        FrameworkModel framework = new FrameworkModel();
+        ApplicationModel application = framework.newApplication();
+        application.getApplicationConfigManager().setApplication(new ApplicationConfig("xds-destroy-interrupt-mixed"));
+        try (Ads ads = new Ads()) {
+            XdsServiceDiscovery discovery = new XdsServiceDiscovery(
+                    application, ads.registry(application), (endpoint, metadataEndpoint, options) -> metadata("First"));
+            IllegalStateException earlierFailure = new IllegalStateException("shutdown failed");
+            InterruptedException interrupted = new InterruptedException("interrupted");
+            ScheduledThreadPoolExecutor interruptingState = new ScheduledThreadPoolExecutor(1) {
+                @Override
+                public List<Runnable> shutdownNow() {
+                    throw earlierFailure;
+                }
+
+                @Override
+                public boolean awaitTermination(long timeout, TimeUnit unit) throws InterruptedException {
+                    throw interrupted;
+                }
+            };
+            ScheduledThreadPoolExecutor originalState = (ScheduledThreadPoolExecutor) field(discovery, "state");
+            Field stateField = XdsServiceDiscovery.class.getDeclaredField("state");
+            stateField.setAccessible(true);
+            stateField.set(discovery, interruptingState);
+            try {
+                IllegalStateException thrown = assertThrows(IllegalStateException.class, discovery::destroy);
+
+                assertSame(earlierFailure, thrown);
+                assertArrayEquals(new Throwable[] {interrupted}, thrown.getSuppressed());
+                assertTrue(Thread.currentThread().isInterrupted());
+            } finally {
+                Thread.interrupted();
+                originalState.shutdownNow();
             }
         } finally {
             framework.destroy();

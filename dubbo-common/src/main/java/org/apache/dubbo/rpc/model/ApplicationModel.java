@@ -37,6 +37,8 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.Lock;
 
+import static org.apache.dubbo.common.utils.ExceptionUtils.appendFailure;
+
 /**
  * {@link ExtensionLoader}, {@code DubboBootstrap} and this class are at present designed to be
  * singleton or static (by itself totally static or uses some static fields). So the instances
@@ -145,51 +147,110 @@ public class ApplicationModel extends ScopeModel {
     @Override
     protected void onDestroy() {
         synchronized (instLock) {
+            Throwable failure = null;
+
             // 1. remove from frameworkModel
-            frameworkModel.removeApplication(this);
+            try {
+                frameworkModel.removeApplication(this);
+            } catch (Throwable t) {
+                failure = appendFailure(failure, t);
+            }
 
             // 2. pre-destroy, set stopping
             if (deployer != null) {
                 // destroy registries and unregister services from registries first to notify consumers to stop
                 // consuming this instance.
-                deployer.preDestroy();
+                try {
+                    deployer.preDestroy();
+                } catch (Throwable t) {
+                    failure = appendFailure(failure, t);
+                }
             }
 
             // 3. Try to destroy protocols to stop this instance from receiving new requests from connections
-            frameworkModel.tryDestroyProtocols();
+            try {
+                frameworkModel.tryDestroyProtocols();
+            } catch (Throwable t) {
+                failure = appendFailure(failure, t);
+            }
 
             // 4. destroy application resources
             for (ModuleModel moduleModel : moduleModels) {
                 if (moduleModel != internalModule) {
-                    moduleModel.destroy();
+                    try {
+                        moduleModel.destroy();
+                    } catch (Throwable t) {
+                        failure = appendFailure(failure, t);
+                    }
                 }
             }
             // 5. destroy internal module later
-            internalModule.destroy();
+            try {
+                internalModule.destroy();
+            } catch (Throwable t) {
+                failure = appendFailure(failure, t);
+            }
 
             // 6. post-destroy, release registry resources
             if (deployer != null) {
-                deployer.postDestroy();
+                try {
+                    deployer.postDestroy();
+                } catch (Throwable t) {
+                    failure = appendFailure(failure, t);
+                }
             }
 
             // 7. destroy other resources (e.g. ZookeeperTransporter )
-            notifyDestroy();
+            try {
+                notifyDestroy();
+            } catch (Throwable t) {
+                failure = appendFailure(failure, t);
+            }
 
             if (environment != null) {
-                environment.destroy();
-                environment = null;
+                try {
+                    environment.destroy();
+                } catch (Throwable t) {
+                    failure = appendFailure(failure, t);
+                } finally {
+                    environment = null;
+                }
             }
             if (configManager != null) {
-                configManager.destroy();
-                configManager = null;
+                try {
+                    configManager.destroy();
+                } catch (Throwable t) {
+                    failure = appendFailure(failure, t);
+                } finally {
+                    configManager = null;
+                }
             }
             if (serviceRepository != null) {
-                serviceRepository.destroy();
-                serviceRepository = null;
+                try {
+                    serviceRepository.destroy();
+                } catch (Throwable t) {
+                    failure = appendFailure(failure, t);
+                } finally {
+                    serviceRepository = null;
+                }
             }
 
             // 8. destroy framework if none application
-            frameworkModel.tryDestroy();
+            try {
+                frameworkModel.tryDestroy();
+            } catch (Throwable t) {
+                failure = appendFailure(failure, t);
+            }
+
+            if (failure != null) {
+                if (failure instanceof RuntimeException) {
+                    throw (RuntimeException) failure;
+                }
+                if (failure instanceof Error) {
+                    throw (Error) failure;
+                }
+                throw new RuntimeException(failure);
+            }
         }
     }
 

@@ -45,6 +45,7 @@ import static org.apache.dubbo.registry.client.metadata.ServiceInstanceMetadataU
 import static org.apache.dubbo.registry.client.metadata.ServiceInstanceMetadataUtils.METADATA_STORAGE_TYPE_PROPERTY_NAME;
 import static org.apache.dubbo.registry.zookeeper.util.CuratorFrameworkParams.ROOT_PATH;
 import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.spy;
@@ -117,6 +118,21 @@ class CuratorFrameworkUtilsTest {
             CuratorFramework curatorFramework = CuratorFrameworkUtils.buildCuratorFramework(registryUrl, null);
             curatorFramework.getZookeeperClient().close();
         });
+        Mockito.verify(mockCuratorFramework).close();
+    }
+
+    @Test
+    void testBuildCuratorFrameworkSuppressesCloseFailure() {
+        when(mockCuratorZookeeperClient.isConnected()).thenReturn(false);
+        IllegalStateException closeFailure = new IllegalStateException("close failed");
+        doThrow(closeFailure).when(mockCuratorFramework).close();
+
+        IllegalStateException thrown = Assertions.assertThrowsExactly(
+                IllegalStateException.class, () -> CuratorFrameworkUtils.buildCuratorFramework(registryUrl, null));
+
+        Assertions.assertEquals("failed to connect to zookeeper server", thrown.getMessage());
+        Assertions.assertArrayEquals(new Throwable[] {closeFailure}, thrown.getSuppressed());
+        Mockito.verify(mockCuratorFramework).close();
     }
 
     @Test
