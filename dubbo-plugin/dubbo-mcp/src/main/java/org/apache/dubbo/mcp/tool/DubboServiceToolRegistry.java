@@ -297,7 +297,7 @@ public class DubboServiceToolRegistry {
                                 group,
                                 version);
                         String serializeResult = serialize(result, mcpTool.name());
-                        return Mono.just(new McpSchema.CallToolResult(serializeResult, true));
+                        return Mono.just(new McpSchema.CallToolResult(serializeResult, false));
                     } catch (Exception e) {
                         logger.error(
                                 LoggerCodeConstants.COMMON_UNEXPECTED_EXCEPTION,
@@ -307,8 +307,10 @@ public class DubboServiceToolRegistry {
                                         "Error executing tool %s (interface: %s, method: %s): %s",
                                         mcpTool.name(), interfaceName, methodName, e.getMessage()),
                                 e);
-                        return Mono.just(
-                                new McpSchema.CallToolResult("Tool execution failed: " + e.getMessage(), false));
+                        String errorMessage = e.getMessage() != null
+                                ? e.getMessage()
+                                : e.getClass().getSimpleName();
+                        return Mono.just(new McpSchema.CallToolResult("Tool execution failed: " + errorMessage, true));
                     }
                 };
 
@@ -333,7 +335,7 @@ public class DubboServiceToolRegistry {
                     "",
                     "Failed to serialize the result of tool " + toolName,
                     e);
-            return "Tool execution completed, but the result could not be serialized.";
+            return String.format("Tool '%s' execution completed, but the result could not be serialized.", toolName);
         }
     }
 
