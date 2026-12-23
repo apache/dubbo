@@ -54,10 +54,9 @@ public class ArrayMerger implements Merger<Object[]> {
             totalLen += items[i].length;
         }
 
-        if (totalLen == 0) {
-            return new Object[0];
-        }
-
+        // Even when every input array is empty, the result must keep the
+        // component type (e.g. String[]) so callers can cast it to the
+        // declared return type; a plain Object[0] would fail that cast.
         Object result = Array.newInstance(type, totalLen);
 
         int index = 0;
