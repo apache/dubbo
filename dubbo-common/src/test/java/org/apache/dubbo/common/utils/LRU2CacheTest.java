@@ -21,9 +21,40 @@ import org.junit.jupiter.api.Test;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.equalTo;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class LRU2CacheTest {
+    @Test
+    void testNegativeCapacityLeavesCacheUnchanged() {
+        LRU2Cache<String, Integer> cache = new LRU2Cache<>(2);
+        cache.put("live", 1);
+        cache.put("live", 1);
+        cache.put("pending", 2);
+
+        assertThrows(IllegalArgumentException.class, () -> cache.setMaxCapacity(-1));
+
+        assertThat(cache.getMaxCapacity(), equalTo(2));
+        assertThat(cache.get("live"), equalTo(1));
+        cache.put("pending", 2);
+        assertThat(cache.get("pending"), equalTo(2));
+    }
+
+    @Test
+    void testZeroCapacityClearsCache() {
+        LRU2Cache<String, Integer> cache = new LRU2Cache<>(2);
+        cache.put("live", 1);
+        cache.put("live", 1);
+        cache.put("pending", 2);
+
+        cache.setMaxCapacity(0);
+
+        assertThat(cache.size(), equalTo(0));
+        cache.setMaxCapacity(2);
+        cache.put("pending", 2);
+        assertFalse(cache.containsKey("pending"));
+    }
+
     @Test
     void testCache() {
         LRU2Cache<String, Integer> cache = new LRU2Cache<String, Integer>(3);
