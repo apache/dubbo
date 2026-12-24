@@ -62,7 +62,7 @@ public class AddressMatch {
         if (getCird() != null && input != null) {
             try {
                 return input.equals(getCird()) || matchCird(input);
-            } catch (UnknownHostException e) {
+            } catch (UnknownHostException | IllegalArgumentException e) {
                 logger.error(
                         CLUSTER_FAILED_EXEC_CONDITION_ROUTER,
                         "Executing routing rule match expression error.",
