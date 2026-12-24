@@ -49,6 +49,18 @@ class AddressMatchTest {
     }
 
     @Test
+    void cirdMatchInvalidCidrReturnsFalse() {
+        AddressMatch addressMatch = new AddressMatch();
+        addressMatch.setCird("10.0.0.0/-1");
+
+        assertFalse(addressMatch.isMatch("10.1.2.3"));
+
+        addressMatch.setCird("10.0.0.0/33");
+
+        assertFalse(addressMatch.isMatch("10.1.2.3"));
+    }
+
+    @Test
     void cirdMatchIpv6Address() {
         AddressMatch addressMatch = new AddressMatch();
         addressMatch.setCird("234e:0:4567:0:0:0:3d:*");
