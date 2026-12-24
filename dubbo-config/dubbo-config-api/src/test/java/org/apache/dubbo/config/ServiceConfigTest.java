@@ -18,6 +18,7 @@ package org.apache.dubbo.config;
 
 import org.apache.dubbo.common.URL;
 import org.apache.dubbo.common.constants.CommonConstants;
+import org.apache.dubbo.common.constants.RegisterTypeEnum;
 import org.apache.dubbo.common.extension.ExtensionLoader;
 import org.apache.dubbo.config.api.DemoService;
 import org.apache.dubbo.config.api.Greeting;
@@ -33,13 +34,20 @@ import org.apache.dubbo.registry.Registry;
 import org.apache.dubbo.rpc.Exporter;
 import org.apache.dubbo.rpc.Invoker;
 import org.apache.dubbo.rpc.Protocol;
+import org.apache.dubbo.rpc.RpcException;
 import org.apache.dubbo.rpc.model.ApplicationModel;
 import org.apache.dubbo.rpc.model.FrameworkModel;
 import org.apache.dubbo.rpc.service.GenericService;
 
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
 import java.util.Collections;
+import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
@@ -62,6 +70,7 @@ import static org.apache.dubbo.common.constants.CommonConstants.METHODS_KEY;
 import static org.apache.dubbo.common.constants.CommonConstants.PROVIDER;
 import static org.apache.dubbo.common.constants.CommonConstants.SHUTDOWN_WAIT_KEY;
 import static org.apache.dubbo.common.constants.CommonConstants.SIDE_KEY;
+import static org.apache.dubbo.config.Constants.DUBBO_PORT_TO_BIND;
 import static org.apache.dubbo.config.Constants.SHUTDOWN_TIMEOUT_KEY;
 import static org.apache.dubbo.remoting.Constants.BIND_IP_KEY;
 import static org.apache.dubbo.remoting.Constants.BIND_PORT_KEY;
@@ -269,6 +278,104 @@ class ServiceConfigTest {
         } finally {
             System.clearProperty(SHUTDOWN_TIMEOUT_KEY);
         }
+    }
+
+    private void useTwoProtocols() {
+        ProtocolConfig protocol1 = new ProtocolConfig();
+        protocol1.setName("mockprotocol2");
+        protocol1.setPort(20881);
+        ProtocolConfig protocol2 = new ProtocolConfig();
+        protocol2.setName("mockprotocol2");
+        protocol2.setPort(20882);
+        service.setProtocols(Lists.newArrayList(protocol1, protocol2));
+    }
+
+    @Test
+    void testPartialExportFailureRollsBackExporters() {
+        useTwoProtocols();
+        // first protocol export succeeds, second one fails
+        Mockito.when(protocolDelegate.export(Mockito.any(Invoker.class)))
+                .thenReturn(exporter)
+                .thenThrow(new RpcException("second protocol unavailable"));
+
+        Assertions.assertThrows(RpcException.class, () -> service.export());
+
+        assertFalse(service.isExported());
+        // the exporter created before the failure must not be left live
+        Mockito.verify(exporter, times(1)).unregister();
+        Mockito.verify(exporter, times(1)).unexport();
+        assertTrue(service.getExportedUrls().isEmpty());
+        // a later unexport() must not clean the same exporter up a second time
+        service.unexport();
+        Mockito.verify(exporter, times(1)).unexport();
+    }
+
+    @Test
+    void testExportCanBeRetriedAfterPartialFailure() {
+        useTwoProtocols();
+        Mockito.when(protocolDelegate.export(Mockito.any(Invoker.class)))
+                .thenReturn(exporter)
+                .thenThrow(new RpcException("second protocol unavailable"));
+        Assertions.assertThrows(RpcException.class, () -> service.export());
+        assertFalse(service.isExported());
+
+        // the failure is fixed: the same ServiceConfig must be exportable again
+        Mockito.when(protocolDelegate.export(Mockito.any(Invoker.class))).thenReturn(exporter);
+        service.export();
+        try {
+            assertTrue(service.isExported());
+            assertThat(service.getExportedUrls(), hasSize(2));
+        } finally {
+            service.unexport();
+        }
+        // once for the rolled-back attempt, twice for the successful export
+        Mockito.verify(exporter, times(3)).unexport();
+    }
+
+    @Test
+    void testRollbackContinuesWhenOneExporterFailsToUnexport() {
+        ProtocolConfig protocol3 = new ProtocolConfig();
+        protocol3.setName("mockprotocol2");
+        protocol3.setPort(20883);
+        useTwoProtocols();
+        service.getProtocols().add(protocol3);
+        Exporter<?> secondExporter = Mockito.mock(Exporter.class);
+        // first two protocol exports succeed, third one fails; rolling back the
+        // first exporter throws, which must not stop the second rollback
+        Mockito.when(protocolDelegate.export(Mockito.any(Invoker.class)))
+                .thenReturn(exporter)
+                .thenReturn(secondExporter)
+                .thenThrow(new RpcException("third protocol unavailable"));
+        Mockito.doThrow(new RpcException("unexport failed")).when(exporter).unexport();
+
+        Assertions.assertThrows(RpcException.class, () -> service.export());
+
+        assertFalse(service.isExported());
+        Mockito.verify(exporter, times(1)).unregister();
+        Mockito.verify(secondExporter, times(1)).unregister();
+        Mockito.verify(secondExporter, times(1)).unexport();
+        assertTrue(service.getExportedUrls().isEmpty());
+    }
+
+    @Test
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    void testUnexportCleansUpExportersWhenNotMarkedExported() throws Exception {
+        // simulate exporters left behind by a partially failed export:
+        // exported flag is still false, but a live exporter exists
+        Field exportersField = ServiceConfig.class.getDeclaredField("exporters");
+        exportersField.setAccessible(true);
+        ConcurrentHashMap<RegisterTypeEnum, List<Exporter<?>>> exporters =
+                (ConcurrentHashMap) exportersField.get(service);
+        exporters.put(
+                RegisterTypeEnum.AUTO_REGISTER,
+                new CopyOnWriteArrayList<Exporter<?>>(Collections.<Exporter<?>>singletonList(exporter)));
+        assertFalse(service.isExported());
+
+        service.unexport();
+
+        Mockito.verify(exporter, times(1)).unregister();
+        Mockito.verify(exporter, times(1)).unexport();
+        assertTrue(service.isUnexported());
     }
 
     @Test
@@ -764,6 +871,22 @@ class ServiceConfigTest {
         verify(scheduledExecutorService, times(0)).schedule((Runnable) any(), anyLong(), any());
 
         scheduledExecutorService.shutdown();
+    }
+
+    // In the Turkish locale "tri".toUpperCase() is "TRİ", so TRI_DUBBO_PORT_TO_BIND was never looked up.
+    @Test
+    void testGetValueFromConfigUnderTurkishLocale() throws Exception {
+        Method getValueFromConfig =
+                ServiceConfig.class.getDeclaredMethod("getValueFromConfig", ProtocolConfig.class, String.class);
+        getValueFromConfig.setAccessible(true);
+        Locale defaultLocale = Locale.getDefault();
+        Locale.setDefault(Locale.forLanguageTag("tr-TR"));
+        try {
+            SysProps.setProperty("TRI_" + DUBBO_PORT_TO_BIND, "50051");
+            assertEquals("50051", getValueFromConfig.invoke(null, new ProtocolConfig("tri"), DUBBO_PORT_TO_BIND));
+        } finally {
+            Locale.setDefault(defaultLocale);
+        }
     }
 
     @Test
