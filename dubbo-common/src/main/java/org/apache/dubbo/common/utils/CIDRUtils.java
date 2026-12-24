@@ -56,6 +56,13 @@ public class CIDRUtils {
             inetAddress = InetAddress.getByName(addressPart);
             prefixLength = Integer.parseInt(networkPart);
 
+            int maxPrefixLength = inetAddress.getAddress().length * Byte.SIZE;
+            if (prefixLength < 0 || prefixLength > maxPrefixLength) {
+                throw new IllegalArgumentException(
+                        "Invalid CIDR prefix length " + prefixLength + " for address " + addressPart
+                                + ": must be between 0 and " + maxPrefixLength + "!");
+            }
+
             calculate();
         } else {
             throw new IllegalArgumentException("not an valid CIDR format!");
@@ -128,6 +135,12 @@ public class CIDRUtils {
 
     public boolean isInRange(String ipAddress) throws UnknownHostException {
         InetAddress address = InetAddress.getByName(ipAddress);
+        if (address.getAddress().length != this.inetAddress.getAddress().length) {
+            // An IPv4 range never contains an IPv6 address (or vice versa);
+            // comparing the raw numeric values would let a low address of
+            // one family fall inside a range of the other family.
+            return false;
+        }
         BigInteger start = new BigInteger(1, this.startAddress.getAddress());
         BigInteger end = new BigInteger(1, this.endAddress.getAddress());
         BigInteger target = new BigInteger(1, address.getAddress());
