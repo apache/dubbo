@@ -395,12 +395,22 @@ public class PojoUtils {
         if (pojo.getClass().isArray()) {
             if (Collection.class.isAssignableFrom(type)) {
                 Class<?> ctype = pojo.getClass().getComponentType();
+                Type elementType = getGenericClassByIndex(genericType, 0);
+                if (elementType instanceof TypeVariable) {
+                    elementType = mapGeneric.getOrDefault(elementType.getTypeName(), elementType);
+                }
+                Class<?> elementClass = ctype;
+                if (elementType instanceof Class) {
+                    elementClass = (Class<?>) elementType;
+                } else if (elementType instanceof ParameterizedType) {
+                    elementClass = (Class<?>) ((ParameterizedType) elementType).getRawType();
+                }
                 int len = Array.getLength(pojo);
                 Collection dest = createCollection(type, len);
                 history.put(pojo, dest);
                 for (int i = 0; i < len; i++) {
                     Object obj = Array.get(pojo, i);
-                    Object value = realize1(obj, ctype, null, mapGeneric, history);
+                    Object value = realize1(obj, elementClass, elementType, mapGeneric, history);
                     dest.add(value);
                 }
                 return dest;
@@ -408,12 +418,15 @@ public class PojoUtils {
                 Class<?> ctype = (type != null && type.isArray()
                         ? type.getComponentType()
                         : pojo.getClass().getComponentType());
+                Type elementType = genericType instanceof GenericArrayType
+                        ? ((GenericArrayType) genericType).getGenericComponentType()
+                        : null;
                 int len = Array.getLength(pojo);
                 Object dest = Array.newInstance(ctype, len);
                 history.put(pojo, dest);
                 for (int i = 0; i < len; i++) {
                     Object obj = Array.get(pojo, i);
-                    Object value = realize1(obj, ctype, null, mapGeneric, history);
+                    Object value = realize1(obj, ctype, elementType, mapGeneric, history);
                     Array.set(dest, i, value);
                 }
                 return dest;
@@ -423,13 +436,16 @@ public class PojoUtils {
         if (pojo instanceof Collection<?>) {
             if (type.isArray()) {
                 Class<?> ctype = type.getComponentType();
+                Type elementType = genericType instanceof GenericArrayType
+                        ? ((GenericArrayType) genericType).getGenericComponentType()
+                        : null;
                 Collection<Object> src = (Collection<Object>) pojo;
                 int len = src.size();
                 Object dest = Array.newInstance(ctype, len);
                 history.put(pojo, dest);
                 int i = 0;
                 for (Object obj : src) {
-                    Object value = realize1(obj, ctype, null, mapGeneric, history);
+                    Object value = realize1(obj, ctype, elementType, mapGeneric, history);
                     Array.set(dest, i, value);
                     i++;
                 }
