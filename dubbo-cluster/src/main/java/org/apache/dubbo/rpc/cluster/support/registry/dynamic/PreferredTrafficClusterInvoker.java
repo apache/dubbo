@@ -21,6 +21,7 @@ import org.apache.dubbo.common.extension.ExtensionLoader;
 import org.apache.dubbo.common.logger.Logger;
 import org.apache.dubbo.common.logger.LoggerFactory;
 import org.apache.dubbo.common.utils.StringUtils;
+import org.apache.dubbo.rpc.Constants;
 import org.apache.dubbo.rpc.Invocation;
 import org.apache.dubbo.rpc.Invoker;
 import org.apache.dubbo.rpc.Result;
@@ -117,7 +118,7 @@ public class PreferredTrafficClusterInvoker<T> extends AbstractClusterInvoker<T>
                 continue;
             }
             // cluster id, i.e. dubbo.registries.<id>; the id is arbitrary as long as it is unique, e.g. c3 or ak
-            String clusterId = registryUrl.getParameter(REGISTRY_CLUSTER_KEY);
+            String clusterId = registryUrl.getParameter(Constants.ID_KEY);
             // resolve the weight
             int w = StringUtils.isNotEmpty(clusterId) ? weights.resolveWeight(methodName, clusterId) : DEFAULT_SC;
             // Note: the mechanism here is "nearest" — any weight that satisfies sc<=w is enough.
