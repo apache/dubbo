@@ -219,7 +219,11 @@ class XdsDeferredStreamTest {
         FrameworkModel framework = new FrameworkModel();
         try {
             URL url = URL.valueOf("tri://localhost:50051/test?serialization=hessian2", framework.newApplication());
-            framework
+            // DefaultMultipleSerialization serializes with a null URL, so Hessian2 checks the default framework's
+            // allow list, not the one of the framework above. Run alone, the framework above is the first live
+            // FrameworkModel and therefore becomes the default one; once an earlier test in the same JVM has
+            // created the default framework, it is a different instance and rejects Payload in STRICT mode.
+            FrameworkModel.defaultModel()
                     .getBeanFactory()
                     .getBean(org.apache.dubbo.common.utils.SerializeSecurityManager.class)
                     .addToAllowed(Payload.class.getName());
