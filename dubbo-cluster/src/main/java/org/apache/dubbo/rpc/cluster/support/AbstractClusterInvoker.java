@@ -319,8 +319,9 @@ public abstract class AbstractClusterInvoker<T> implements ClusterInvoker<T> {
                     invalidateInvoker(invoker);
                     continue;
                 }
-                // de-duplication
-                if (selected == null || !selected.contains(invoker) || !reselectInvokers.contains(invoker)) {
+                // de-duplication: only invokers that were not already selected and are not
+                // already in the reselect candidate list may be added.
+                if ((selected == null || !selected.contains(invoker)) && !reselectInvokers.contains(invoker)) {
                     reselectInvokers.add(invoker);
                 }
             }

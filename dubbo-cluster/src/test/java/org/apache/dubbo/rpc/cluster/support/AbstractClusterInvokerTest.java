@@ -39,6 +39,7 @@ import org.apache.dubbo.rpc.model.ApplicationModel;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
@@ -61,6 +62,8 @@ import static org.apache.dubbo.common.constants.CommonConstants.PATH_KEY;
 import static org.apache.dubbo.common.constants.CommonConstants.PROTOCOL_KEY;
 import static org.apache.dubbo.rpc.cluster.Constants.CLUSTER_AVAILABLE_CHECK_KEY;
 import static org.apache.dubbo.rpc.cluster.Constants.REFER_KEY;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.same;
 import static org.mockito.BDDMockito.given;
@@ -502,6 +505,97 @@ class AbstractClusterInvokerTest {
 
         Assertions.assertEquals(
                 runs, counter.get(invoker2).get() + counter.get(invoker4).get());
+    }
+
+    /**
+     * With more invokers than the reselect count (default 10), reselection randomly samples
+     * candidates. An invoker that was already selected (for example a provider that just failed
+     * during failover) must never be offered to the load balance again, and no candidate may
+     * appear twice. Sampling is random, so repeat the selection and check every candidate list
+     * handed to the load balance; after the fix this holds deterministically.
+     */
+    @Test
+    void testReselectExcludesSelectedAndDuplicatesWhenSampling() {
+        List<Invoker<IHelloService>> manyInvokers = createAvailableInvokers(11);
+        List<Invoker<IHelloService>> selected = Collections.singletonList(manyInvokers.get(0));
+        List<List<Invoker<IHelloService>>> reselectCandidates = new ArrayList<>();
+
+        LoadBalance lb = mock(LoadBalance.class);
+        when(lb.select(anyList(), any(), same(invocation))).thenAnswer(invocationOnMock -> {
+            List<Invoker<IHelloService>> candidates = invocationOnMock.getArgument(0);
+            if (candidates == manyInvokers) {
+                // First pick returns the already selected invoker to trigger reselection.
+                return manyInvokers.get(0);
+            }
+            reselectCandidates.add(new ArrayList<>(candidates));
+            return candidates.get(0);
+        });
+
+        for (int i = 0; i < 200; i++) {
+            Invoker<IHelloService> sinvoker = cluster.select(lb, invocation, manyInvokers, selected);
+            Assertions.assertNotSame(manyInvokers.get(0), sinvoker);
+        }
+
+        Assertions.assertEquals(200, reselectCandidates.size());
+        for (List<Invoker<IHelloService>> candidates : reselectCandidates) {
+            Assertions.assertFalse(
+                    candidates.contains(manyInvokers.get(0)),
+                    "reselect candidates must not contain the already selected invoker: " + candidates);
+            Assertions.assertEquals(
+                    candidates.size(),
+                    new HashSet<>(candidates).size(),
+                    "reselect candidates must not contain duplicates: " + candidates);
+        }
+    }
+
+    /**
+     * Same sampling path, but reselection is triggered by an unavailable first pick and there is
+     * no selected list at all: candidates must still be de-duplicated.
+     */
+    @Test
+    void testReselectDeduplicatesWhenSelectedIsNull() {
+        List<Invoker<IHelloService>> manyInvokers = createAvailableInvokers(11);
+        given(manyInvokers.get(0).isAvailable()).willReturn(false);
+        List<List<Invoker<IHelloService>>> reselectCandidates = new ArrayList<>();
+
+        LoadBalance lb = mock(LoadBalance.class);
+        when(lb.select(anyList(), any(), same(invocation))).thenAnswer(invocationOnMock -> {
+            List<Invoker<IHelloService>> candidates = invocationOnMock.getArgument(0);
+            if (candidates == manyInvokers) {
+                // First pick returns an unavailable invoker to trigger reselection.
+                return manyInvokers.get(0);
+            }
+            reselectCandidates.add(new ArrayList<>(candidates));
+            return candidates.get(0);
+        });
+
+        for (int i = 0; i < 200; i++) {
+            Invoker<IHelloService> sinvoker = cluster.select(lb, invocation, manyInvokers, null);
+            Assertions.assertTrue(sinvoker.isAvailable());
+        }
+
+        Assertions.assertEquals(200, reselectCandidates.size());
+        for (List<Invoker<IHelloService>> candidates : reselectCandidates) {
+            Assertions.assertEquals(
+                    candidates.size(),
+                    new HashSet<>(candidates).size(),
+                    "reselect candidates must not contain duplicates: " + candidates);
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private List<Invoker<IHelloService>> createAvailableInvokers(int count) {
+        List<Invoker<IHelloService>> result = new ArrayList<>();
+        for (int i = 0; i < count; i++) {
+            Invoker<IHelloService> invoker = mock(Invoker.class);
+            given(invoker.isAvailable()).willReturn(true);
+            given(invoker.getInterface()).willReturn(IHelloService.class);
+            given(invoker.getUrl())
+                    .willReturn(
+                            URL.valueOf("test://test:" + (100 + i) + "/test").addParameter("name", "invoker" + i));
+            result.add(invoker);
+        }
+        return result;
     }
 
     private void initlistsize5() {
