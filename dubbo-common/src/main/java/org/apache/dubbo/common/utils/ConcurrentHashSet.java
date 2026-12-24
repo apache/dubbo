@@ -27,9 +27,7 @@ public class ConcurrentHashSet<E> extends AbstractSet<E> implements Set<E>, java
 
     private static final long serialVersionUID = -8672117787651310382L;
 
-    private static final Object PRESENT = new Object();
-
-    private final ConcurrentMap<E, Object> map;
+    private final ConcurrentMap<E, Boolean> map;
 
     public ConcurrentHashSet() {
         map = new ConcurrentHashMap<>();
@@ -99,7 +97,7 @@ public class ConcurrentHashSet<E> extends AbstractSet<E> implements Set<E>, java
      */
     @Override
     public boolean add(E e) {
-        return map.put(e, PRESENT) == null;
+        return map.put(e, Boolean.TRUE) == null;
     }
 
     /**
@@ -115,7 +113,7 @@ public class ConcurrentHashSet<E> extends AbstractSet<E> implements Set<E>, java
      */
     @Override
     public boolean remove(Object o) {
-        return map.remove(o) == PRESENT;
+        return map.remove(o) != null;
     }
 
     /**
