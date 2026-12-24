@@ -150,6 +150,9 @@ public class LRUCache<K, V> extends LinkedHashMap<K, V> {
     }
 
     public void setMaxCapacity(int maxCapacity) {
+        if (maxCapacity < 0) {
+            throw new IllegalArgumentException("maxCapacity must be non-negative");
+        }
         lock.lock();
         try {
             this.maxCapacity = maxCapacity;
