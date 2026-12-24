@@ -38,6 +38,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
@@ -212,8 +213,48 @@ class AbstractMetadataReportTest {
         assertFalse(retryReport.metadataReportRetry.retryExecutor.isShutdown());
         retryReport.semaphore.release(2);
         await().until(() -> retryExecutor.getCompletedTaskCount() > completedTaskCount + 2);
-        await().untilAsserted(() -> assertTrue(retryReport.metadataReportRetry.retryScheduledFuture.isCancelled()));
-        await().untilAsserted(() -> assertTrue(retryReport.metadataReportRetry.retryExecutor.isShutdown()));
+        // The idle retry cycle is cancelled, but the executor must stay alive so that a
+        // later failed report can start a fresh retry cycle.
+        await().until(() -> retryReport.metadataReportRetry.retryScheduledFuture == null);
+        assertFalse(retryReport.metadataReportRetry.retryExecutor.isShutdown());
+        assertEquals(0, retryReport.metadataReportRetry.retryCounter.get());
+    }
+
+    @Test
+    void testRetryRestartsAfterRetryLimitCancel() {
+        URL storeUrl = URL.valueOf(
+                "retryReport://127.0.0.1:4444/org.apache.dubbo.TestServiceForRetryRestart?application=vic.retry&sync-report=true&cycle-report=false");
+        // Every store fails until needRetryTimes is lowered below.
+        RetryMetadataReport retryReport = new RetryMetadataReport(storeUrl, Integer.MAX_VALUE, applicationModel);
+        retryReport.metadataReportRetry.retryPeriod = 50L;
+        retryReport.metadataReportRetry.retryLimit = 2;
+        try {
+            MetadataIdentifier first =
+                    new MetadataIdentifier("com.example.FirstService", "1.0.0", null, CONSUMER_SIDE, "vic.retry");
+            retryReport.storeConsumerMetadata(first, new HashMap<>());
+            assertFalse(retryReport.failedReports.isEmpty());
+
+            // The first retry cycle exhausts its limit and cancels itself.
+            await().atMost(10, TimeUnit.SECONDS)
+                    .until(() -> retryReport.metadataReportRetry.retryScheduledFuture == null);
+            assertFalse(retryReport.metadataReportRetry.retryExecutor.isShutdown());
+
+            // The metadata center recovers after one more transient failure; storing a
+            // second service must start a fresh retry cycle that eventually succeeds.
+            retryReport.needRetryTimes = retryReport.executeTimes + 1;
+            MetadataIdentifier second =
+                    new MetadataIdentifier("com.example.SecondService", "1.0.0", null, CONSUMER_SIDE, "vic.retry");
+            retryReport.storeConsumerMetadata(second, new HashMap<>());
+
+            await().atMost(10, TimeUnit.SECONDS)
+                    .until(() -> retryReport.store.containsKey(second.getUniqueKey(KeyTypeEnum.UNIQUE_KEY)));
+            assertFalse(retryReport.failedReports.containsKey(second));
+        } finally {
+            AbstractMetadataReport.MetadataReportRetry retry = retryReport.getMetadataReportRetry();
+            retryReport.destroy();
+            // Only destroy() shuts the retry executor down.
+            assertTrue(retry.getRetryExecutor().isShutdown());
+        }
     }
 
     private MetadataIdentifier storeProvider(
