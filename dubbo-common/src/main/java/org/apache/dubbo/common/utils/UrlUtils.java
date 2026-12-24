@@ -464,32 +464,41 @@ public class UrlUtils {
         if ("*".equals(pattern)) {
             return true;
         }
-        if (StringUtils.isEmpty(pattern) && StringUtils.isEmpty(value)) {
-            return true;
+        if (StringUtils.isEmpty(pattern)) {
+            return StringUtils.isEmpty(value);
         }
-        if (StringUtils.isEmpty(pattern) || StringUtils.isEmpty(value)) {
-            return false;
+        if (StringUtils.isEmpty(value)) {
+            // Only a pattern made up solely of wildcards matches an empty value.
+            return pattern.replace("*", "").isEmpty();
         }
 
-        int i = pattern.lastIndexOf('*');
-        // doesn't find "*"
-        if (i == -1) {
-            return value.equals(pattern);
+        // Match every '*' as a wildcard. Two pointers with backtracking to
+        // the most recent '*': when a literal mismatches, let that '*'
+        // consume one more character and retry. This handles patterns with
+        // several wildcards (e.g. "a*b*c") and stops the literal parts
+        // around a '*' from overlapping (e.g. "ab*bc" must not match "abc").
+        int patternIndex = 0;
+        int valueIndex = 0;
+        int starIndex = -1;
+        int starValueIndex = 0;
+        while (valueIndex < value.length()) {
+            if (patternIndex < pattern.length() && pattern.charAt(patternIndex) == value.charAt(valueIndex)) {
+                patternIndex++;
+                valueIndex++;
+            } else if (patternIndex < pattern.length() && pattern.charAt(patternIndex) == '*') {
+                starIndex = patternIndex++;
+                starValueIndex = valueIndex;
+            } else if (starIndex != -1) {
+                patternIndex = starIndex + 1;
+                valueIndex = ++starValueIndex;
+            } else {
+                return false;
+            }
         }
-        // "*" is at the end
-        else if (i == pattern.length() - 1) {
-            return value.startsWith(pattern.substring(0, i));
+        while (patternIndex < pattern.length() && pattern.charAt(patternIndex) == '*') {
+            patternIndex++;
         }
-        // "*" is at the beginning
-        else if (i == 0) {
-            return value.endsWith(pattern.substring(i + 1));
-        }
-        // "*" is in the middle
-        else {
-            String prefix = pattern.substring(0, i);
-            String suffix = pattern.substring(i + 1);
-            return value.startsWith(prefix) && value.endsWith(suffix);
-        }
+        return patternIndex == pattern.length();
     }
 
     public static boolean isServiceKeyMatch(URL pattern, URL value) {
