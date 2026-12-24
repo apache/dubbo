@@ -390,6 +390,28 @@ class UrlUtilsTest {
     }
 
     @Test
+    void testIsMatchGlobPatternWithMultipleWildcards() {
+        // Every '*' is a wildcard, not only the last one.
+        assertTrue(UrlUtils.isMatchGlobPattern("a*b*c", "aXbYc"));
+        assertTrue(UrlUtils.isMatchGlobPattern("a*b*c", "abc"));
+        assertFalse(UrlUtils.isMatchGlobPattern("a*b*c", "aXcYb"));
+        assertTrue(UrlUtils.isMatchGlobPattern("*a*b*", "XaYbZ"));
+        assertTrue(UrlUtils.isMatchGlobPattern("10.*.1.*", "10.0.1.5"));
+        assertFalse(UrlUtils.isMatchGlobPattern("10.*.1.*", "10.0.2.5"));
+        assertTrue(UrlUtils.isMatchGlobPattern("a**b", "aXYZb"));
+        assertTrue(UrlUtils.isMatchGlobPattern("**", "value"));
+        assertTrue(UrlUtils.isMatchGlobPattern("**", ""));
+        assertFalse(UrlUtils.isMatchGlobPattern("a*", ""));
+        // The literal prefix and suffix around '*' must not overlap.
+        assertFalse(UrlUtils.isMatchGlobPattern("ab*bc", "abc"));
+        assertTrue(UrlUtils.isMatchGlobPattern("ab*bc", "abbc"));
+        assertTrue(UrlUtils.isMatchGlobPattern("ab*bc", "abXbc"));
+        // Matching must backtrack when an early '*' consumes too much.
+        assertTrue(UrlUtils.isMatchGlobPattern("a*a*a*b", "aaab"));
+        assertFalse(UrlUtils.isMatchGlobPattern("a*a*a*b", "aaa"));
+    }
+
+    @Test
     void testIsMatchUrlWithDefaultPrefix() {
         URL url = URL.valueOf("dubbo://127.0.0.1:20880/com.xxx.XxxService?default.version=1.0.0&default.group=test");
         assertEquals("1.0.0", url.getVersion());
