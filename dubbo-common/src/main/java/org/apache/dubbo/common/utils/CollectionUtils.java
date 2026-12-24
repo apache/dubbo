@@ -137,7 +137,7 @@ public class CollectionUtils {
             if (index == -1) {
                 map.put(item, "");
             } else {
-                map.put(item.substring(0, index), item.substring(index + 1));
+                map.put(item.substring(0, index), item.substring(index + separator.length()));
             }
         }
         return map;
