@@ -28,12 +28,14 @@ import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnBean;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnClass;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingClass;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.boot.web.client.RestTemplateBuilder;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.Import;
+import org.springframework.http.client.SimpleClientHttpRequestFactory;
 import org.springframework.web.client.RestTemplate;
 import org.springframework.web.reactive.function.client.WebClient;
 import zipkin2.Span;
@@ -56,7 +58,8 @@ class ZipkinConfigurations {
     @Import({
         UrlConnectionSenderConfiguration.class,
         WebClientSenderConfiguration.class,
-        RestTemplateSenderConfiguration.class
+        RestTemplateSenderConfiguration.class,
+        SimpleRestTemplateSenderConfiguration.class
     })
     static class SenderConfiguration {}
 
@@ -79,7 +82,7 @@ class ZipkinConfigurations {
     }
 
     @Configuration(proxyBeanMethods = false)
-    @ConditionalOnClass(RestTemplate.class)
+    @ConditionalOnClass({RestTemplate.class, RestTemplateBuilder.class})
     @EnableConfigurationProperties(DubboConfigurationProperties.class)
     static class RestTemplateSenderConfiguration {
 
@@ -107,6 +110,26 @@ class ZipkinConfigurations {
                 currentBuilder = customizer.customize(currentBuilder);
             }
             return currentBuilder;
+        }
+    }
+
+    // Spring Boot 4 moved RestTemplateBuilder, but Spring Web still provides RestTemplate.
+    @Configuration(proxyBeanMethods = false)
+    @ConditionalOnClass(RestTemplate.class)
+    @ConditionalOnMissingClass("org.springframework.boot.web.client.RestTemplateBuilder")
+    @EnableConfigurationProperties(DubboConfigurationProperties.class)
+    static class SimpleRestTemplateSenderConfiguration {
+
+        @Bean
+        @ConditionalOnMissingBean(Sender.class)
+        ZipkinRestTemplateSender restTemplateSender(DubboConfigurationProperties properties) {
+            ExporterConfig.ZipkinConfig zipkinConfig =
+                    properties.getTracing().getTracingExporter().getZipkinConfig();
+            SimpleClientHttpRequestFactory factory = new SimpleClientHttpRequestFactory();
+            factory.setConnectTimeout(
+                    Math.toIntExact(zipkinConfig.getConnectTimeout().toMillis()));
+            factory.setReadTimeout(Math.toIntExact(zipkinConfig.getReadTimeout().toMillis()));
+            return new ZipkinRestTemplateSender(zipkinConfig.getEndpoint(), new RestTemplate(factory));
         }
     }
 
