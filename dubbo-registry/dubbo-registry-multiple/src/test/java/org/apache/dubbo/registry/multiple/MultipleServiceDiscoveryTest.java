@@ -32,9 +32,12 @@ import org.apache.dubbo.rpc.model.ApplicationModel;
 
 import java.lang.reflect.Field;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.stream.Collectors;
 
 import com.google.common.collect.Sets;
 import org.junit.jupiter.api.Test;
@@ -42,6 +45,7 @@ import org.mockito.Mockito;
 
 import static org.apache.dubbo.common.constants.CommonConstants.REVISION_KEY;
 import static org.apache.dubbo.registry.client.metadata.ServiceInstanceMetadataUtils.EXPORTED_SERVICES_REVISION_PROPERTY_NAME;
+import static org.junit.jupiter.api.Assertions.assertEquals;
 
 public class MultipleServiceDiscoveryTest {
 
@@ -98,6 +102,51 @@ public class MultipleServiceDiscoveryTest {
         } catch (IllegalAccessException e) {
             throw new RuntimeException(e);
         }
+    }
+
+    @Test
+    public void testOnEventKeepsInstancesPerApplication() {
+        Set<String> serviceNames = Sets.newHashSet("app1", "app2");
+        MultipleServiceDiscovery.MultiServiceInstancesChangedListener listener =
+                new MultipleServiceDiscovery.MultiServiceInstancesChangedListener(
+                        serviceNames, Mockito.mock(ServiceDiscovery.class));
+        MultipleServiceDiscovery.SingleServiceInstancesChangedListener firstRegistryListener =
+                new MultipleServiceDiscovery.SingleServiceInstancesChangedListener(
+                        serviceNames, Mockito.mock(ServiceDiscovery.class), listener);
+        MultipleServiceDiscovery.SingleServiceInstancesChangedListener secondRegistryListener =
+                new MultipleServiceDiscovery.SingleServiceInstancesChangedListener(
+                        serviceNames, Mockito.mock(ServiceDiscovery.class), listener);
+        listener.putSingleListener("child.first", firstRegistryListener);
+        listener.putSingleListener("child.second", secondRegistryListener);
+
+        firstRegistryListener.onEvent(new ServiceInstancesChangedEvent(
+                "app1", buildInstances(Collections.<Object>singletonList("127.0.0.1:20880"))));
+        firstRegistryListener.onEvent(new ServiceInstancesChangedEvent(
+                "app2", buildInstances(Collections.<Object>singletonList("127.0.0.2:20880"))));
+        secondRegistryListener.onEvent(new ServiceInstancesChangedEvent(
+                "app2", buildInstances(Collections.<Object>singletonList("127.0.0.4:20880"))));
+        secondRegistryListener.onEvent(new ServiceInstancesChangedEvent(
+                "app1", buildInstances(Collections.<Object>singletonList("127.0.0.3:20880"))));
+
+        assertEquals(
+                Sets.newHashSet("127.0.0.1:20880", "127.0.0.3:20880"),
+                addresses(listener.getAllInstances().get("app1")));
+        assertEquals(
+                Sets.newHashSet("127.0.0.2:20880", "127.0.0.4:20880"),
+                addresses(listener.getAllInstances().get("app2")));
+
+        firstRegistryListener.onEvent(new ServiceInstancesChangedEvent("app1", Collections.emptyList()));
+
+        assertEquals(
+                Sets.newHashSet("127.0.0.3:20880"),
+                addresses(listener.getAllInstances().get("app1")));
+        assertEquals(
+                Sets.newHashSet("127.0.0.2:20880", "127.0.0.4:20880"),
+                addresses(listener.getAllInstances().get("app2")));
+    }
+
+    private static Set<String> addresses(List<ServiceInstance> instances) {
+        return instances.stream().map(ServiceInstance::getAddress).collect(Collectors.toSet());
     }
 
     static List<ServiceInstance> buildInstances(List<Object> rawURls) {
