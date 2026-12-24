@@ -497,6 +497,7 @@ public abstract class AbstractMetadataReport implements MetadataReport {
                 Executors.newScheduledThreadPool(0, new NamedThreadFactory("DubboMetadataReportRetryTimer", true));
         volatile ScheduledFuture retryScheduledFuture;
         final AtomicInteger retryCounter = new AtomicInteger(0);
+        private volatile boolean destroyed;
         // retry task schedule period
         long retryPeriod;
         // if no failed report, wait how many times to run retry task.
@@ -510,47 +511,72 @@ public abstract class AbstractMetadataReport implements MetadataReport {
         }
 
         void startRetryTask() {
-            if (retryScheduledFuture == null) {
+            if (retryScheduledFuture == null && !destroyed) {
                 synchronized (retryCounter) {
-                    if (retryScheduledFuture == null) {
-                        retryScheduledFuture = retryExecutor.scheduleWithFixedDelay(
-                                () -> {
-                                    // Check and connect to the metadata
-                                    try {
-                                        int times = retryCounter.incrementAndGet();
-                                        logger.info("start to retry task for metadata report. retry times:" + times);
-                                        if (retry() && times > retryTimesIfNonFail) {
-                                            cancelRetryTask();
-                                        }
-                                        if (times > retryLimit) {
-                                            cancelRetryTask();
-                                        }
-                                    } catch (Throwable t) { // Defensive fault tolerance
-                                        logger.error(
-                                                COMMON_UNEXPECTED_EXCEPTION,
-                                                "",
-                                                "",
-                                                "Unexpected error occur at failed retry, cause: " + t.getMessage(),
-                                                t);
-                                    }
-                                },
-                                500,
-                                retryPeriod,
-                                TimeUnit.MILLISECONDS);
+                    if (retryScheduledFuture == null && !destroyed) {
+                        scheduleRetryTask();
                     }
                 }
             }
         }
 
-        void cancelRetryTask() {
-            if (retryScheduledFuture != null) {
-                retryScheduledFuture.cancel(false);
+        // Must be called while holding the retryCounter lock.
+        private void scheduleRetryTask() {
+            retryScheduledFuture = retryExecutor.scheduleWithFixedDelay(
+                    () -> {
+                        // Check and connect to the metadata
+                        try {
+                            int times = retryCounter.incrementAndGet();
+                            logger.info("start to retry task for metadata report. retry times:" + times);
+                            if (retry() && times > retryTimesIfNonFail) {
+                                cancelRetryTask(false);
+                            } else if (times > retryLimit) {
+                                cancelRetryTask(true);
+                            }
+                        } catch (Throwable t) { // Defensive fault tolerance
+                            logger.error(
+                                    COMMON_UNEXPECTED_EXCEPTION,
+                                    "",
+                                    "",
+                                    "Unexpected error occur at failed retry, cause: " + t.getMessage(),
+                                    t);
+                        }
+                    },
+                    500,
+                    retryPeriod,
+                    TimeUnit.MILLISECONDS);
+        }
+
+        /**
+         * Cancels the current retry cycle so that a later failed report can start a fresh
+         * one. The retry executor stays alive until {@link #destroy()}.
+         *
+         * @param limitReached whether the cycle ends because the retry limit was exhausted;
+         *                     an idle cycle that ends with new failed reports already queued
+         *                     restarts immediately instead of dropping them
+         */
+        void cancelRetryTask(boolean limitReached) {
+            synchronized (retryCounter) {
+                if (retryScheduledFuture != null) {
+                    retryScheduledFuture.cancel(false);
+                    retryScheduledFuture = null;
+                }
+                retryCounter.set(0);
+                if (!limitReached && !destroyed && !failedReports.isEmpty()) {
+                    scheduleRetryTask();
+                }
             }
-            retryExecutor.shutdown();
         }
 
         void destroy() {
-            cancelRetryTask();
+            synchronized (retryCounter) {
+                destroyed = true;
+                if (retryScheduledFuture != null) {
+                    retryScheduledFuture.cancel(false);
+                    retryScheduledFuture = null;
+                }
+                retryExecutor.shutdown();
+            }
         }
 
         /**
