@@ -33,6 +33,13 @@ import org.junit.jupiter.api.Order;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestMethodOrder;
 
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.RETURNS_DEEP_STUBS;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
+
 @TestMethodOrder(MethodOrderer.OrderAnnotation.class)
 class AdaptiveLoadBalanceTest extends LoadBalanceBaseTest {
 
@@ -164,5 +171,19 @@ class AdaptiveLoadBalanceTest extends LoadBalanceBaseTest {
         Assertions.assertTrue(
                 Math.abs(sumInvoker5 / (weightMap.get(weightInvoker5) * ewma5) - expectWeightValue) < maxDeviation,
                 "select failed!");
+    }
+
+    @Test
+    void testSelectDoesNotCountRequest() {
+        AdaptiveMetrics metrics = mock(AdaptiveMetrics.class);
+        ApplicationModel applicationModel = mock(ApplicationModel.class, RETURNS_DEEP_STUBS);
+        when(applicationModel.getBeanFactory().getBean(AdaptiveMetrics.class)).thenReturn(metrics);
+
+        Invoker<?> selected =
+                new AdaptiveLoadBalance(applicationModel).select(weightInvokers, null, weightTestInvocation);
+
+        // the cluster may still discard this invoker, AdaptiveLoadBalanceFilter counts it once it is really invoked
+        Assertions.assertNotNull(selected);
+        verify(metrics, never()).addConsumerReq(anyString());
     }
 }
