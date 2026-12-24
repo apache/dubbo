@@ -20,7 +20,7 @@ import org.apache.dubbo.common.config.Environment;
 import org.apache.dubbo.common.config.configcenter.ConfigChangedEvent;
 import org.apache.dubbo.common.config.configcenter.ConfigurationListener;
 import org.apache.dubbo.common.config.configcenter.DynamicConfiguration;
-import org.apache.dubbo.common.logger.Logger;
+import org.apache.dubbo.common.logger.ErrorTypeAwareLogger;
 import org.apache.dubbo.common.logger.LoggerFactory;
 import org.apache.dubbo.common.utils.StringUtils;
 import org.apache.dubbo.rpc.model.ScopeModel;
@@ -29,6 +29,9 @@ import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+
+import static org.apache.dubbo.common.constants.LoggerCodeConstants.REGISTRY_ABSENCE;
+import static org.apache.dubbo.common.constants.LoggerCodeConstants.REGISTRY_FAILED_PARSE_DYNAMIC_CONFIG;
 
 /**
  *
@@ -45,7 +48,8 @@ import java.util.concurrent.ConcurrentHashMap;
  */
 public class DynamicConfigurationRoomWeightProvider implements RoomWeightProvider, ConfigurationListener {
 
-    private static final Logger logger = LoggerFactory.getLogger(DynamicConfigurationRoomWeightProvider.class);
+    private static final ErrorTypeAwareLogger logger =
+            LoggerFactory.getErrorTypeAwareLogger(DynamicConfigurationRoomWeightProvider.class);
 
     public static final String WEIGHT_CONFIG_GROUP = DynamicConfiguration.DEFAULT_GROUP;
 
@@ -69,7 +73,11 @@ public class DynamicConfigurationRoomWeightProvider implements RoomWeightProvide
                 env == null ? null : env.getDynamicConfiguration().orElse(null);
         if (dynamicConfiguration == null) {
             // No config center configured: weights stay empty, 100% preferred.
-            logger.warn("No config center configured: weights stay empty, 100% preferred");
+            logger.warn(
+                    REGISTRY_ABSENCE,
+                    "No config center configured",
+                    "",
+                    "No config center configured: weights stay empty, 100% preferred for key " + configKey);
             return;
         }
         try {
@@ -80,8 +88,13 @@ public class DynamicConfigurationRoomWeightProvider implements RoomWeightProvide
             // subscribe to configuration changes.
             dynamicConfiguration.addListener(configKey, WEIGHT_CONFIG_GROUP, this);
         } catch (Exception e) {
-            logger.warn("Failed to init room weights for key " + configKey + " from dynamic configuration: "
-                    + e.getMessage());
+            logger.warn(
+                    REGISTRY_FAILED_PARSE_DYNAMIC_CONFIG,
+                    "Failed to init room weights from dynamic configuration",
+                    "",
+                    "Failed to init room weights for key " + configKey + " from dynamic configuration: "
+                            + e.getMessage(),
+                    e);
         }
     }
 
@@ -147,7 +160,11 @@ public class DynamicConfigurationRoomWeightProvider implements RoomWeightProvide
             }
             int colon = entry.lastIndexOf(':');
             if (colon <= 0 || colon == entry.length() - 1) {
-                logger.warn("Skip malformed room weight entry: " + raw);
+                logger.warn(
+                        REGISTRY_FAILED_PARSE_DYNAMIC_CONFIG,
+                        "Malformed room weight entry",
+                        "",
+                        "Skip malformed room weight entry: " + raw);
                 continue;
             }
             String left = entry.substring(0, colon).trim();
@@ -155,21 +172,34 @@ public class DynamicConfigurationRoomWeightProvider implements RoomWeightProvide
             int weight;
             try {
                 if (weightStr.contains("#")) {
-                    weight = Integer.parseInt(weightStr.substring(0, weightStr.indexOf("#")).trim());
+                    weight = Integer.parseInt(
+                            weightStr.substring(0, weightStr.indexOf("#")).trim());
                 } else {
                     weight = Integer.parseInt(weightStr);
                 }
             } catch (NumberFormatException e) {
-                logger.warn("Skip non-numeric room weight for " + left + ": " + weightStr);
+                logger.warn(
+                        REGISTRY_FAILED_PARSE_DYNAMIC_CONFIG,
+                        "Non-numeric room weight",
+                        "",
+                        "Skip non-numeric room weight for " + left + ": " + weightStr);
                 continue;
             }
             if (weight < 0) {
-                logger.warn("Skip negative room weight for " + left + ": " + weight);
+                logger.warn(
+                        REGISTRY_FAILED_PARSE_DYNAMIC_CONFIG,
+                        "Negative room weight",
+                        "",
+                        "Skip negative room weight for " + left + ": " + weight);
                 continue;
             }
             if (weight > 100) {
-                logger.warn("The data center weight is greater than 100, The " + left + " current weight is " + weight
-                        + ". it will be set to 100 by default. ");
+                logger.warn(
+                        REGISTRY_FAILED_PARSE_DYNAMIC_CONFIG,
+                        "Room weight greater than 100",
+                        "",
+                        "The data center weight is greater than 100, The " + left + " current weight is " + weight
+                                + ". it will be set to 100 by default. ");
                 weight = 100;
             }
 
@@ -178,13 +208,23 @@ public class DynamicConfigurationRoomWeightProvider implements RoomWeightProvide
                 String method = left.substring(0, dot).trim();
                 String registryId = left.substring(dot + 1).trim();
                 if (method.isEmpty() || registryId.isEmpty()) {
-                    logger.warn("Skip malformed room weight entry: " + raw);
+                    logger.warn(
+                            REGISTRY_FAILED_PARSE_DYNAMIC_CONFIG,
+                            "Malformed room weight entry",
+                            "",
+                            "Skip malformed room weight entry: " + raw);
                     continue;
                 }
-                methodWeights.computeIfAbsent(method, k -> new LinkedHashMap<>()).put(registryId, weight);
+                methodWeights
+                        .computeIfAbsent(method, k -> new LinkedHashMap<>())
+                        .put(registryId, weight);
             } else {
                 if (left.isEmpty()) {
-                    logger.warn("Skip malformed room weight entry: " + raw);
+                    logger.warn(
+                            REGISTRY_FAILED_PARSE_DYNAMIC_CONFIG,
+                            "Malformed room weight entry",
+                            "",
+                            "Skip malformed room weight entry: " + raw);
                     continue;
                 }
                 interfaceWeights.put(left, weight);
@@ -195,6 +235,7 @@ public class DynamicConfigurationRoomWeightProvider implements RoomWeightProvide
         for (Map.Entry<String, Map<String, Integer>> e : methodWeights.entrySet()) {
             frozenMethods.put(e.getKey(), Collections.unmodifiableMap(e.getValue()));
         }
-        return new RoomWeightConfig(Collections.unmodifiableMap(interfaceWeights), Collections.unmodifiableMap(frozenMethods));
+        return new RoomWeightConfig(
+                Collections.unmodifiableMap(interfaceWeights), Collections.unmodifiableMap(frozenMethods));
     }
 }

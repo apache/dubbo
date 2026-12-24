@@ -35,7 +35,7 @@ import org.junit.jupiter.api.Test;
 
 import static org.apache.dubbo.common.constants.CommonConstants.INTERFACE_KEY;
 import static org.apache.dubbo.common.constants.CommonConstants.PREFERRED_KEY;
-import static org.apache.dubbo.common.constants.RegistryConstants.REGISTRY_CLUSTER_KEY;
+import static org.apache.dubbo.rpc.Constants.ID_KEY;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -48,10 +48,9 @@ class PreferredTrafficClusterInvokerTest {
     private Directory directory = mock(Directory.class);
     private Invocation invocation = mock(Invocation.class);
 
-    private URL primaryRegUrl = URL.valueOf("registry://primary")
-            .addParameter(PREFERRED_KEY, true)
-            .addParameter(REGISTRY_CLUSTER_KEY, "primary");
-    private URL backupRegUrl = URL.valueOf("registry://backup").addParameter(REGISTRY_CLUSTER_KEY, "backup");
+    private URL primaryRegUrl =
+            URL.valueOf("registry://primary").addParameter(PREFERRED_KEY, true).addParameter(ID_KEY, "primary");
+    private URL backupRegUrl = URL.valueOf("registry://backup").addParameter(ID_KEY, "backup");
     private URL consumerUrl = URL.valueOf("test://test").addParameter(INTERFACE_KEY, "com.foo.BarService");
 
     private ClusterInvoker primary = mock(ClusterInvoker.class);
@@ -164,11 +163,9 @@ class PreferredTrafficClusterInvokerTest {
 
         ClusterInvoker backupA = mock(ClusterInvoker.class);
         ClusterInvoker backupB = mock(ClusterInvoker.class);
-        given(backupA.getRegistryUrl())
-                .willReturn(URL.valueOf("registry://a").addParameter(REGISTRY_CLUSTER_KEY, "backupA"));
+        given(backupA.getRegistryUrl()).willReturn(URL.valueOf("registry://a").addParameter(ID_KEY, "backupA"));
         given(backupA.invoke(invocation)).willReturn(new AppResponse("backupA"));
-        given(backupB.getRegistryUrl())
-                .willReturn(URL.valueOf("registry://b").addParameter(REGISTRY_CLUSTER_KEY, "backupB"));
+        given(backupB.getRegistryUrl()).willReturn(URL.valueOf("registry://b").addParameter(ID_KEY, "backupB"));
         given(backupB.invoke(invocation)).willReturn(new AppResponse("backupB"));
         given(invocation.getMethodName()).willReturn("anyMethod");
         List<Invoker> invokers = java.util.Arrays.asList(primary, backupA, backupB);
@@ -209,11 +206,9 @@ class PreferredTrafficClusterInvokerTest {
 
         ClusterInvoker backupA = mock(ClusterInvoker.class);
         ClusterInvoker backupB = mock(ClusterInvoker.class);
-        given(backupA.getRegistryUrl())
-                .willReturn(URL.valueOf("registry://a").addParameter(REGISTRY_CLUSTER_KEY, "backupA"));
+        given(backupA.getRegistryUrl()).willReturn(URL.valueOf("registry://a").addParameter(ID_KEY, "backupA"));
         given(backupA.invoke(invocation)).willReturn(new AppResponse("backupA"));
-        given(backupB.getRegistryUrl())
-                .willReturn(URL.valueOf("registry://b").addParameter(REGISTRY_CLUSTER_KEY, "backupB"));
+        given(backupB.getRegistryUrl()).willReturn(URL.valueOf("registry://b").addParameter(ID_KEY, "backupB"));
         given(backupB.invoke(invocation)).willReturn(new AppResponse("backupB"));
         given(invocation.getMethodName()).willReturn("anyMethod");
         PreferredTrafficClusterInvoker invoker = newInvoker(cfg);

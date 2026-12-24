@@ -18,7 +18,7 @@ package org.apache.dubbo.rpc.cluster.support.registry.dynamic;
 
 import org.apache.dubbo.common.URL;
 import org.apache.dubbo.common.extension.ExtensionLoader;
-import org.apache.dubbo.common.logger.Logger;
+import org.apache.dubbo.common.logger.ErrorTypeAwareLogger;
 import org.apache.dubbo.common.logger.LoggerFactory;
 import org.apache.dubbo.common.utils.StringUtils;
 import org.apache.dubbo.rpc.Constants;
@@ -35,6 +35,7 @@ import java.util.List;
 import java.util.concurrent.ThreadLocalRandom;
 
 import static org.apache.dubbo.common.constants.CommonConstants.PREFERRED_KEY;
+import static org.apache.dubbo.common.constants.LoggerCodeConstants.CLUSTER_FAILED_SITE_SELECTION;
 import static org.apache.dubbo.rpc.cluster.support.registry.dynamic.RoomWeightConfig.DEFAULT_SC;
 
 /**
@@ -52,7 +53,8 @@ import static org.apache.dubbo.rpc.cluster.support.registry.dynamic.RoomWeightCo
  */
 public class PreferredTrafficClusterInvoker<T> extends AbstractClusterInvoker<T> {
 
-    private static final Logger logger = LoggerFactory.getLogger(PreferredTrafficClusterInvoker.class);
+    private static final ErrorTypeAwareLogger logger =
+            LoggerFactory.getErrorTypeAwareLogger(PreferredTrafficClusterInvoker.class);
 
     private static final int TOTAL = 100;
 
@@ -110,8 +112,12 @@ public class PreferredTrafficClusterInvoker<T> extends AbstractClusterInvoker<T>
             if (registryUrl.getParameter(PREFERRED_KEY, false)) {
                 // remember the preferred room; its weight is resolved after the sum
                 if (preferredInvoker != null && logger.isWarnEnabled()) {
-                    logger.warn("Multiple preferred registries found for " + serviceKey + "; the last one wins: "
-                            + registryUrl);
+                    logger.warn(
+                            CLUSTER_FAILED_SITE_SELECTION,
+                            "Multiple preferred registries found",
+                            "",
+                            "Multiple preferred registries found for " + serviceKey + "; the last one wins: "
+                                    + registryUrl);
                 }
                 preferredInvoker = clusterInvoker;
                 continue;
