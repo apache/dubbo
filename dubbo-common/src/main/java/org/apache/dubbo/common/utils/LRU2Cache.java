@@ -19,6 +19,7 @@ package org.apache.dubbo.common.utils;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.Objects;
 import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Function;
@@ -99,6 +100,7 @@ public class LRU2Cache<K, V> extends LinkedHashMap<K, V> {
 
     @Override
     public V computeIfAbsent(K key, Function<? super K, ? extends V> fn) {
+        Objects.requireNonNull(fn);
         V value = get(key);
         if (value == null) {
             value = fn.apply(key);
