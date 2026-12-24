@@ -214,8 +214,9 @@ public class MultipleServiceDiscovery implements ServiceDiscovery {
         public void onEvent(ServiceInstancesChangedEvent event) {
             List<ServiceInstance> serviceInstances = new ArrayList<>();
             for (SingleServiceInstancesChangedListener singleListener : singleListenerMap.values()) {
-                if (null != singleListener.event && null != singleListener.event.getServiceInstances()) {
-                    for (ServiceInstance serviceInstance : singleListener.event.getServiceInstances()) {
+                ServiceInstancesChangedEvent singleEvent = singleListener.getEvent(event.getServiceName());
+                if (null != singleEvent && null != singleEvent.getServiceInstances()) {
+                    for (ServiceInstance serviceInstance : singleEvent.getServiceInstances()) {
                         if (!serviceInstances.contains(serviceInstance)) {
                             serviceInstances.add(serviceInstance);
                         }
@@ -238,7 +239,7 @@ public class MultipleServiceDiscovery implements ServiceDiscovery {
 
     protected static class SingleServiceInstancesChangedListener extends ServiceInstancesChangedListener {
         private final MultiServiceInstancesChangedListener multiListener;
-        volatile ServiceInstancesChangedEvent event;
+        private final ConcurrentMap<String, ServiceInstancesChangedEvent> events = new ConcurrentHashMap<>();
 
         public SingleServiceInstancesChangedListener(
                 Set<String> serviceNames,
@@ -250,10 +251,14 @@ public class MultipleServiceDiscovery implements ServiceDiscovery {
 
         @Override
         public void onEvent(ServiceInstancesChangedEvent event) {
-            this.event = event;
+            events.put(event.getServiceName(), event);
             if (multiListener != null) {
                 multiListener.onEvent(event);
             }
+        }
+
+        public ServiceInstancesChangedEvent getEvent(String serviceName) {
+            return events.get(serviceName);
         }
     }
 }
