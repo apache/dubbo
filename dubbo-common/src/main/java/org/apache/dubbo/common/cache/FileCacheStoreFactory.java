@@ -182,12 +182,13 @@ public final class FileCacheStoreFactory {
         File lockFile = new File(fileName + ".lock");
 
         FileLock dirLock;
+        FileChannel lockFileChannel = null;
         try {
             lockFile.createNewFile();
             if (!lockFile.exists()) {
                 throw new AssertionError("Failed to create lock file " + lockFile);
             }
-            FileChannel lockFileChannel = new RandomAccessFile(lockFile, "rw").getChannel();
+            lockFileChannel = new RandomAccessFile(lockFile, "rw").getChannel();
             dirLock = lockFileChannel.tryLock();
         } catch (OverlappingFileLockException ofle) {
             dirLock = null;
@@ -196,6 +197,13 @@ public final class FileCacheStoreFactory {
         }
 
         if (dirLock == null) {
+            if (lockFileChannel != null) {
+                try {
+                    lockFileChannel.close();
+                } catch (IOException ignored) {
+                    // ignore
+                }
+            }
             throw new PathNotExclusiveException(
                     fileName + " is not exclusive. Maybe multiple Dubbo instances are using the same folder.");
         }

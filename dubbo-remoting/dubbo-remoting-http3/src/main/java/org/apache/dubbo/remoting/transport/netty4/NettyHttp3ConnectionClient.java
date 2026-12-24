@@ -89,12 +89,13 @@ public final class NettyHttp3ConnectionClient extends AbstractNettyConnectionCli
         nettyDatagramChannel.closeFuture().addListener(channelFuture -> datagramChannel.set(null));
 
         NettyConnectionHandler connectionHandler = new NettyConnectionHandler(this);
+        Http3GoAwayHandler goAwayHandler = new Http3GoAwayHandler(connectionHandler);
         bootstrap = QuicChannel.newBootstrap(nettyDatagramChannel)
                 .handler(new ChannelInitializer<QuicChannel>() {
                     @Override
                     protected void initChannel(QuicChannel ch) {
                         ChannelPipeline pipeline = ch.pipeline();
-                        pipeline.addLast(new Http3ClientConnectionHandler());
+                        pipeline.addLast(new Http3ClientConnectionHandler(goAwayHandler, null, null, null, true));
                         pipeline.addLast(Constants.CONNECTION_HANDLER_NAME, connectionHandler);
                         pipelineConfigurator.accept(pipeline);
                         ch.closeFuture().addListener(channelFuture -> onDisconnected(ch));

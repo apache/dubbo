@@ -21,6 +21,8 @@ import org.apache.dubbo.common.config.Configuration;
 import org.apache.dubbo.common.constants.LoggerCodeConstants;
 import org.apache.dubbo.common.logger.FluentLogger;
 import org.apache.dubbo.common.utils.ClassUtils;
+import org.apache.dubbo.config.context.ConfigManager;
+import org.apache.dubbo.config.nested.TripleConfig;
 import org.apache.dubbo.remoting.ChannelHandler;
 import org.apache.dubbo.remoting.RemotingException;
 import org.apache.dubbo.remoting.RemotingServer;
@@ -112,6 +114,7 @@ public final class Http3Exchanger {
         NettyHttp3ProtocolSelectorHandler selectorHandler =
                 new NettyHttp3ProtocolSelectorHandler(url, ScopeModelUtil.getFrameworkModel(url.getScopeModel()));
         return pipeline -> {
+            TripleConfig tripleConfig = ConfigManager.getProtocolOrDefault(url).getTripleOrDefault();
             pipeline.addLast(new Http3ServerConnectionHandler(new ChannelInitializer<QuicStreamChannel>() {
                 @Override
                 protected void initChannel(QuicStreamChannel ch) {
@@ -122,7 +125,8 @@ public final class Http3Exchanger {
                             .addLast(selectorHandler);
                 }
             }));
-            pipeline.addLast(new Http3TripleServerConnectionHandler());
+            pipeline.addLast(new Http3TripleServerConnectionHandler(
+                    tripleConfig.getMaxConnectionAgeOrDefault(), tripleConfig.getMaxConnectionAgeGraceOrDefault()));
         };
     }
 

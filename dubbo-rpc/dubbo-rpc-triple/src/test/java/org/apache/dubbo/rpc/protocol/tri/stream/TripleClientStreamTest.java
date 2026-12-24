@@ -288,6 +288,7 @@ class TripleClientStreamTest {
                 http2StreamChannel);
         // initStream() never ran, so streamChannelFuture is still null: cancelling
         // must be a no-op instead of throwing and masking the original failure.
+        Assertions.assertFalse(stream.isReady());
         Assertions.assertTrue(stream.cancelByLocal(TriRpcStatus.CANCELLED).isSuccess());
         verify(writeQueue, times(0)).enqueue(any(CancelQueueCommand.class));
         channel.finishAndReleaseAll();
