@@ -102,7 +102,9 @@ public class LRU2Cache<K, V> extends LinkedHashMap<K, V> {
         V value = get(key);
         if (value == null) {
             value = fn.apply(key);
-            put(key, value);
+            if (value != null) {
+                put(key, value);
+            }
         }
         return value;
     }

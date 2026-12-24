@@ -21,9 +21,35 @@ import org.junit.jupiter.api.Test;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.equalTo;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class LRU2CacheTest {
+    @Test
+    void testNullComputationsDoNotEvictCachedEntry() {
+        LRU2Cache<String, Integer> cache = new LRU2Cache<>(1);
+        cache.put("live", 1);
+        cache.put("live", 1);
+
+        assertNull(cache.computeIfAbsent("missing", key -> null));
+        assertNull(cache.computeIfAbsent("missing", key -> null));
+
+        assertFalse(cache.containsKey("missing"));
+        assertThat(cache.get("live"), equalTo(1));
+    }
+
+    @Test
+    void testNullComputationDoesNotCountTowardsPromotion() {
+        LRU2Cache<String, Integer> cache = new LRU2Cache<>(1);
+        assertNull(cache.computeIfAbsent("key", key -> null));
+
+        assertThat(cache.computeIfAbsent("key", key -> 1), equalTo(1));
+        assertFalse(cache.containsKey("key"));
+
+        assertThat(cache.computeIfAbsent("key", key -> 2), equalTo(2));
+        assertThat(cache.get("key"), equalTo(2));
+    }
+
     @Test
     void testCache() {
         LRU2Cache<String, Integer> cache = new LRU2Cache<String, Integer>(3);
