@@ -259,6 +259,55 @@ class PojoUtilsTest {
         assertEquals(((Person[]) o)[1], person2);
     }
 
+    public List<Person> getListPersonType() {
+        return null;
+    }
+
+    public List<List<Person>> getNestedListPersonType() {
+        return null;
+    }
+
+    @Test
+    void testArrayToCollectionUsesGenericElementType() throws Exception {
+        Map<String, Object> person1 = new HashMap<>();
+        person1.put("name", "person1");
+        person1.put("age", 21);
+        Map<String, Object> person2 = new HashMap<>();
+        person2.put("name", "person2");
+        person2.put("age", 22);
+
+        Object o = PojoUtils.realize(new Object[] {person1, person2}, List.class, getType("getListPersonType"));
+
+        assertTrue(o instanceof List);
+        List<?> list = (List<?>) o;
+        assertEquals(2, list.size());
+        assertTrue(list.get(0) instanceof Person);
+        assertEquals("person1", ((Person) list.get(0)).getName());
+        assertEquals(21, ((Person) list.get(0)).getAge());
+        assertTrue(list.get(1) instanceof Person);
+        assertEquals("person2", ((Person) list.get(1)).getName());
+        assertEquals(22, ((Person) list.get(1)).getAge());
+    }
+
+    @Test
+    void testArrayToCollectionUsesNestedGenericElementType() throws Exception {
+        Map<String, Object> person = new HashMap<>();
+        person.put("name", "person1");
+        person.put("age", 21);
+
+        Object o =
+                PojoUtils.realize(new Object[] {Arrays.asList(person)}, List.class, getType("getNestedListPersonType"));
+
+        assertTrue(o instanceof List);
+        List<?> outer = (List<?>) o;
+        assertEquals(1, outer.size());
+        assertTrue(outer.get(0) instanceof List);
+        List<?> inner = (List<?>) outer.get(0);
+        assertEquals(1, inner.size());
+        assertTrue(inner.get(0) instanceof Person);
+        assertEquals("person1", ((Person) inner.get(0)).getName());
+    }
+
     @Test
     void testMapToEnum() throws Exception {
         Map map = new HashMap();
