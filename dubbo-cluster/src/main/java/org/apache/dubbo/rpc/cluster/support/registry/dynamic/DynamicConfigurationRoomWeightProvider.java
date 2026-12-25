@@ -30,7 +30,6 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 
-import static org.apache.dubbo.common.constants.LoggerCodeConstants.REGISTRY_ABSENCE;
 import static org.apache.dubbo.common.constants.LoggerCodeConstants.REGISTRY_FAILED_PARSE_DYNAMIC_CONFIG;
 
 /**
@@ -74,7 +73,7 @@ public class DynamicConfigurationRoomWeightProvider implements RoomWeightProvide
         if (dynamicConfiguration == null) {
             // No config center configured: weights stay empty, 100% preferred.
             logger.warn(
-                    REGISTRY_ABSENCE,
+                    REGISTRY_FAILED_PARSE_DYNAMIC_CONFIG,
                     "No config center configured",
                     "",
                     "No config center configured: weights stay empty, 100% preferred for key " + configKey);

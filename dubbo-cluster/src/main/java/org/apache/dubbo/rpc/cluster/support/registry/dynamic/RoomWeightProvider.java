@@ -27,7 +27,7 @@ import org.apache.dubbo.rpc.model.ScopeModel;
  * <h3>Contract</h3>
  * <ul>
  *   <li>The map key is the <em>registry cluster id</em> — the value of the
- *       {@code REGISTRY_CLUSTER} url parameter on each sub {@code ClusterInvoker}'s
+ *       {@code id} url parameter on each sub {@code ClusterInvoker}'s
  *       {@code getRegistryUrl()} (from {@code RegistryConfig#getId()}, e.g.
  *       {@code "backup"}).</li>
  *   <li>The value is the traffic percentage (out of 100) to route to that room.</li>
