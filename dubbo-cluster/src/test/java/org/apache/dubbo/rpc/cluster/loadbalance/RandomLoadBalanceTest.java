@@ -16,14 +16,20 @@
  */
 package org.apache.dubbo.rpc.cluster.loadbalance;
 
+import org.apache.dubbo.common.URL;
 import org.apache.dubbo.rpc.Invoker;
 import org.apache.dubbo.rpc.RpcStatus;
 
+import java.util.Arrays;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicLong;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+
+import static org.mockito.BDDMockito.given;
+import static org.mockito.Mockito.mock;
 
 /**
  * RandomLoadBalance Test
@@ -82,5 +88,24 @@ class RandomLoadBalanceTest extends LoadBalanceBaseTest {
 
         // 1 : 9 : 6
         Assertions.assertEquals(sumInvoker1 + sumInvoker2 + sumInvoker3, loop, "select failed!");
+    }
+
+    @Test
+    void testSelectByWeightWhenFirstInvokerHasNoWeight() {
+        // The first invoker carries neither weight nor timestamp, while the
+        // others are drained with weight=0. Weighted selection must still
+        // apply, so the drained invokers must never be selected.
+        Invoker<Object> plain = mock(Invoker.class);
+        given(plain.getUrl()).willReturn(URL.valueOf("test://127.0.0.1:1/DemoService"));
+        Invoker<Object> drained1 = mock(Invoker.class);
+        given(drained1.getUrl()).willReturn(URL.valueOf("test://127.0.0.1:2/DemoService?weight=0"));
+        Invoker<Object> drained2 = mock(Invoker.class);
+        given(drained2.getUrl()).willReturn(URL.valueOf("test://127.0.0.1:3/DemoService?weight=0"));
+        List<Invoker<Object>> weightedInvokers = Arrays.asList(plain, drained1, drained2);
+
+        RandomLoadBalance lb = new RandomLoadBalance();
+        for (int i = 0; i < 100; i++) {
+            Assertions.assertSame(plain, lb.select(weightedInvokers, null, invocation));
+        }
     }
 }
