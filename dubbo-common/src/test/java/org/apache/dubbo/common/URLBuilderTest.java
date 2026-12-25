@@ -91,6 +91,13 @@ class URLBuilderTest {
         url2 = URLBuilder.from(url1).setAddress("newHost2:" + port2).build();
         assertThat(url2.getHost(), equalTo("newHost2"));
         assertThat(url2.getPort(), equalTo(port2));
+
+        url2 = URLBuilder.from(url1).setAddress("[2001:db8::1]").build();
+        assertThat(url2.getHost(), equalTo("[2001:db8::1]"));
+        assertThat(url2.getPort(), equalTo(20880));
+        url2 = URLBuilder.from(url1).setAddress("[2001:db8::1]:" + port2).build();
+        assertThat(url2.getHost(), equalTo("[2001:db8::1]"));
+        assertThat(url2.getPort(), equalTo(port2));
     }
 
     @Test
