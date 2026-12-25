@@ -19,10 +19,17 @@ package org.apache.dubbo.common.version;
 import org.apache.dubbo.common.Version;
 import org.apache.dubbo.common.constants.CommonConstants;
 
+import java.io.ByteArrayOutputStream;
 import java.io.FileInputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.lang.reflect.InvocationTargetException;
 import java.net.URL;
+import java.net.URLConnection;
+import java.net.URLStreamHandler;
+import java.security.CodeSource;
+import java.security.ProtectionDomain;
+import java.security.cert.Certificate;
 import java.util.Enumeration;
 
 import org.junit.jupiter.api.Assertions;
@@ -104,6 +111,67 @@ class VersionTest {
         Class<?> versionClass = reloadVersionClass();
         Assertions.assertEquals(
                 "1.0.0", versionClass.getDeclaredMethod("getVersion").invoke(null));
+    }
+
+    @Test
+    void testGetVersionFromNestedJar() throws Exception {
+        Assertions.assertEquals(
+                "1.1",
+                Version.getVersion(
+                        loadClassWithCodeSource("jar:nested:/app/provider-2.0.jar/!BOOT-INF/lib/api-1.1.jar!/"),
+                        "1.0"));
+    }
+
+    @Test
+    void testGetVersionFromPlainJarAndClassesDirectory() throws Exception {
+        Assertions.assertEquals("1.1", Version.getVersion(loadClassWithCodeSource("file:/app/api-1.1.jar"), "1.0"));
+        Assertions.assertEquals("1.0", Version.getVersion(loadClassWithCodeSource("file:/app/target/classes/"), "1.0"));
+    }
+
+    private static Class<?> loadClassWithCodeSource(String location) throws Exception {
+        String className = VersionTest.class.getName();
+        byte[] bytes;
+        try (InputStream inputStream =
+                VersionTest.class.getResourceAsStream("/" + className.replace('.', '/') + ".class")) {
+            ByteArrayOutputStream outputStream = new ByteArrayOutputStream();
+            byte[] buffer = new byte[4096];
+            int length;
+            while ((length = inputStream.read(buffer)) != -1) {
+                outputStream.write(buffer, 0, length);
+            }
+            bytes = outputStream.toByteArray();
+        }
+        URL url = new URL(null, location, new URLStreamHandler() {
+            @Override
+            protected URLConnection openConnection(URL u) throws IOException {
+                throw new UnsupportedOperationException();
+            }
+        });
+        ProtectionDomain protectionDomain = new ProtectionDomain(new CodeSource(url, (Certificate[]) null), null);
+        ClassLoader loader = new ClassLoader(VersionTest.class.getClassLoader()) {
+            @Override
+            protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
+                synchronized (getClassLoadingLock(name)) {
+                    Class<?> loaded = findLoadedClass(name);
+                    if (loaded == null) {
+                        loaded = className.equals(name) ? findClass(name) : super.loadClass(name, false);
+                    }
+                    if (resolve) {
+                        resolveClass(loaded);
+                    }
+                    return loaded;
+                }
+            }
+
+            @Override
+            protected Class<?> findClass(String name) throws ClassNotFoundException {
+                if (className.equals(name)) {
+                    return defineClass(name, bytes, 0, bytes.length, protectionDomain);
+                }
+                return super.findClass(name);
+            }
+        };
+        return loader.loadClass(className);
     }
 
     private static Class<?> reloadVersionClass() throws ClassNotFoundException {
