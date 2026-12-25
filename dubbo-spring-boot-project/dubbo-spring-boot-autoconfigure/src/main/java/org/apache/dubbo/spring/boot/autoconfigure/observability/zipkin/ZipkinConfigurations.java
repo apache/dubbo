@@ -21,6 +21,7 @@ import org.apache.dubbo.spring.boot.autoconfigure.DubboConfigurationProperties;
 import org.apache.dubbo.spring.boot.autoconfigure.observability.zipkin.customizer.ZipkinRestTemplateBuilderCustomizer;
 import org.apache.dubbo.spring.boot.autoconfigure.observability.zipkin.customizer.ZipkinWebClientBuilderCustomizer;
 
+import java.time.Duration;
 import java.util.concurrent.atomic.AtomicReference;
 
 import io.opentelemetry.exporter.zipkin.ZipkinSpanExporter;
@@ -53,6 +54,16 @@ import static org.apache.dubbo.spring.boot.autoconfigure.observability.Observabi
  */
 class ZipkinConfigurations {
 
+    private static final Duration MAX_TIMEOUT = Duration.ofMillis(Integer.MAX_VALUE);
+
+    static int timeoutMillis(Duration timeout) {
+        if (timeout.isNegative()) {
+            throw new IllegalArgumentException("Zipkin timeout must not be negative");
+        }
+        // Compare before converting since even Duration.toMillis() can overflow.
+        return timeout.compareTo(MAX_TIMEOUT) > 0 ? Integer.MAX_VALUE : (int) timeout.toMillis();
+    }
+
     @Configuration(proxyBeanMethods = false)
     @ConditionalOnProperty(prefix = DUBBO_TRACING_ZIPKIN_CONFIG_PREFIX, name = "endpoint")
     @Import({
@@ -74,8 +85,8 @@ class ZipkinConfigurations {
             URLConnectionSender.Builder builder = URLConnectionSender.newBuilder();
             ExporterConfig.ZipkinConfig zipkinConfig =
                     properties.getTracing().getTracingExporter().getZipkinConfig();
-            builder.connectTimeout((int) zipkinConfig.getConnectTimeout().toMillis());
-            builder.readTimeout((int) zipkinConfig.getReadTimeout().toMillis());
+            builder.connectTimeout(timeoutMillis(zipkinConfig.getConnectTimeout()));
+            builder.readTimeout(timeoutMillis(zipkinConfig.getReadTimeout()));
             builder.endpoint(zipkinConfig.getEndpoint());
             return builder.build();
         }
@@ -126,9 +137,8 @@ class ZipkinConfigurations {
             ExporterConfig.ZipkinConfig zipkinConfig =
                     properties.getTracing().getTracingExporter().getZipkinConfig();
             SimpleClientHttpRequestFactory factory = new SimpleClientHttpRequestFactory();
-            factory.setConnectTimeout(
-                    Math.toIntExact(zipkinConfig.getConnectTimeout().toMillis()));
-            factory.setReadTimeout(Math.toIntExact(zipkinConfig.getReadTimeout().toMillis()));
+            factory.setConnectTimeout(timeoutMillis(zipkinConfig.getConnectTimeout()));
+            factory.setReadTimeout(timeoutMillis(zipkinConfig.getReadTimeout()));
             return new ZipkinRestTemplateSender(zipkinConfig.getEndpoint(), new RestTemplate(factory));
         }
     }

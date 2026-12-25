@@ -21,6 +21,7 @@ import org.apache.dubbo.spring.boot.autoconfigure.observability.zipkin.ZipkinCon
 import org.apache.dubbo.spring.boot.autoconfigure.observability.zipkin.customizer.ZipkinWebClientBuilderCustomizer;
 
 import java.net.InetSocketAddress;
+import java.time.Duration;
 import java.util.Collections;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
@@ -47,6 +48,7 @@ import zipkin2.reporter.urlconnection.URLConnectionSender;
 
 import static org.apache.dubbo.spring.boot.autoconfigure.observability.ObservabilityUtils.DUBBO_TRACING_ZIPKIN_CONFIG_PREFIX;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatIllegalArgumentException;
 import static org.mockito.Mockito.mock;
 
 class ZipkinAutoConfigurationTest {
@@ -103,6 +105,35 @@ class ZipkinAutoConfigurationTest {
         } finally {
             server.stop(0);
         }
+    }
+
+    @Test
+    void createsRestTemplateSenderWithTimeoutsBeyondIntegerRange() {
+        senderRunner
+                .withClassLoader(new FilteredClassLoader(URL_SENDER, WEB_CLIENT, LEGACY_BUILDER))
+                .withPropertyValues(
+                        ENDPOINT + LOCAL_ENDPOINT,
+                        DUBBO_TRACING_ZIPKIN_CONFIG_PREFIX + ".connect-timeout=2147483648ms",
+                        DUBBO_TRACING_ZIPKIN_CONFIG_PREFIX + ".read-timeout=30d")
+                .run(context -> assertThat(context).hasSingleBean(ZipkinRestTemplateSender.class));
+    }
+
+    @Test
+    void capsTimeoutsBeforeConvertingToMilliseconds() {
+        assertThat(ZipkinConfigurations.timeoutMillis(Duration.ZERO)).isZero();
+        assertThat(ZipkinConfigurations.timeoutMillis(Duration.ofSeconds(3))).isEqualTo(3000);
+        Duration limit = Duration.ofMillis(Integer.MAX_VALUE);
+        assertThat(ZipkinConfigurations.timeoutMillis(limit)).isEqualTo(Integer.MAX_VALUE);
+        assertThat(ZipkinConfigurations.timeoutMillis(limit.plusMillis(1))).isEqualTo(Integer.MAX_VALUE);
+        assertThat(ZipkinConfigurations.timeoutMillis(Duration.ofSeconds(Long.MAX_VALUE)))
+                .isEqualTo(Integer.MAX_VALUE);
+    }
+
+    @Test
+    void rejectsNegativeTimeouts() {
+        assertThatIllegalArgumentException()
+                .isThrownBy(() -> ZipkinConfigurations.timeoutMillis(Duration.ofMillis(-1)))
+                .withMessageContaining("Zipkin timeout");
     }
 
     @Test
