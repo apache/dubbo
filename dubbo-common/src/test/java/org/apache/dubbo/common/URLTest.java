@@ -1156,6 +1156,14 @@ class URLTest {
         assertEquals("[::1]:2181", URL.appendDefaultPort("[::1]", 2181));
         assertEquals("[::1]:2181", URL.appendDefaultPort("[::1]:0", 2181));
         assertEquals("[::1]:20880", URL.appendDefaultPort("[::1]:20880", 2181));
+
+        URL base = URL.valueOf("dubbo://10.20.130.230:20880/com.foo.Bar");
+        URL bracketed = base.setAddress("[2001:db8::1]");
+        assertEquals("[2001:db8::1]", bracketed.getHost());
+        assertEquals(20880, bracketed.getPort());
+        URL bracketedWithPort = base.setAddress("[2001:db8::1]:20881");
+        assertEquals("[2001:db8::1]", bracketedWithPort.getHost());
+        assertEquals(20881, bracketedWithPort.getPort());
     }
 
     @Test
