@@ -20,9 +20,11 @@ import java.util.Map;
 
 import org.junit.jupiter.api.Test;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assertions.fail;
 
 class LRUCacheMappingFunctionTest {
     @Test
@@ -52,5 +54,14 @@ class LRUCacheMappingFunctionTest {
         assertFalse(cache.containsKey("first"));
         assertTrue(cache.containsKey("second"));
         assertTrue(cache.containsKey("third"));
+
+        // A valid hit must refresh access order without running the mapping function.
+        Integer value = cache.computeIfAbsent("second", key -> fail("Unexpected computation on a hit"));
+        assertEquals(Integer.valueOf(2), value);
+        cache.put("fourth", 4);
+        cache.put("fourth", 4);
+        assertTrue(cache.containsKey("second"));
+        assertFalse(cache.containsKey("third"));
+        assertTrue(cache.containsKey("fourth"));
     }
 }
