@@ -244,8 +244,15 @@ public final class Version {
                 return defaultVersion;
             }
             String file = location.getFile();
-            if (!StringUtils.isEmpty(file) && file.endsWith(".jar")) {
-                version = getFromFile(file);
+            if (!StringUtils.isEmpty(file)) {
+                // Spring Boot nested JAR URLs end with the archive-root separator "!/", e.g.
+                // jar:nested:/app/provider.jar/!BOOT-INF/lib/api-1.1.jar!/
+                if (file.endsWith("!/")) {
+                    file = file.substring(0, file.length() - 2);
+                }
+                if (file.endsWith(".jar")) {
+                    version = getFromFile(file);
+                }
             }
 
             // return default version if no version info is found
