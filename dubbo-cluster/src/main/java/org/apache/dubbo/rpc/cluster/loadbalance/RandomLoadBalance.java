@@ -106,24 +106,32 @@ public class RandomLoadBalance extends AbstractLoadBalance {
     }
 
     private <T> boolean needWeightLoadBalance(List<Invoker<T>> invokers, Invocation invocation) {
-        Invoker<T> invoker = invokers.get(0);
-        URL invokerUrl = invoker.getUrl();
-        if (invoker instanceof ClusterInvoker) {
-            invokerUrl = ((ClusterInvoker<?>) invoker).getRegistryUrl();
-        }
+        // Check every invoker: weights and warmup must be honoured even when
+        // only some providers carry them. Looking at the first invoker alone
+        // made weighted selection depend on the order of the invoker list,
+        // so a drained provider (weight=0) could keep receiving traffic
+        // whenever a plain provider happened to be listed first.
+        for (Invoker<T> invoker : invokers) {
+            URL invokerUrl = invoker.getUrl();
+            if (invoker instanceof ClusterInvoker) {
+                invokerUrl = ((ClusterInvoker<?>) invoker).getRegistryUrl();
+            }
 
-        // Multiple registry scenario, load balance among multiple registries.
-        if (REGISTRY_SERVICE_REFERENCE_PATH.equals(invokerUrl.getServiceInterface())) {
-            String weight = invokerUrl.getParameter(WEIGHT_KEY);
-            return StringUtils.isNotEmpty(weight);
-        } else {
-            String weight = invokerUrl.getMethodParameter(RpcUtils.getMethodName(invocation), WEIGHT_KEY);
-            if (StringUtils.isNotEmpty(weight)) {
-                return true;
+            // Multiple registry scenario, load balance among multiple registries.
+            if (REGISTRY_SERVICE_REFERENCE_PATH.equals(invokerUrl.getServiceInterface())) {
+                if (StringUtils.isNotEmpty(invokerUrl.getParameter(WEIGHT_KEY))) {
+                    return true;
+                }
             } else {
-                String timeStamp = invoker.getUrl().getParameter(TIMESTAMP_KEY);
-                return StringUtils.isNotEmpty(timeStamp);
+                String weight = invokerUrl.getMethodParameter(RpcUtils.getMethodName(invocation), WEIGHT_KEY);
+                if (StringUtils.isNotEmpty(weight)) {
+                    return true;
+                }
+                if (StringUtils.isNotEmpty(invoker.getUrl().getParameter(TIMESTAMP_KEY))) {
+                    return true;
+                }
             }
         }
+        return false;
     }
 }
