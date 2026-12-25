@@ -24,8 +24,13 @@ import java.util.Map;
  * default and per-method overrides.
  *
  * <p>Lookup precedence at call time: a method-level entry for a registry wins over the
- * interface-level entry; a registry absent from both gets weight 0. The preferred room
- * (never listed here) absorbs {@code 100 - sum(resolved weights)} for the invoked method.
+ * interface-level entry; a registry absent from both gets weight 0. Weights are
+ * <em>nested thresholds</em> for the caller's nearest-threshold selection (see
+ * {@link PreferredTrafficClusterInvoker}), not additive portions: with resolved
+ * distinct weights {@code w(1) < ... < w(n)}, room {@code i} receives the slice
+ * {@code (w(i-1), w(i)]} and the preferred room (never listed here) absorbs
+ * {@code 100 - max(resolved weights)} for the invoked method — not
+ * {@code 100 - sum(resolved weights)}.
  *
  * @see RoomWeightProvider
  */

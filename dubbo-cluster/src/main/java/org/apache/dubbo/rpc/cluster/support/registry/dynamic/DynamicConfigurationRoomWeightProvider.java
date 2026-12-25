@@ -80,19 +80,28 @@ public class DynamicConfigurationRoomWeightProvider implements RoomWeightProvide
             return;
         }
         try {
-            // read the initial value synchronously.
+            // read the initial value synchronously and cache it BEFORE registering the
+            // listener: once the listener is registered, any change event overwrites the
+            // cache via process(), so populating the cache first avoids a window in which
+            // an event arrives before the cache is set.
             String content = dynamicConfiguration.getConfig(configKey, WEIGHT_CONFIG_GROUP, 0L);
-            // the cache is read-only from now on.
             cache.put(serviceKey, parse(content));
             // subscribe to configuration changes.
             dynamicConfiguration.addListener(configKey, WEIGHT_CONFIG_GROUP, this);
         } catch (Exception e) {
+            // If addListener failed after the cache was populated, those initial weights
+            // have no subscription and would never be refreshed — and there is no retry,
+            // so later configuration changes for this service would never be applied.
+            // Remove them so the service falls back to the safe default (100% preferred)
+            // instead of silently serving stale, frozen weights.
+            cache.remove(serviceKey);
             logger.warn(
                     REGISTRY_FAILED_PARSE_DYNAMIC_CONFIG,
                     "Failed to init room weights from dynamic configuration",
                     "",
                     "Failed to init room weights for key " + configKey + " from dynamic configuration: "
-                            + e.getMessage(),
+                            + e.getMessage()
+                            + "; cached initial weights were rolled back (100% preferred until the service is restarted).",
                     e);
         }
     }

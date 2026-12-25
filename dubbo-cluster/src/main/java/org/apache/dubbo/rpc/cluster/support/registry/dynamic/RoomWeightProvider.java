@@ -32,8 +32,17 @@ import org.apache.dubbo.rpc.model.ScopeModel;
  *       {@code "backup"}).</li>
  *   <li>The value is the traffic percentage (out of 100) to route to that room.</li>
  *   <li><b>Only non-preferred rooms may appear.</b> A weight for the
- *       {@code preferred=true} room is ignored by the caller — the preferred room
- *       always absorbs the remainder ({@code 100 - sum(configured)}).</li>
+ *       {@code preferred=true} room is ignored by the caller. The caller uses a
+ *       <em>nearest-threshold</em> selection strategy, not additive weighted random:
+ *       configured weights are treated as nested thresholds, so the preferred room
+ *       absorbs {@code 100 - max(configured)}, <b>not</b> {@code 100 - sum(configured)}.
+ *       Concretely, if rooms are configured with distinct weights
+ *       {@code w(1) < w(2) < ... < w(n)}, room {@code i} receives the slice
+ *       {@code (w(i-1), w(i)]} (with {@code w(0)=0}) and the preferred room receives
+ *       {@code (w(n), 100]}. For example, weights {@code 30} and {@code 20} route 10%
+ *       to the {@code 30} room, 20% to the {@code 20} room, and 70% — not 50% — to the
+ *       preferred room. Never assign two rooms the same weight, or the larger will
+ *       never receive traffic.</li>
  *   <li>{@link #getRoomWeights(String)} must be cheap and thread-safe: called on every
  *       invocation. It is a pure cache read — wiring and initial load happen once in
  *       {@link #init(String, ScopeModel)}.</li>

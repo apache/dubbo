@@ -16,12 +16,23 @@
  */
 package org.apache.dubbo.rpc.cluster.support.registry.dynamic;
 
+import org.apache.dubbo.common.config.Environment;
+import org.apache.dubbo.common.config.configcenter.ConfigurationListener;
+import org.apache.dubbo.common.config.configcenter.DynamicConfiguration;
+import org.apache.dubbo.rpc.model.ScopeModel;
+
 import java.util.Map;
+import java.util.Optional;
 
 import org.junit.jupiter.api.Test;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.BDDMockito.given;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.mock;
 
 class DynamicConfigurationRoomWeightProviderTest {
 
@@ -96,5 +107,64 @@ class DynamicConfigurationRoomWeightProviderTest {
         assertEquals(1, cfg.interfaceWeights().size());
         assertEquals(30, cfg.interfaceWeights().get("backup"));
         assertTrue(cfg.methodWeights().isEmpty());
+    }
+
+    /**
+     * If listener registration succeeds, the synchronously-read initial value is published
+     * to the cache and later change events overwrite it.
+     */
+    @Test
+    void initCachesInitialWeightsWhenListenerRegistered() {
+        DynamicConfiguration dc = mock(DynamicConfiguration.class);
+        given(dc.getConfig(
+                        "com.foo.BarService::.cluster-traffic",
+                        DynamicConfigurationRoomWeightProvider.WEIGHT_CONFIG_GROUP,
+                        0L))
+                .willReturn("backup:30");
+        ScopeModel scopeModel = scopeModel(dc);
+
+        DynamicConfigurationRoomWeightProvider provider = new DynamicConfigurationRoomWeightProvider();
+        provider.init("com.foo.BarService::", scopeModel);
+
+        RoomWeightConfig cached = provider.getRoomWeights("com.foo.BarService::");
+        assertEquals(30, cached.interfaceWeights().get("backup"));
+    }
+
+    /**
+     * Regression: if addListener throws AFTER the initial value was cached, the cached
+     * weights must be rolled back. Otherwise they would have no subscription (and there is
+     * no retry), so later configuration changes for that service would never be applied —
+     * silently serving stale, frozen weights. Rolling back falls through to the safe
+     * default (100% preferred).
+     */
+    @Test
+    void initRollsBackCacheWhenListenerRegistrationFails() {
+        DynamicConfiguration dc = mock(DynamicConfiguration.class);
+        given(dc.getConfig(
+                        "com.foo.BarService::.cluster-traffic",
+                        DynamicConfigurationRoomWeightProvider.WEIGHT_CONFIG_GROUP,
+                        0L))
+                .willReturn("backup:30");
+        doThrow(new RuntimeException("listener registration failed"))
+                .when(dc)
+                .addListener(
+                        eq("com.foo.BarService::.cluster-traffic"),
+                        eq(DynamicConfigurationRoomWeightProvider.WEIGHT_CONFIG_GROUP),
+                        any(ConfigurationListener.class));
+        ScopeModel scopeModel = scopeModel(dc);
+
+        DynamicConfigurationRoomWeightProvider provider = new DynamicConfigurationRoomWeightProvider();
+        provider.init("com.foo.BarService::", scopeModel);
+
+        // cache must be empty → 100% preferred, not the stale "backup:30"
+        assertTrue(provider.getRoomWeights("com.foo.BarService::").isEmpty());
+    }
+
+    private static ScopeModel scopeModel(DynamicConfiguration dc) {
+        Environment env = mock(Environment.class);
+        given(env.getDynamicConfiguration()).willReturn(Optional.of(dc));
+        ScopeModel scopeModel = mock(ScopeModel.class);
+        given(scopeModel.modelEnvironment()).willReturn(env);
+        return scopeModel;
     }
 }
