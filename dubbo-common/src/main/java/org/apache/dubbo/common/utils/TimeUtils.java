@@ -65,12 +65,18 @@ public final class TimeUtils {
             });
             ticker.setDaemon(true);
             ticker.setName("time-millis-ticker-thread");
-            ticker.start();
+            // Publish the alive flag before the worker starts so it cannot observe false and exit.
+            isTickerAlive = true;
+            try {
+                ticker.start();
+            } catch (RuntimeException e) {
+                isTickerAlive = false;
+                throw e;
+            }
             Runtime.getRuntime().addShutdownHook(new Thread(() -> {
                 isFallback = true;
                 ticker.interrupt();
             }));
-            isTickerAlive = true;
         }
     }
 }
