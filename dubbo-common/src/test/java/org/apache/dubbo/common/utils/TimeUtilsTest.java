@@ -16,6 +16,11 @@
  */
 package org.apache.dubbo.common.utils;
 
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
+import java.net.URL;
+import java.net.URLClassLoader;
+
 import org.junit.jupiter.api.Test;
 
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -25,5 +30,35 @@ class TimeUtilsTest {
     @Test
     void testCurrentTimeMillis() {
         assertTrue(0 < TimeUtils.currentTimeMillis());
+    }
+
+    @Test
+    void testTickerKeepsAdvancingAcrossFreshClassLoads() throws Exception {
+        URL location = TimeUtils.class.getProtectionDomain().getCodeSource().getLocation();
+        for (int i = 0; i < 20; i++) {
+            try (URLClassLoader loader = new URLClassLoader(new URL[] {location}, null)) {
+                Class<?> timeUtils = loader.loadClass(TimeUtils.class.getName());
+                Method currentTimeMillis = timeUtils.getMethod("currentTimeMillis");
+                long first = (long) currentTimeMillis.invoke(null);
+                Thread.sleep(50);
+                long second = (long) currentTimeMillis.invoke(null);
+                try {
+                    assertTrue(second > first, "ticker stopped after the first call, cached value stayed at " + first);
+                } finally {
+                    stopTicker(timeUtils);
+                }
+            }
+        }
+    }
+
+    private static void stopTicker(Class<?> timeUtils) throws Exception {
+        Field alive = timeUtils.getDeclaredField("isTickerAlive");
+        alive.setAccessible(true);
+        alive.setBoolean(null, false);
+        for (Thread thread : Thread.getAllStackTraces().keySet()) {
+            if ("time-millis-ticker-thread".equals(thread.getName())) {
+                thread.interrupt();
+            }
+        }
     }
 }
