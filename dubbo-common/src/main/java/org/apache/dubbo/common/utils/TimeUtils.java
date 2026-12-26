@@ -67,7 +67,12 @@ public final class TimeUtils {
             ticker.setName("time-millis-ticker-thread");
             // The ticker can check its loop condition as soon as start() is called.
             isTickerAlive = true;
-            ticker.start();
+            try {
+                ticker.start();
+            } catch (RuntimeException | Error e) {
+                isTickerAlive = false;
+                throw e;
+            }
             Runtime.getRuntime().addShutdownHook(new Thread(() -> {
                 isFallback = true;
                 ticker.interrupt();
