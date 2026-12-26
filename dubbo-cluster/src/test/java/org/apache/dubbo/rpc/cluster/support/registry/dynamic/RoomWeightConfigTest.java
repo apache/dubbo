@@ -61,7 +61,7 @@ class RoomWeightConfigTest {
 
     @Test
     void unlistedMethodAndUnlistedRegistryIsAbsent() {
-        // absent -> DEFAULT_SC (-1), meaning "no weight / never selected"
+        // absent -> DEFAULT_SC (0), meaning "no weight / never selected"
         RoomWeightConfig cfg = build();
         assertEquals(RoomWeightConfig.DEFAULT_SC, cfg.resolveWeight("findOrder", "unknownRegistry"));
         assertEquals(RoomWeightConfig.DEFAULT_SC, cfg.resolveWeight("someOtherMethod", "unknownRegistry"));
