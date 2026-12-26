@@ -19,6 +19,8 @@ package org.apache.dubbo.cache.filter;
 import org.apache.dubbo.cache.Cache;
 import org.apache.dubbo.cache.CacheFactory;
 import org.apache.dubbo.common.extension.Activate;
+import org.apache.dubbo.common.logger.ErrorTypeAwareLogger;
+import org.apache.dubbo.common.logger.LoggerFactory;
 import org.apache.dubbo.common.utils.ConfigUtils;
 import org.apache.dubbo.common.utils.StringUtils;
 import org.apache.dubbo.rpc.AsyncRpcResult;
@@ -33,6 +35,7 @@ import java.io.Serializable;
 import static org.apache.dubbo.common.constants.CommonConstants.CONSUMER;
 import static org.apache.dubbo.common.constants.CommonConstants.PROVIDER;
 import static org.apache.dubbo.common.constants.FilterConstants.CACHE_KEY;
+import static org.apache.dubbo.common.constants.LoggerCodeConstants.COMMON_UNEXPECTED_EXCEPTION;
 
 /**
  * CacheFilter is a core component of dubbo.Enabling <b>cache</b> key of service,method,consumer or provider dubbo will cache method return value.
@@ -68,6 +71,8 @@ import static org.apache.dubbo.common.constants.FilterConstants.CACHE_KEY;
         group = {CONSUMER, PROVIDER},
         value = CACHE_KEY)
 public class CacheFilter implements Filter {
+
+    private static final ErrorTypeAwareLogger logger = LoggerFactory.getErrorTypeAwareLogger(CacheFilter.class);
 
     private CacheFactory cacheFactory;
 
@@ -117,6 +122,27 @@ public class CacheFilter implements Filter {
 
     private Result onCacheValueNotPresent(Invoker<?> invoker, Invocation invocation, Cache cache, String key) {
         Result result = invoker.invoke(invocation);
+        if (result instanceof AsyncRpcResult) {
+            // An async result that is still in flight reports no exception and a default
+            // value, so the value to cache is only known once the call completes. Caching
+            // synchronously here would store that default value (usually null) and serve
+            // it for every later call with the same arguments.
+            return result.whenCompleteWithContext((response, throwable) -> {
+                if (throwable == null && response != null && !response.hasException()) {
+                    try {
+                        cache.put(key, new ValueWrapper(response.getValue()));
+                    } catch (Throwable t) {
+                        // A cache failure must not turn a successful invocation into a failure.
+                        logger.warn(
+                                COMMON_UNEXPECTED_EXCEPTION,
+                                "",
+                                "",
+                                "Failed to cache the result of " + invocation.getMethodName(),
+                                t);
+                    }
+                }
+            });
+        }
         if (!result.hasException()) {
             cache.put(key, new ValueWrapper(result.getValue()));
         }
