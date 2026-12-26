@@ -16,14 +16,19 @@
  */
 package org.apache.dubbo.common.utils;
 
+import java.util.concurrent.TimeUnit;
+
 import org.junit.jupiter.api.Test;
 
+import static org.awaitility.Awaitility.await;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class TimeUtilsTest {
 
     @Test
     void testCurrentTimeMillis() {
-        assertTrue(0 < TimeUtils.currentTimeMillis());
+        long initial = TimeUtils.currentTimeMillis();
+        assertTrue(initial > 0);
+        await().atMost(5, TimeUnit.SECONDS).until(() -> TimeUtils.currentTimeMillis() > initial);
     }
 }

@@ -65,12 +65,18 @@ public final class TimeUtils {
             });
             ticker.setDaemon(true);
             ticker.setName("time-millis-ticker-thread");
-            ticker.start();
+            // The ticker can check its loop condition as soon as start() is called.
+            isTickerAlive = true;
+            try {
+                ticker.start();
+            } catch (RuntimeException | Error e) {
+                isTickerAlive = false;
+                throw e;
+            }
             Runtime.getRuntime().addShutdownHook(new Thread(() -> {
                 isFallback = true;
                 ticker.interrupt();
             }));
-            isTickerAlive = true;
         }
     }
 }
