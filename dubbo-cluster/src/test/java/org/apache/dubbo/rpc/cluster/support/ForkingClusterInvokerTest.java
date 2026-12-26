@@ -18,6 +18,8 @@ package org.apache.dubbo.rpc.cluster.support;
 
 import org.apache.dubbo.common.URL;
 import org.apache.dubbo.rpc.AppResponse;
+import org.apache.dubbo.rpc.AsyncRpcResult;
+import org.apache.dubbo.rpc.InvokeMode;
 import org.apache.dubbo.rpc.Invoker;
 import org.apache.dubbo.rpc.Result;
 import org.apache.dubbo.rpc.RpcContext;
@@ -28,6 +30,8 @@ import org.apache.dubbo.rpc.cluster.Directory;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
@@ -185,5 +189,110 @@ class ForkingClusterInvokerTest {
         ForkingClusterInvoker<ForkingClusterInvokerTest> invoker = new ForkingClusterInvoker<>(dic);
         Result ret = invoker.invoke(invocation);
         Assertions.assertSame(result, ret);
+    }
+
+    private void stubInvoker(Invoker<ForkingClusterInvokerTest> mockInvoker) {
+        given(mockInvoker.getUrl()).willReturn(url);
+        given(mockInvoker.isAvailable()).willReturn(true);
+        given(mockInvoker.getInterface()).willReturn(ForkingClusterInvokerTest.class);
+    }
+
+    private AsyncRpcResult asyncResult(CompletableFuture<AppResponse> future) {
+        return new AsyncRpcResult(future, invocation);
+    }
+
+    // Fork to every invoker so the test does not depend on load-balance picks.
+    private void useAllForks() {
+        URL allForksUrl = URL.valueOf("test://test:11/test?forks=3&timeout=5000");
+        given(dic.getUrl()).willReturn(allForksUrl);
+        given(dic.getConsumerUrl()).willReturn(allForksUrl);
+    }
+
+    @Test
+    void testFastAsyncFailureDoesNotBeatSlowerSuccess() {
+        // The first fork is dispatched first but its future fails at once, as a
+        // broken connection or timeout does in async mode. The second fork
+        // answers a little later and must win instead.
+        CompletableFuture<AppResponse> failed = new CompletableFuture<>();
+        failed.completeExceptionally(new RpcException("connection broken"));
+        given(invoker1.invoke(any())).willReturn(asyncResult(failed));
+        stubInvoker(invoker1);
+
+        AppResponse slowResponse = new AppResponse(invocation);
+        slowResponse.setValue("slow-ok");
+        CompletableFuture<AppResponse> slow = CompletableFuture.supplyAsync(() -> {
+            try {
+                Thread.sleep(300);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            return slowResponse;
+        });
+        AsyncRpcResult slowResult = asyncResult(slow);
+        given(invoker2.invoke(any())).willReturn(slowResult);
+        stubInvoker(invoker2);
+        given(invoker3.invoke(any())).willThrow(new RuntimeException("third broken"));
+        stubInvoker(invoker3);
+        useAllForks();
+
+        ForkingClusterInvoker<ForkingClusterInvokerTest> invoker = new ForkingClusterInvoker<>(dic);
+        Result ret = invoker.invoke(invocation);
+        Assertions.assertSame(slowResult, ret);
+        Assertions.assertEquals("slow-ok", ret.getValue());
+    }
+
+    @Test
+    void testAllAsyncFailuresThrowRpcException() {
+        CompletableFuture<AppResponse> failed1 = new CompletableFuture<>();
+        failed1.completeExceptionally(new RpcException("first broken"));
+        given(invoker1.invoke(any())).willReturn(asyncResult(failed1));
+        stubInvoker(invoker1);
+
+        CompletableFuture<AppResponse> failed2 = new CompletableFuture<>();
+        failed2.completeExceptionally(new RpcException("second broken"));
+        given(invoker2.invoke(any())).willReturn(asyncResult(failed2));
+        stubInvoker(invoker2);
+        given(invoker3.invoke(any())).willThrow(new RuntimeException("third broken"));
+        stubInvoker(invoker3);
+        useAllForks();
+
+        ForkingClusterInvoker<ForkingClusterInvokerTest> invoker = new ForkingClusterInvoker<>(dic);
+        RpcException expected = Assertions.assertThrows(RpcException.class, () -> invoker.invoke(invocation));
+        Assertions.assertTrue(expected.getMessage().contains("Failed to forking invoke provider"));
+    }
+
+    @Test
+    void testAsyncModeReturnsFutureCompletedByFirstSuccess() throws Exception {
+        invocation.setInvokeMode(InvokeMode.ASYNC);
+        CompletableFuture<AppResponse> failed = new CompletableFuture<>();
+        failed.completeExceptionally(new RpcException("connection broken"));
+        given(invoker1.invoke(any())).willReturn(asyncResult(failed));
+        stubInvoker(invoker1);
+
+        AppResponse slowResponse = new AppResponse(invocation);
+        slowResponse.setValue("slow-ok");
+        CompletableFuture<AppResponse> slow = CompletableFuture.supplyAsync(() -> {
+            try {
+                Thread.sleep(300);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            return slowResponse;
+        });
+        AsyncRpcResult slowResult = asyncResult(slow);
+        given(invoker2.invoke(any())).willAnswer(invocationOnMock -> {
+            Thread.sleep(200);
+            return slowResult;
+        });
+        stubInvoker(invoker2);
+        given(invoker3.invoke(any())).willThrow(new RuntimeException("third broken"));
+        stubInvoker(invoker3);
+        useAllForks();
+
+        ForkingClusterInvoker<ForkingClusterInvokerTest> invoker = new ForkingClusterInvoker<>(dic);
+        Result ret = invoker.invoke(invocation);
+        Assertions.assertTrue(ret instanceof AsyncRpcResult);
+        AppResponse response = ((AsyncRpcResult) ret).getResponseFuture().get(5, TimeUnit.SECONDS);
+        Assertions.assertEquals("slow-ok", response.getValue());
     }
 }
