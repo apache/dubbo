@@ -22,16 +22,14 @@ import org.apache.dubbo.remoting.http12.HttpResponse;
 import org.apache.dubbo.rpc.protocol.tri.rest.argument.ArgumentResolver;
 import org.apache.dubbo.rpc.protocol.tri.rest.mapping.meta.ParameterMeta;
 
-import javax.servlet.http.HttpServletRequest;
-
 import java.util.HashSet;
 import java.util.Set;
 
+import org.springframework.beans.BeanUtils;
 import org.springframework.http.HttpEntity;
 import org.springframework.http.HttpHeaders;
 import org.springframework.util.CollectionUtils;
 import org.springframework.web.context.request.NativeWebRequest;
-import org.springframework.web.context.request.ServletWebRequest;
 import org.springframework.web.context.request.WebRequest;
 
 @Activate(onClass = "org.springframework.web.context.request.WebRequest")
@@ -55,7 +53,7 @@ public class SpringMiscArgumentResolver implements ArgumentResolver {
     public Object resolve(ParameterMeta parameter, HttpRequest request, HttpResponse response) {
         Class<?> type = parameter.getActualType();
         if (type == WebRequest.class || type == NativeWebRequest.class) {
-            return new ServletWebRequest((HttpServletRequest) request);
+            return BeanUtils.instantiateClass(ServletApi.WEB_REQUEST, request);
         }
         if (type == HttpEntity.class) {
             return new HttpEntity<>(

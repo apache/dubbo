@@ -118,6 +118,16 @@
 
   <profiles>
     <profile>
+      <id>spring-6</id>
+      <dependencies>
+        <dependency>
+          <groupId>jakarta.servlet</groupId>
+          <artifactId>jakarta.servlet-api</artifactId>
+          <scope>provided</scope>
+        </dependency>
+      </dependencies>
+    </profile>
+    <profile>
       <id>rpc-rest-test</id>
       <dependencies>
         <dependency>
