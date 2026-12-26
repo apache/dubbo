@@ -82,9 +82,8 @@ public class TimeWindowCounter {
 
         @Override
         protected Pane<LongAdder> resetPaneTo(final Pane<LongAdder> pane, long startTime) {
-            pane.setStartInMs(startTime);
-            pane.getValue().reset();
-            return pane;
+            // Writers may still hold the old pane, so never reset its adder for a new time range.
+            return new Pane<>(paneIntervalInMs, startTime, newEmptyValue(startTime));
         }
     }
 }
