@@ -40,6 +40,7 @@ import org.apache.curator.framework.recipes.cache.NodeCacheListener;
 import org.apache.curator.framework.state.ConnectionState;
 import org.apache.curator.framework.state.ConnectionStateListener;
 import org.apache.curator.retry.RetryNTimes;
+import org.apache.curator.utils.CloseableUtils;
 import org.apache.zookeeper.CreateMode;
 import org.apache.zookeeper.KeeperException.NoNodeException;
 import org.apache.zookeeper.KeeperException.NodeExistsException;
@@ -64,7 +65,7 @@ public class Curator5ZookeeperClient
 
     private static final Charset CHARSET = StandardCharsets.UTF_8;
     private final CuratorFramework client;
-    private static Map<String, NodeCache> nodeCacheMap = new ConcurrentHashMap<>();
+    private final Map<String, NodeCache> nodeCacheMap = new ConcurrentHashMap<>();
 
     public Curator5ZookeeperClient(URL url) {
         super(url);
@@ -342,6 +343,8 @@ public class Curator5ZookeeperClient
     @Override
     public void doClose() {
         super.doClose();
+        nodeCacheMap.values().forEach(CloseableUtils::closeQuietly);
+        nodeCacheMap.clear();
         client.close();
     }
 
@@ -375,21 +378,31 @@ public class Curator5ZookeeperClient
     @Override
     protected void addTargetDataListener(
             String path, Curator5ZookeeperClient.NodeCacheListenerImpl nodeCacheListener, Executor executor) {
-        try {
-            NodeCache nodeCache = new NodeCache(client, path);
-            if (nodeCacheMap.putIfAbsent(path, nodeCache) != null) {
-                return;
+        nodeCacheMap.compute(path, (key, existingCache) -> {
+            NodeCache nodeCache = existingCache;
+            boolean created = false;
+            try {
+                if (nodeCache == null) {
+                    nodeCache = new NodeCache(client, path);
+                    created = true;
+                }
+                nodeCacheListener.setNodeCache(nodeCache);
+                if (executor == null) {
+                    nodeCache.getListenable().addListener(nodeCacheListener);
+                } else {
+                    nodeCache.getListenable().addListener(nodeCacheListener, executor);
+                }
+                if (created) {
+                    nodeCache.start();
+                }
+                return nodeCache;
+            } catch (Exception e) {
+                if (created) {
+                    CloseableUtils.closeQuietly(nodeCache);
+                }
+                throw new IllegalStateException("Add nodeCache listener for path:" + path, e);
             }
-            if (executor == null) {
-                nodeCache.getListenable().addListener(nodeCacheListener);
-            } else {
-                nodeCache.getListenable().addListener(nodeCacheListener, executor);
-            }
-
-            nodeCache.start();
-        } catch (Exception e) {
-            throw new IllegalStateException("Add nodeCache listener for path:" + path, e);
-        }
+        });
     }
 
     @Override
@@ -415,6 +428,8 @@ public class Curator5ZookeeperClient
 
         private String path;
 
+        private volatile NodeCache nodeCache;
+
         protected NodeCacheListenerImpl() {}
 
         public NodeCacheListenerImpl(CuratorFramework client, DataListener dataListener, String path) {
@@ -423,9 +438,18 @@ public class Curator5ZookeeperClient
             this.path = path;
         }
 
+        public void setNodeCache(NodeCache nodeCache) {
+            this.nodeCache = nodeCache;
+        }
+
         @Override
         public void nodeChanged() throws Exception {
-            ChildData childData = nodeCacheMap.get(path).getCurrentData();
+            NodeCache currentCache = nodeCache;
+            DataListener currentDataListener = dataListener;
+            if (currentCache == null || currentDataListener == null) {
+                return;
+            }
+            ChildData childData = currentCache.getCurrentData();
             String content = null;
             EventType eventType;
             if (childData == null) {
@@ -437,7 +461,7 @@ public class Curator5ZookeeperClient
                 content = new String(childData.getData(), CHARSET);
                 eventType = EventType.NodeDataChanged;
             }
-            dataListener.dataChanged(path, content, eventType);
+            currentDataListener.dataChanged(path, content, eventType);
         }
     }
 
