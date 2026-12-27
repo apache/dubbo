@@ -28,11 +28,15 @@ import org.apache.dubbo.validation.Validator;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.core.Is.is;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.BDDMockito.given;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 
 class ValidationFilterTest {
     private Invoker<?> invoker = mock(Invoker.class);
@@ -130,5 +134,68 @@ class ValidationFilterTest {
             validationFilter.setValidation(validation);
             validationFilter.invoke(invoker, invocation);
         });
+    }
+
+    @Test
+    void testMethodValidationFalseOverridesServiceValidation() throws Exception {
+        URL url = URL.valueOf("test://test:11/test?validation=jvalidation&methods=echo1&echo1.validation=false");
+
+        given(validation.getValidator(any(URL.class))).willReturn(validator);
+        given(invoker.invoke(invocation)).willReturn(new AppResponse("success"));
+        given(invoker.getUrl()).willReturn(url);
+        given(invocation.getMethodName()).willReturn("echo1");
+        given(invocation.getParameterTypes()).willReturn(new Class<?>[] {String.class});
+        given(invocation.getArguments()).willReturn(new Object[] {"arg1"});
+
+        validationFilter.setValidation(validation);
+        Result result = validationFilter.invoke(invoker, invocation);
+
+        assertThat(String.valueOf(result.getValue()), is("success"));
+        verify(validator, never()).validate(any(), any(), any());
+    }
+
+    @Test
+    void testMethodValidationOverridesServiceValidationFalse() throws Exception {
+        URL url = URL.valueOf("test://test:11/test?validation=false&methods=echo1&echo1.validation=jvalidation");
+
+        given(validation.getValidator(any(URL.class))).willReturn(validator);
+        given(invoker.invoke(invocation)).willReturn(new AppResponse("success"));
+        given(invoker.getUrl()).willReturn(url);
+        given(invocation.getMethodName()).willReturn("echo1");
+        given(invocation.getParameterTypes()).willReturn(new Class<?>[] {String.class});
+        given(invocation.getArguments()).willReturn(new Object[] {"arg1"});
+
+        validationFilter.setValidation(validation);
+        Result result = validationFilter.invoke(invoker, invocation);
+
+        assertThat(String.valueOf(result.getValue()), is("success"));
+        verify(validator).validate("echo1", new Class<?>[] {String.class}, new Object[] {"arg1"});
+        ArgumentCaptor<URL> urlCaptor = ArgumentCaptor.forClass(URL.class);
+        verify(validation).getValidator(urlCaptor.capture());
+        // The adaptive Validation extension reads the service-level "validation" parameter,
+        // so it must see the effective method-level value, not "false".
+        assertThat(urlCaptor.getValue().getParameter("validation"), is("jvalidation"));
+    }
+
+    @Test
+    void testMethodValidationTypeOverridesServiceValidationType() throws Exception {
+        URL url =
+                URL.valueOf("test://test:11/test?validation=jvalidation&methods=echo1&echo1.validation=jvalidationNew");
+
+        given(validation.getValidator(any(URL.class))).willReturn(validator);
+        given(invoker.invoke(invocation)).willReturn(new AppResponse("success"));
+        given(invoker.getUrl()).willReturn(url);
+        given(invocation.getMethodName()).willReturn("echo1");
+        given(invocation.getParameterTypes()).willReturn(new Class<?>[] {String.class});
+        given(invocation.getArguments()).willReturn(new Object[] {"arg1"});
+
+        validationFilter.setValidation(validation);
+        Result result = validationFilter.invoke(invoker, invocation);
+
+        assertThat(String.valueOf(result.getValue()), is("success"));
+        verify(validator).validate("echo1", new Class<?>[] {String.class}, new Object[] {"arg1"});
+        ArgumentCaptor<URL> urlCaptor = ArgumentCaptor.forClass(URL.class);
+        verify(validation).getValidator(urlCaptor.capture());
+        assertThat(urlCaptor.getValue().getParameter("validation"), is("jvalidationNew"));
     }
 }
