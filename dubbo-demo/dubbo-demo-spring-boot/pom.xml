@@ -97,5 +97,11 @@
         <spring-boot-maven-plugin.version>3.2.1</spring-boot-maven-plugin.version>
       </properties>
     </profile>
+    <profile>
+      <id>spring-boot-4</id>
+      <modules>
+        <module>dubbo-demo-spring-boot4-triple</module>
+      </modules>
+    </profile>
   </profiles>
 </project>
