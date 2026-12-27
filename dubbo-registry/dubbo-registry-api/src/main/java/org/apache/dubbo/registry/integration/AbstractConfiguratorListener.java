@@ -46,7 +46,10 @@ public abstract class AbstractConfiguratorListener implements ConfigurationListe
     private static final ErrorTypeAwareLogger logger =
             LoggerFactory.getErrorTypeAwareLogger(AbstractConfiguratorListener.class);
 
-    protected List<Configurator> configurators = Collections.emptyList();
+    // Replaced (never mutated in place) on config-change notifications while
+    // other threads may be reading it to apply overrides, so it needs the
+    // same visibility guarantee DynamicDirectory gives its own list.
+    protected volatile List<Configurator> configurators = Collections.emptyList();
     protected GovernanceRuleRepository ruleRepository;
 
     protected Set<String> securityKey = new HashSet<>();
