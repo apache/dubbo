@@ -257,6 +257,41 @@ class AbstractMetadataReportTest {
         }
     }
 
+    @Test
+    void testRetryRestartsForFailureQueuedDuringLimitCycle() throws Exception {
+        URL storeUrl = URL.valueOf(
+                "retryReport://127.0.0.1:4444/org.apache.dubbo.TestServiceForRetryQueued?application=vic.retry&sync-report=true&cycle-report=false");
+        // Every store fails until needRetryTimes is lowered below.
+        RetryMetadataReport retryReport = new RetryMetadataReport(storeUrl, Integer.MAX_VALUE, applicationModel);
+        retryReport.metadataReportRetry.retryPeriod = 50L;
+        retryReport.metadataReportRetry.retryLimit = 2;
+        try {
+            MetadataIdentifier first =
+                    new MetadataIdentifier("com.example.FirstQueuedService", "1.0.0", null, CONSUMER_SIDE, "vic.retry");
+            MetadataIdentifier second = new MetadataIdentifier(
+                    "com.example.SecondQueuedService", "1.0.0", null, CONSUMER_SIDE, "vic.retry");
+            retryReport.storeConsumerMetadata(first, new HashMap<>());
+            // Queued while the first retry cycle is already running, so it must not be
+            // stranded when that cycle exhausts its retry limit.
+            retryReport.storeConsumerMetadata(second, new HashMap<>());
+            assertEquals(2, retryReport.failedReports.size());
+
+            // Initial stores (2) plus three retry rounds over both reports (6) exhaust
+            // the limit; let the limit cancellation run.
+            await().atMost(10, TimeUnit.SECONDS).until(() -> retryReport.executeTimes >= 8);
+            Thread.sleep(300);
+
+            // The metadata center recovers. Without another external store failure, the
+            // restarted cycle must eventually store the report queued during the cycle.
+            retryReport.needRetryTimes = retryReport.executeTimes;
+            await().atMost(10, TimeUnit.SECONDS)
+                    .until(() -> retryReport.store.containsKey(second.getUniqueKey(KeyTypeEnum.UNIQUE_KEY)));
+            assertFalse(retryReport.failedReports.containsKey(second));
+        } finally {
+            retryReport.destroy();
+        }
+    }
+
     private MetadataIdentifier storeProvider(
             AbstractMetadataReport abstractMetadataReport,
             String interfaceName,
