@@ -24,6 +24,7 @@ import org.apache.dubbo.common.timer.Timeout;
 import org.apache.dubbo.common.timer.Timer;
 import org.apache.dubbo.common.timer.TimerTask;
 import org.apache.dubbo.common.utils.NamedThreadFactory;
+import org.apache.dubbo.rpc.AppResponse;
 import org.apache.dubbo.rpc.AsyncRpcResult;
 import org.apache.dubbo.rpc.Invocation;
 import org.apache.dubbo.rpc.Invoker;
@@ -36,6 +37,10 @@ import org.apache.dubbo.rpc.support.RpcUtils;
 
 import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 
 import static org.apache.dubbo.common.constants.CommonConstants.DEFAULT_FAILBACK_TIMES;
@@ -66,6 +71,16 @@ public class FailbackClusterInvoker<T> extends AbstractClusterInvoker<T> {
     private final int failbackTasks;
 
     private volatile Timer failTimer;
+
+    /**
+     * Delay before a failed invocation is retried in the background, and between retries.
+     * Package-private setter exists so tests do not have to wait out the production period.
+     */
+    private volatile long retryFailedPeriodMillis = TimeUnit.SECONDS.toMillis(RETRY_FAILED_PERIOD);
+
+    void setRetryFailedPeriodMillis(long retryFailedPeriodMillis) {
+        this.retryFailedPeriodMillis = retryFailedPeriodMillis;
+    }
 
     public FailbackClusterInvoker(Directory<T> directory) {
         super(directory);
@@ -101,9 +116,9 @@ public class FailbackClusterInvoker<T> extends AbstractClusterInvoker<T> {
             }
         }
         RetryTimerTask retryTimerTask = new RetryTimerTask(
-                loadbalance, invocation, invokers, lastInvoker, retries, RETRY_FAILED_PERIOD, consumerUrl);
+                loadbalance, invocation, invokers, lastInvoker, retries, retryFailedPeriodMillis, consumerUrl);
         try {
-            failTimer.newTimeout(retryTimerTask, RETRY_FAILED_PERIOD, TimeUnit.SECONDS);
+            failTimer.newTimeout(retryTimerTask, retryFailedPeriodMillis, TimeUnit.MILLISECONDS);
         } catch (Throwable e) {
             logger.error(
                     CLUSTER_TIMER_RETRY_FAILED,
@@ -123,7 +138,8 @@ public class FailbackClusterInvoker<T> extends AbstractClusterInvoker<T> {
             invoker = select(loadbalance, invocation, invokers, null);
             // Asynchronous call method must be used here, because failback will retry in the background.
             // Then the serviceContext will be cleared after the call is completed.
-            return invokeWithContextAsync(invoker, invocation, consumerUrl);
+            Result result = invokeWithContextAsync(invoker, invocation, consumerUrl);
+            return handleAsyncFailure(result, loadbalance, invocation, invokers, invoker, consumerUrl);
         } catch (Throwable e) {
             logger.error(
                     CLUSTER_FAILED_INVOKE_SERVICE,
@@ -138,6 +154,66 @@ public class FailbackClusterInvoker<T> extends AbstractClusterInvoker<T> {
             }
             return AsyncRpcResult.newDefaultAsyncResult(null, null, invocation); // ignore
         }
+    }
+
+    /**
+     * In async mode the protocol invoker does not throw on failure: the result future completes
+     * exceptionally instead (for example on timeout or a broken connection). Without handling that
+     * completion, the caller would see the exception and no background retry would ever be scheduled,
+     * unlike the synchronous path where the failure is thrown and caught in {@link #doInvoke}.
+     * A business exception returned inside the response is passed through untouched, matching the
+     * synchronous behaviour.
+     */
+    private Result handleAsyncFailure(
+            Result result,
+            LoadBalance loadbalance,
+            Invocation invocation,
+            List<Invoker<T>> invokers,
+            Invoker<T> invoker,
+            URL consumerUrl) {
+        if (!(result instanceof AsyncRpcResult)) {
+            return result;
+        }
+        AsyncRpcResult asyncResult = (AsyncRpcResult) result;
+        CompletableFuture<AppResponse> future = asyncResult.getResponseFuture();
+        if (future.isDone() && !future.isCompletedExceptionally()) {
+            // Already completed normally: a successful sync call, or a business exception carried
+            // inside the response. Nothing to recover, so do not wrap the future at all.
+            return result;
+        }
+        asyncResult.recoverWithContext((response, error) -> {
+            if (error == null) {
+                return response;
+            }
+            Throwable cause = unwrap(error);
+            if (cause instanceof CancellationException) {
+                // An explicitly cancelled call must stay cancelled: no log, no background retry,
+                // and the caller keeps seeing CancellationException instead of an empty response.
+                throw (CancellationException) cause;
+            }
+            logger.error(
+                    CLUSTER_FAILED_INVOKE_SERVICE,
+                    "Failback to invoke method and start to retries",
+                    "",
+                    "Failback to invoke method " + RpcUtils.getMethodName(invocation)
+                            + ", wait for retry in background. Ignored exception: "
+                            + cause.getMessage() + ", ",
+                    cause);
+            if (retries > 0) {
+                addFailed(loadbalance, invocation, invokers, invoker, consumerUrl);
+            }
+            return new AppResponse(invocation); // ignore
+        });
+        return asyncResult;
+    }
+
+    private static Throwable unwrap(Throwable error) {
+        Throwable cause = error;
+        while ((cause instanceof CompletionException || cause instanceof ExecutionException)
+                && cause.getCause() != null) {
+            cause = cause.getCause();
+        }
+        return cause;
     }
 
     @Override
@@ -195,25 +271,41 @@ public class FailbackClusterInvoker<T> extends AbstractClusterInvoker<T> {
                 Invoker<T> retryInvoker =
                         select(loadbalance, invocation, invokers, Collections.singletonList(lastInvoker));
                 lastInvoker = retryInvoker;
-                invokeWithContextAsync(retryInvoker, invocation, consumerUrl);
+                Result result = invokeWithContextAsync(retryInvoker, invocation, consumerUrl);
+                if (result instanceof AsyncRpcResult) {
+                    // In async mode a failed retry completes the result future exceptionally instead of
+                    // throwing; count it and re-queue, otherwise the retry chain silently stops here.
+                    ((AsyncRpcResult) result).getResponseFuture().whenComplete((response, error) -> {
+                        if (error != null) {
+                            Throwable cause = unwrap(error);
+                            if (!(cause instanceof CancellationException)) {
+                                handleRetryFailure(timeout, cause);
+                            }
+                        }
+                    });
+                }
             } catch (Throwable e) {
+                handleRetryFailure(timeout, e);
+            }
+        }
+
+        private synchronized void handleRetryFailure(Timeout timeout, Throwable e) {
+            logger.error(
+                    CLUSTER_FAILED_INVOKE_SERVICE,
+                    "Failed retry to invoke method",
+                    "",
+                    "Failed retry to invoke method " + RpcUtils.getMethodName(invocation) + ", waiting again.",
+                    e);
+            if ((++retriedTimes) >= retries) {
                 logger.error(
                         CLUSTER_FAILED_INVOKE_SERVICE,
-                        "Failed retry to invoke method",
+                        "Failed retry to invoke method and retry times exceed threshold",
                         "",
-                        "Failed retry to invoke method " + RpcUtils.getMethodName(invocation) + ", waiting again.",
+                        "Failed retry times exceed threshold (" + retries + "), We have to abandon, invocation->"
+                                + invocation,
                         e);
-                if ((++retriedTimes) >= retries) {
-                    logger.error(
-                            CLUSTER_FAILED_INVOKE_SERVICE,
-                            "Failed retry to invoke method and retry times exceed threshold",
-                            "",
-                            "Failed retry times exceed threshold (" + retries + "), We have to abandon, invocation->"
-                                    + invocation,
-                            e);
-                } else {
-                    rePut(timeout);
-                }
+            } else {
+                rePut(timeout);
             }
         }
 
@@ -227,7 +319,7 @@ public class FailbackClusterInvoker<T> extends AbstractClusterInvoker<T> {
                 return;
             }
 
-            timer.newTimeout(timeout.task(), tick, TimeUnit.SECONDS);
+            timer.newTimeout(timeout.task(), tick, TimeUnit.MILLISECONDS);
         }
     }
 }

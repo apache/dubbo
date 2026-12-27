@@ -30,10 +30,21 @@ public class DataQueueCommand extends StreamQueueCommand {
     private final int compressFlag;
 
     private final boolean endStream;
+    private final boolean framed;
 
     private DataQueueCommand(
             TripleStreamChannelFuture streamChannelFuture, byte[] data, int compressFlag, boolean endStream) {
+        this(streamChannelFuture, data, compressFlag, endStream, true);
+    }
+
+    private DataQueueCommand(
+            TripleStreamChannelFuture streamChannelFuture,
+            byte[] data,
+            int compressFlag,
+            boolean endStream,
+            boolean framed) {
         super(streamChannelFuture);
+        this.framed = framed;
         this.data = data;
         this.compressFlag = compressFlag;
         this.endStream = endStream;
@@ -44,14 +55,20 @@ public class DataQueueCommand extends StreamQueueCommand {
         return new DataQueueCommand(streamChannelFuture, data, compressFlag, endStream);
     }
 
+    public static DataQueueCommand httpBody(TripleStreamChannelFuture future, byte[] data) {
+        return new DataQueueCommand(future, data, 0, false, false);
+    }
+
     @Override
     public void doSend(ChannelHandlerContext ctx, ChannelPromise promise) {
         if (data == null) {
             ctx.write(new DefaultHttp2DataFrame(endStream), promise);
         } else {
             ByteBuf buf = ctx.alloc().buffer();
-            buf.writeByte(compressFlag);
-            buf.writeInt(data.length);
+            if (framed) {
+                buf.writeByte(compressFlag);
+                buf.writeInt(data.length);
+            }
             buf.writeBytes(data);
             ctx.write(new DefaultHttp2DataFrame(buf, endStream), promise);
         }

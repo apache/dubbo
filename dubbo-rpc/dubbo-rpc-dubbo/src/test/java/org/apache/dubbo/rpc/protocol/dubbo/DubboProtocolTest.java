@@ -21,6 +21,9 @@ import org.apache.dubbo.common.extension.ExtensionLoader;
 import org.apache.dubbo.common.utils.NetUtils;
 import org.apache.dubbo.remoting.Channel;
 import org.apache.dubbo.remoting.RemotingException;
+import org.apache.dubbo.remoting.api.pu.AbstractPortUnificationServer;
+import org.apache.dubbo.remoting.api.pu.DefaultPuHandler;
+import org.apache.dubbo.remoting.exchange.PortUnificationExchanger;
 import org.apache.dubbo.rpc.Invocation;
 import org.apache.dubbo.rpc.Invoker;
 import org.apache.dubbo.rpc.Protocol;
@@ -31,6 +34,7 @@ import org.apache.dubbo.rpc.RpcInvocation;
 import org.apache.dubbo.rpc.cluster.Directory;
 import org.apache.dubbo.rpc.cluster.support.FailfastCluster;
 import org.apache.dubbo.rpc.model.ApplicationModel;
+import org.apache.dubbo.rpc.model.FrameworkModel;
 import org.apache.dubbo.rpc.protocol.dubbo.support.DemoService;
 import org.apache.dubbo.rpc.protocol.dubbo.support.DemoServiceImpl;
 import org.apache.dubbo.rpc.protocol.dubbo.support.NonSerialized;
@@ -83,6 +87,53 @@ class DubboProtocolTest {
                 .getDefaultModule()
                 .getServiceRepository()
                 .registerService(DemoService.class);
+    }
+
+    @Test
+    void destroyingFrameworkWithDubboProtocolDoesNotCloseAnotherFramework() throws Exception {
+        FrameworkModel frameworkA = new FrameworkModel();
+        FrameworkModel frameworkB = new FrameworkModel();
+        ApplicationModel applicationB = frameworkB.newApplication();
+        URL url = URL.valueOf("dubbo://127.0.0.1:" + NetUtils.getAvailablePort() + "?iothreads=1")
+                .setScopeModel(applicationB.getDefaultModule());
+        AbstractPortUnificationServer server = null;
+        try {
+            frameworkA.getExtensionLoader(Protocol.class).getExtension("dubbo");
+            server = (AbstractPortUnificationServer) PortUnificationExchanger.bind(url, new DefaultPuHandler());
+            Assertions.assertTrue(server.isBound());
+            frameworkA.destroy();
+            Assertions.assertTrue(server.isBound());
+            Assertions.assertSame(server, PortUnificationExchanger.getServers().get(url.getAddress()));
+            try (java.net.Socket socket = new java.net.Socket()) {
+                socket.connect(new InetSocketAddress("127.0.0.1", url.getPort()), 1000);
+                Assertions.assertTrue(socket.isConnected());
+            }
+        } finally {
+            frameworkA.destroy();
+            PortUnificationExchanger.close(frameworkB);
+            if (server != null) {
+                // A's destroy shortens the process-wide shutdown budget, so B's close may be confirmed after return.
+                AbstractPortUnificationServer closing = server;
+                org.awaitility.Awaitility.await()
+                        .atMost(java.time.Duration.ofSeconds(10))
+                        .until(closing::isClosed);
+                Assertions.assertFalse(closing.isBound());
+                // A late-confirmed close must not leave a stale entry that blocks rebinding the address.
+                AbstractPortUnificationServer rebound =
+                        (AbstractPortUnificationServer) PortUnificationExchanger.bind(url, new DefaultPuHandler());
+                Assertions.assertNotSame(closing, rebound);
+                Assertions.assertTrue(rebound.isBound());
+                PortUnificationExchanger.close(frameworkB);
+                org.awaitility.Awaitility.await()
+                        .atMost(java.time.Duration.ofSeconds(10))
+                        .until(() -> {
+                            PortUnificationExchanger.close(frameworkB);
+                            return rebound.isClosed()
+                                    && !PortUnificationExchanger.getServers().containsKey(url.getAddress());
+                        });
+            }
+            frameworkB.destroy();
+        }
     }
 
     @Test

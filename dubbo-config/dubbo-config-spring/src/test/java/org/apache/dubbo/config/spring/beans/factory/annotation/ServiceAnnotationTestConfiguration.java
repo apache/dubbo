@@ -21,6 +21,7 @@ import org.apache.dubbo.config.ProtocolConfig;
 import org.apache.dubbo.config.RegistryConfig;
 import org.apache.dubbo.config.annotation.Service;
 
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Primary;
 import org.springframework.context.annotation.PropertySource;
@@ -36,6 +37,8 @@ import org.springframework.transaction.TransactionStatus;
  */
 @PropertySource("classpath:/META-INF/default.properties")
 public class ServiceAnnotationTestConfiguration {
+
+    static final String TEST_PORT_PROPERTY = "dubbo.test.service-annotation.port";
 
     /**
      * Current application configuration, to replace XML config:
@@ -76,10 +79,10 @@ public class ServiceAnnotationTestConfiguration {
      * @return {@link ProtocolConfig} Bean
      */
     @Bean // ("dubbo")
-    public ProtocolConfig protocolConfig() {
+    public ProtocolConfig protocolConfig(@Value("${" + TEST_PORT_PROPERTY + ":12345}") int port) {
         ProtocolConfig protocolConfig = new ProtocolConfig();
         protocolConfig.setName("dubbo");
-        protocolConfig.setPort(12345);
+        protocolConfig.setPort(port);
         return protocolConfig;
     }
 

@@ -33,6 +33,7 @@ import org.apache.dubbo.remoting.exchange.Response;
 import org.apache.dubbo.remoting.transport.CodecSupport;
 import org.apache.dubbo.rpc.AppResponse;
 import org.apache.dubbo.rpc.Invocation;
+import org.apache.dubbo.rpc.diagnostics.RpcDiagnostics;
 import org.apache.dubbo.rpc.support.RpcUtils;
 
 import java.io.IOException;
@@ -151,7 +152,11 @@ public class DecodeableRpcResult extends AppResponse implements Codec, Decodeabl
                 }
 
                 decode(channel, inputStream);
+                RpcDiagnostics.codec(
+                        channel.getUrl(), invocation, response.getId(), "codec.client.decode", null, serializationType);
             } catch (Throwable e) {
+                RpcDiagnostics.codec(
+                        channel.getUrl(), invocation, response.getId(), "codec.client.decode", e, serializationType);
                 if (log.isWarnEnabled()) {
                     log.warn(PROTOCOL_FAILED_DECODE, "", "", "Decode rpc result failed: " + e.getMessage(), e);
                 }

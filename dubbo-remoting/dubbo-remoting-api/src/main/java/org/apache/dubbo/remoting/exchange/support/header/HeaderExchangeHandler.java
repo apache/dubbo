@@ -87,6 +87,7 @@ public class HeaderExchangeHandler implements ChannelHandlerDelegate {
 
     void handleRequest(final ExchangeChannel channel, Request req) throws RemotingException {
         Response res = new Response(req.getId(), req.getVersion());
+        res.setDiagnosticSpan(req.getDiagnosticSpan());
         if (req.isBroken()) {
             Object data = req.getData();
 
@@ -117,6 +118,7 @@ public class HeaderExchangeHandler implements ChannelHandlerDelegate {
                         res.setStatus(Response.SERVICE_ERROR);
                         res.setErrorMessage(StringUtils.toString(t));
                     }
+                    res.setDiagnosticSpan(req.getDiagnosticSpan());
                     channel.send(res);
                 } catch (RemotingException e) {
                     logger.warn(

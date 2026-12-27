@@ -19,6 +19,7 @@ package org.apache.dubbo.rpc.protocol.tri.stream;
 import org.apache.dubbo.common.constants.CommonConstants;
 import org.apache.dubbo.common.logger.ErrorTypeAwareLogger;
 import org.apache.dubbo.common.logger.LoggerFactory;
+import org.apache.dubbo.common.threadpool.ThreadlessExecutor;
 import org.apache.dubbo.remoting.Constants;
 import org.apache.dubbo.remoting.http12.HttpHeaderNames;
 import org.apache.dubbo.remoting.http12.message.StreamingDecoder;
@@ -26,6 +27,7 @@ import org.apache.dubbo.rpc.TriRpcStatus;
 import org.apache.dubbo.rpc.model.FrameworkModel;
 import org.apache.dubbo.rpc.protocol.tri.ClassLoadUtil;
 import org.apache.dubbo.rpc.protocol.tri.ExceptionUtils;
+import org.apache.dubbo.rpc.protocol.tri.TripleContentType;
 import org.apache.dubbo.rpc.protocol.tri.TripleHeaderEnum;
 import org.apache.dubbo.rpc.protocol.tri.command.CancelQueueCommand;
 import org.apache.dubbo.rpc.protocol.tri.command.DataQueueCommand;
@@ -49,7 +51,9 @@ import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.concurrent.Executor;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicLong;
 
 import com.google.protobuf.Any;
@@ -81,7 +85,10 @@ public abstract class AbstractTripleClientStream extends AbstractStream implemen
 
     private final ClientStream.Listener listener;
     protected final TripleWriteQueue writeQueue;
+    private final ThreadlessExecutor threadlessExecutor;
     private StreamingDecoder deframer;
+    private boolean inboundClosed;
+    private volatile boolean cleanupOnly;
     private final Channel parent;
     private TripleStreamChannelFuture streamChannelFuture;
     private boolean halfClosed;
@@ -106,10 +113,7 @@ public abstract class AbstractTripleClientStream extends AbstractStream implemen
             TripleWriteQueue writeQueue,
             ClientStream.Listener listener,
             Http2StreamChannel http2StreamChannel) {
-        super(executor, frameworkModel);
-        this.parent = http2StreamChannel.parent();
-        this.listener = listener;
-        this.writeQueue = writeQueue;
+        this(frameworkModel, executor, writeQueue, listener, http2StreamChannel.parent());
     }
 
     protected AbstractTripleClientStream(
@@ -122,6 +126,48 @@ public abstract class AbstractTripleClientStream extends AbstractStream implemen
         this.parent = parent;
         this.listener = listener;
         this.writeQueue = writeQueue;
+        this.threadlessExecutor = executor instanceof ThreadlessExecutor ? (ThreadlessExecutor) executor : null;
+        if (threadlessExecutor != null) {
+            setExecutor(this::executeThreadless);
+            threadlessExecutor.addShutdownHook(() -> this.executor.execute(this::disposeDeframer));
+        }
+    }
+
+    private void executeThreadless(Runnable task) {
+        if (!threadlessExecutor.isShutdown()) {
+            try {
+                threadlessExecutor.execute(task);
+                return;
+            } catch (RejectedExecutionException e) {
+                if (!threadlessExecutor.isShutdown()) {
+                    throw e;
+                }
+            }
+        }
+        // A synchronous caller has stopped draining its executor. Run only cleanup in stream order.
+        cleanupOnly = true;
+        task.run();
+    }
+
+    private boolean isThreadlessShutdown() {
+        return threadlessExecutor != null && threadlessExecutor.isShutdown();
+    }
+
+    private void scheduleDeframerDisposal() {
+        try {
+            executor.execute(this::disposeDeframer);
+        } catch (RejectedExecutionException e) {
+            LOGGER.error(PROTOCOL_FAILED_RESPONSE, "", "", "Failed to submit client deframer cleanup", e);
+        }
+    }
+
+    private void disposeDeframer() {
+        inboundClosed = true;
+        StreamingDecoder decoder = deframer;
+        deframer = null;
+        if (decoder != null) {
+            decoder.onStreamClosed();
+        }
     }
 
     @Override
@@ -171,15 +217,24 @@ public abstract class AbstractTripleClientStream extends AbstractStream implemen
     }
 
     private void transportException(Throwable cause) {
+        scheduleDeframerDisposal();
         final TriRpcStatus status =
                 TriRpcStatus.INTERNAL.withDescription("Http2 exception").withCause(cause);
         listener.onComplete(status, null, null, false);
     }
 
     public ChannelFuture cancelByLocal(TriRpcStatus status) {
+        scheduleDeframerDisposal();
         ChannelFuture checkResult = preCheck();
         if (!checkResult.isSuccess()) {
             return checkResult;
+        }
+        if (streamChannelFuture == null) {
+            // Stream channel was never allocated (initStream failed before assigning it),
+            // so there is nothing to cancel on the wire. Do not mask the original failure
+            // with an IllegalArgumentException from CancelQueueCommand.
+            rst = true;
+            return parent.newSucceededFuture();
         }
         final CancelQueueCommand cmd = CancelQueueCommand.createCommand(streamChannelFuture, Http2Error.CANCEL);
 
@@ -207,7 +262,9 @@ public abstract class AbstractTripleClientStream extends AbstractStream implemen
         final int messageSize = message.length;
         onSendingBytes(messageSize);
 
-        final DataQueueCommand cmd = DataQueueCommand.create(streamChannelFuture, message, false, compressFlag);
+        final DataQueueCommand cmd = isHttp()
+                ? DataQueueCommand.httpBody(streamChannelFuture, message)
+                : DataQueueCommand.create(streamChannelFuture, message, false, compressFlag);
         return this.writeQueue.enqueueFuture(cmd, parent.eventLoop()).addListener(future -> {
             if (!future.isSuccess()) {
                 rollbackSendingBytes(messageSize);
@@ -263,7 +320,13 @@ public abstract class AbstractTripleClientStream extends AbstractStream implemen
 
     @Override
     public void request(int n) {
-        deframer.request(n);
+        if (!isThreadlessShutdown()) {
+            executor.execute(() -> {
+                if (deframer != null && !cleanupOnly) {
+                    deframer.request(n);
+                }
+            });
+        }
     }
 
     @Override
@@ -280,9 +343,14 @@ public abstract class AbstractTripleClientStream extends AbstractStream implemen
         });
     }
 
+    private boolean isHttp() {
+        TripleContentType type = listener.expectedContentType();
+        return type != null && type.isHttp();
+    }
+
     private ChannelFuture preCheck() {
         if (rst) {
-            return streamChannelFuture.getNow().newFailedFuture(new IOException("stream channel has reset"));
+            return parent.newFailedFuture(new IOException("stream channel has reset"));
         }
         return parent.newSucceededFuture();
     }
@@ -305,7 +373,8 @@ public abstract class AbstractTripleClientStream extends AbstractStream implemen
 
     @Override
     public boolean isReady() {
-        Channel channel = streamChannelFuture.getNow();
+        TripleStreamChannelFuture future = streamChannelFuture;
+        Channel channel = future == null ? null : future.getNow();
         if (channel == null) {
             return false;
         }
@@ -330,13 +399,47 @@ public abstract class AbstractTripleClientStream extends AbstractStream implemen
 
     class ClientTransportListener extends AbstractH2TransportListener implements H2TransportListener {
 
+        private HttpUnaryResponse http;
+        private Http2Headers httpHeaders;
+
+        private void httpHeaders(Http2Headers headers, boolean endStream) {
+            if (headers.status() != null) {
+                int status = Integer.parseInt(headers.status().toString());
+                if (status < 200) return;
+                if (http == null) http = new HttpUnaryResponse(listener);
+                httpHeaders = headers;
+                http.start(
+                        status,
+                        headers.getAll("content-type").size() == 1
+                                ? Objects.toString(headers.get("content-type"), null)
+                                : null,
+                        Objects.toString(headers.get("content-encoding"), null));
+            }
+            if (endStream) finishHttp();
+        }
+
+        private void finishHttp() {
+            inboundClosed = true;
+            TriRpcStatus status =
+                    http == null ? TriRpcStatus.INTERNAL.withDescription("Missing HTTP headers") : http.finish();
+            http = null;
+            Map<CharSequence, String> reserved = filterReservedHeaders(httpHeaders);
+            Map<String, Object> attachments =
+                    headersToMap(httpHeaders, () -> reserved.get(TripleHeaderEnum.TRI_HEADER_CONVERT.getKey()));
+            listener.onComplete(status, attachments, reserved, false);
+            httpHeaders = null;
+        }
+
         private TriRpcStatus transportError;
         private DeCompressor decompressor;
         private boolean headerReceived;
         private Http2Headers trailers;
 
         void handleH2TransportError(TriRpcStatus status) {
-            writeQueue.enqueue(CancelQueueCommand.createCommand(streamChannelFuture, Http2Error.NO_ERROR));
+            disposeDeframer();
+            if (streamChannelFuture != null) {
+                writeQueue.enqueue(CancelQueueCommand.createCommand(streamChannelFuture, Http2Error.NO_ERROR));
+            }
             rst = true;
             finishProcess(status, null, false);
         }
@@ -366,6 +469,16 @@ public abstract class AbstractTripleClientStream extends AbstractStream implemen
             if (contentType == null || !GrpcUtils.isGrpcRequest(contentType.toString())) {
                 return TriRpcStatus.fromCode(TriRpcStatus.httpStatusToGrpcCode(httpStatus))
                         .withDescription("HTTP status: " + httpStatus + ", invalid content-type: " + contentType);
+            }
+            TripleContentType expected = listener.expectedContentType();
+            CharSequence status = headers.get(TripleHeaderEnum.STATUS_KEY.getKey());
+            if (expected != null
+                    && expected != TripleContentType.LEGACY
+                    && httpStatus == 200
+                    && (status == null || "0".contentEquals(status))
+                    && TripleContentType.parse(contentType.toString()) != expected) {
+                return TriRpcStatus.INTERNAL.withDescription(
+                        "Expected " + expected.mediaType().getName() + " response");
             }
             return null;
         }
@@ -437,19 +550,19 @@ public abstract class AbstractTripleClientStream extends AbstractStream implemen
         }
 
         void onTrailersReceived(Http2Headers trailers) {
+            inboundClosed = true;
             if (transportError == null && !headerReceived) {
                 transportError = validateHeaderStatus(trailers);
             }
-            this.trailers = trailers;
-            TriRpcStatus status;
-            if (transportError == null) {
-                status = statusFromTrailers(trailers);
-            } else {
+            if (transportError != null) {
                 transportError = transportError.appendDescription("trailers: " + trailers);
-                status = transportError;
+                disposeDeframer();
+                finishProcess(transportError, trailers, false);
+                return;
             }
+            this.trailers = trailers;
             if (deframer == null) {
-                finishProcess(status, trailers, false);
+                finishProcess(statusFromTrailers(trailers), trailers, false);
             } else {
                 deframer.close();
             }
@@ -503,9 +616,15 @@ public abstract class AbstractTripleClientStream extends AbstractStream implemen
                 List<Any> detailList = statusDetail.getDetailsList();
                 Map<Class<?>, Object> classObjectMap = tranFromStatusDetails(detailList);
 
+                // google.rpc.Status carries the message unencoded, so prefer the percent-encoded grpc-message.
+                // Dubbo 3.0 to 3.2 providers wrote the same percent-encoded text into both.
+                String message = metadata.get(TripleHeaderEnum.MESSAGE_KEY.getKey());
+                if (message == null) {
+                    message = statusDetail.getMessage();
+                }
                 // get common exception from DebugInfo
                 TriRpcStatus status = TriRpcStatus.fromCode(statusDetail.getCode())
-                        .withDescription(TriRpcStatus.decodeMessage(statusDetail.getMessage()));
+                        .withDescription(TriRpcStatus.decodeMessage(message));
                 DebugInfo debugInfo = (DebugInfo) classObjectMap.get(DebugInfo.class);
                 if (debugInfo != null) {
                     String msg = ExceptionUtils.getStackFrameString(debugInfo.getStackEntriesList());
@@ -540,10 +659,20 @@ public abstract class AbstractTripleClientStream extends AbstractStream implemen
 
         @Override
         public void onHeader(Http2Headers headers, boolean endStream) {
+            if (isThreadlessShutdown()) {
+                return;
+            }
             if (LOGGER.isDebugEnabled()) {
                 LOGGER.debug("endStream: {} HEADERS: {}", endStream, headers);
             }
             executor.execute(() -> {
+                if (inboundClosed || cleanupOnly) {
+                    return;
+                }
+                if (isHttp()) {
+                    httpHeaders(headers, endStream);
+                    return;
+                }
                 if (endStream) {
                     if (!halfClosed) {
                         Channel channel = streamChannelFuture.getNow();
@@ -562,6 +691,10 @@ public abstract class AbstractTripleClientStream extends AbstractStream implemen
 
         @Override
         public void onData(ByteBuf data, boolean endStream) {
+            if (isThreadlessShutdown()) {
+                ReferenceCountUtil.release(data);
+                return;
+            }
             if (LOGGER.isDebugEnabled()) {
                 LOGGER.debug("endStream: {} DATA: {}", endStream, data.toString(StandardCharsets.UTF_8));
             }
@@ -577,8 +710,28 @@ public abstract class AbstractTripleClientStream extends AbstractStream implemen
         }
 
         private void doOnData(ByteBuf data, boolean endStream) {
+            if (inboundClosed || cleanupOnly) {
+                ReferenceCountUtil.release(data);
+                return;
+            }
+            if (isHttp()) {
+                int length = data.readableBytes();
+                try {
+                    boolean ok = http != null && http.append(data);
+                    if (!ok && !endStream) {
+                        writeQueue.enqueue(CancelQueueCommand.createCommand(streamChannelFuture, Http2Error.CANCEL));
+                    }
+                    if (!ok || endStream) finishHttp();
+                } finally {
+                    ReferenceCountUtil.release(data);
+                    consumeBytes(length);
+                }
+                return;
+            }
             if (transportError != null) {
-                transportError.appendDescription("Data:" + data.toString(StandardCharsets.UTF_8));
+                if (listener.expectedContentType() == TripleContentType.LEGACY) {
+                    transportError.appendDescription("Data:" + data.toString(StandardCharsets.UTF_8));
+                }
                 ReferenceCountUtil.release(data);
                 if (transportError.description.length() > 512 || endStream) {
                     handleH2TransportError(transportError);
@@ -597,7 +750,14 @@ public abstract class AbstractTripleClientStream extends AbstractStream implemen
 
         @Override
         public void cancelByRemote(long errorCode) {
+            if (isThreadlessShutdown()) {
+                return;
+            }
             executor.execute(() -> {
+                if (inboundClosed || cleanupOnly) {
+                    return;
+                }
+                disposeDeframer();
                 transportError =
                         TriRpcStatus.CANCELLED.withDescription("Canceled by remote peer, errorCode=" + errorCode);
                 finishProcess(transportError, null, false);
@@ -606,7 +766,16 @@ public abstract class AbstractTripleClientStream extends AbstractStream implemen
 
         @Override
         public void onClose() {
-            executor.execute(listener::onClose);
+            if (isThreadlessShutdown()) {
+                return;
+            }
+            executor.execute(() -> {
+                if (inboundClosed || cleanupOnly) {
+                    return;
+                }
+                disposeDeframer();
+                listener.onClose();
+            });
         }
 
         @Override

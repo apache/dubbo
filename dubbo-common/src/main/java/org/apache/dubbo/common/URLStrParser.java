@@ -30,6 +30,7 @@ import static org.apache.dubbo.common.utils.Utf8Utils.decodeUtf8;
 
 public final class URLStrParser {
     public static final String ENCODED_QUESTION_MARK = "%3F";
+    private static final String ENCODED_QUESTION_MARK_LOWER_CASE = "%3f";
     public static final String ENCODED_TIMESTAMP_KEY = "timestamp%3D";
     public static final String ENCODED_PID_KEY = "pid%3D";
     public static final String ENCODED_AND_MARK = "%26";
@@ -151,7 +152,11 @@ public final class URLStrParser {
         String host = null;
         int port = 0;
         int hostEndIdx = lastIndexOf(decodedBody, ':', starIdx, endIdx);
-        if (hostEndIdx > 0 && hostEndIdx < decodedBody.length() - 1) {
+        // Bracketed IPv6 host without a port, e.g. [::1]: the colons inside the
+        // brackets belong to the address, not to a host:port separator.
+        boolean bracketedHostWithoutPort =
+                endIdx > starIdx && decodedBody.charAt(starIdx) == '[' && decodedBody.charAt(endIdx - 1) == ']';
+        if (!bracketedHostWithoutPort && hostEndIdx > 0 && hostEndIdx < decodedBody.length() - 1) {
             if (lastIndexOf(decodedBody, '%', starIdx, endIdx) > hostEndIdx) {
                 // ipv6 address with scope id
                 // e.g. fe80:0:0:0:894:aeec:f37d:23e1%en0
@@ -209,7 +214,12 @@ public final class URLStrParser {
      */
     public static URL parseEncodedStr(String encodedURLStr) {
         Map<String, String> parameters = null;
-        int pathEndIdx = encodedURLStr.toUpperCase().indexOf("%3F"); // '?'
+        // Find the first encoded '?' without uppercasing and copying the entire URL.
+        int pathEndIdx = encodedURLStr.indexOf(ENCODED_QUESTION_MARK);
+        int lowerCasePathEndIdx = encodedURLStr.indexOf(ENCODED_QUESTION_MARK_LOWER_CASE);
+        if (pathEndIdx < 0 || (lowerCasePathEndIdx >= 0 && lowerCasePathEndIdx < pathEndIdx)) {
+            pathEndIdx = lowerCasePathEndIdx;
+        }
         if (pathEndIdx >= 0) {
             parameters = parseEncodedParams(encodedURLStr, pathEndIdx + 3);
         } else {

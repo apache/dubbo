@@ -120,6 +120,7 @@ public class DefaultSerializeClassChecker implements AllowClassNotifyListener {
             }
         }
 
+        serializeSecurityManager.notifyClassResolved(aClass);
         return aClass;
     }
 

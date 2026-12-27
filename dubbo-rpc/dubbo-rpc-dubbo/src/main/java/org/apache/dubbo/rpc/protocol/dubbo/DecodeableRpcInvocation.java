@@ -16,6 +16,7 @@
  */
 package org.apache.dubbo.rpc.protocol.dubbo;
 
+import org.apache.dubbo.common.diagnostics.DiagnosticSpan;
 import org.apache.dubbo.common.logger.ErrorTypeAwareLogger;
 import org.apache.dubbo.common.logger.LoggerFactory;
 import org.apache.dubbo.common.serialize.Cleanable;
@@ -34,6 +35,7 @@ import org.apache.dubbo.remoting.exchange.Request;
 import org.apache.dubbo.remoting.transport.CodecSupport;
 import org.apache.dubbo.remoting.transport.ExceedPayloadLimitException;
 import org.apache.dubbo.rpc.RpcInvocation;
+import org.apache.dubbo.rpc.diagnostics.RpcDiagnostics;
 import org.apache.dubbo.rpc.model.ApplicationModel;
 import org.apache.dubbo.rpc.model.FrameworkModel;
 import org.apache.dubbo.rpc.model.FrameworkServiceRepository;
@@ -102,9 +104,14 @@ public class DecodeableRpcInvocation extends RpcInvocation implements Codec, Dec
     @Override
     public void decode() throws Exception {
         if (!hasDecoded && channel != null && inputStream != null) {
+            put(DiagnosticSpan.RECEIVED_NANOS, request.getReceivedNanos());
             try {
                 decode(channel, inputStream);
+                RpcDiagnostics.codec(
+                        channel.getUrl(), this, request.getId(), "codec.provider.decode", null, serializationType);
             } catch (Throwable e) {
+                RpcDiagnostics.codec(
+                        channel.getUrl(), this, request.getId(), "codec.provider.decode", e, serializationType);
                 if (log.isWarnEnabled()) {
                     log.warn(PROTOCOL_FAILED_DECODE, "", "", "Decode rpc invocation failed: " + e.getMessage(), e);
                 }

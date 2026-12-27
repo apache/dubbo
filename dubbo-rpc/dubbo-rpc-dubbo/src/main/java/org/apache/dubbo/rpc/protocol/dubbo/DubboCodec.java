@@ -17,6 +17,7 @@
 package org.apache.dubbo.rpc.protocol.dubbo;
 
 import org.apache.dubbo.common.Version;
+import org.apache.dubbo.common.diagnostics.DiagnosticSpan;
 import org.apache.dubbo.common.io.Bytes;
 import org.apache.dubbo.common.io.UnsafeByteArrayInputStream;
 import org.apache.dubbo.common.logger.ErrorTypeAwareLogger;
@@ -33,11 +34,13 @@ import org.apache.dubbo.remoting.exchange.HeartBeatResponse;
 import org.apache.dubbo.remoting.exchange.Request;
 import org.apache.dubbo.remoting.exchange.Response;
 import org.apache.dubbo.remoting.exchange.codec.ExchangeCodec;
+import org.apache.dubbo.remoting.exchange.support.DefaultFuture;
 import org.apache.dubbo.remoting.transport.CodecSupport;
 import org.apache.dubbo.rpc.AppResponse;
 import org.apache.dubbo.rpc.Invocation;
 import org.apache.dubbo.rpc.Result;
 import org.apache.dubbo.rpc.RpcInvocation;
+import org.apache.dubbo.rpc.diagnostics.RpcDiagnostics;
 import org.apache.dubbo.rpc.model.FrameworkModel;
 
 import java.io.ByteArrayInputStream;
@@ -96,6 +99,7 @@ public class DubboCodec extends ExchangeCodec {
         if ((flag & FLAG_REQUEST) == 0) {
             // decode response.
             Response res = new Response(id);
+            res.setDiagnosticSpan(DefaultFuture.findDiagnosticSpan(id));
             if ((flag & FLAG_EVENT) != 0) {
                 res.setEvent(true);
             }
@@ -144,6 +148,22 @@ public class DubboCodec extends ExchangeCodec {
                     res.setErrorMessage(in.readUTF());
                 }
             } catch (Throwable t) {
+                if (res.getDiagnosticSpan() != null) {
+                    DiagnosticSpan.observe(
+                            res.getDiagnosticSpan(),
+                            "codec.client.decode",
+                            "failure",
+                            DefaultFuture.getFuture(id) == null ? "LATE_RESPONSE" : "SERIALIZATION",
+                            RpcDiagnostics.fields(
+                                    "requestId",
+                                    id,
+                                    "serializationId",
+                                    proto,
+                                    "exceptionType",
+                                    t.getClass().getName()));
+                } else {
+                    RpcDiagnostics.codec(channel.getUrl(), null, id, "codec.client.decode", t, proto);
+                }
                 if (log.isWarnEnabled()) {
                     log.warn(PROTOCOL_FAILED_DECODE, "", "", "Decode response failed: " + t.getMessage(), t);
                 }
@@ -218,6 +238,7 @@ public class DubboCodec extends ExchangeCodec {
                 if (log.isWarnEnabled()) {
                     log.warn(PROTOCOL_FAILED_DECODE, "", "", "Decode request failed: " + t.getMessage(), t);
                 }
+                RpcDiagnostics.codec(channel.getUrl(), null, id, "codec.provider.decode", t, proto);
                 // bad request
                 req = new HeartBeatRequest(id);
                 req.setBroken(true);

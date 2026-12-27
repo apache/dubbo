@@ -28,6 +28,8 @@ maven-eclipse.xml
 *.cache
 *.diff
 *.patch
+!/dubbo-test/xds/istio/grpcgen-1.31.1-*.patch
+!/dubbo-test/xds/istio/istio-1.31.1-file-registry.patch
 *.tmp
 
 # system ignore

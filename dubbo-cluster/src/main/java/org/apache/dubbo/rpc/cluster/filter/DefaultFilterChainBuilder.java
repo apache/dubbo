@@ -24,6 +24,7 @@ import org.apache.dubbo.common.utils.CollectionUtils;
 import org.apache.dubbo.rpc.Filter;
 import org.apache.dubbo.rpc.Invoker;
 import org.apache.dubbo.rpc.cluster.ClusterInvoker;
+import org.apache.dubbo.rpc.diagnostics.DiagnosticInvoker;
 import org.apache.dubbo.rpc.model.ApplicationModel;
 import org.apache.dubbo.rpc.model.ModuleModel;
 import org.apache.dubbo.rpc.model.ScopeModel;
@@ -70,10 +71,10 @@ public class DefaultFilterChainBuilder implements FilterChainBuilder {
                 final Invoker<T> next = last;
                 last = new CopyOfFilterChainNode<>(originalInvoker, next, filter);
             }
-            return new CallbackRegistrationInvoker<>(last, filters);
+            return new CallbackRegistrationInvoker<>(new DiagnosticInvoker<>(last, group), filters);
         }
 
-        return last;
+        return new DiagnosticInvoker<>(last, group);
     }
 
     /**
@@ -111,10 +112,11 @@ public class DefaultFilterChainBuilder implements FilterChainBuilder {
                 final Invoker<T> next = last;
                 last = new CopyOfClusterFilterChainNode<>(originalInvoker, next, filter);
             }
-            return new ClusterCallbackRegistrationInvoker<>(originalInvoker, last, filters);
+            return new ClusterCallbackRegistrationInvoker<>(
+                    originalInvoker, new DiagnosticClusterInvoker<>(last), filters);
         }
 
-        return last;
+        return new DiagnosticClusterInvoker<>(last);
     }
 
     private <T> List<T> sortingAndDeduplication(List<T> filters, List<ExtensionDirector> directors) {

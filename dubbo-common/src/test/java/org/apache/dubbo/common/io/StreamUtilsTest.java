@@ -16,12 +16,15 @@
  */
 package org.apache.dubbo.common.io;
 
+import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.PushbackInputStream;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import static org.hamcrest.CoreMatchers.is;
 import static org.hamcrest.MatcherAssert.assertThat;
@@ -176,5 +179,33 @@ class StreamUtilsTest {
                 }
             }
         });
+    }
+
+    @ParameterizedTest
+    @ValueSource(longs = {Long.MAX_VALUE, Long.MAX_VALUE - 1, Integer.MAX_VALUE})
+    void testLimitedInputStreamSkipLargeCountAfterRead(long requested) throws IOException {
+        InputStream is = StreamUtils.limitedInputStream(new ByteArrayInputStream(new byte[] {10, 20, 30}), 3);
+        assertEquals(10, is.read());
+        assertEquals(2L, is.skip(requested));
+        assertEquals(0, is.available());
+        assertEquals(-1, is.read());
+    }
+
+    @Test
+    void testLimitedInputStreamSkipLargeCountAtEndDoesNotRewind() throws IOException {
+        InputStream is = StreamUtils.limitedInputStream(new ByteArrayInputStream(new byte[] {10, 20, 30}), 3);
+        assertEquals(3L, is.skip(3));
+        assertEquals(0L, is.skip(Long.MAX_VALUE));
+        assertEquals(0, is.available());
+        assertEquals(-1, is.read());
+    }
+
+    @ParameterizedTest
+    @ValueSource(longs = {0, -1, Long.MIN_VALUE})
+    void testLimitedInputStreamSkipNonPositiveCount(long requested) throws IOException {
+        InputStream is = StreamUtils.limitedInputStream(new ByteArrayInputStream(new byte[] {10, 20}), 2);
+        assertEquals(0L, is.skip(requested));
+        assertEquals(2, is.available());
+        assertEquals(10, is.read());
     }
 }

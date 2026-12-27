@@ -16,6 +16,7 @@
  */
 package org.apache.dubbo.remoting.http12.message;
 
+import org.apache.dubbo.common.logger.ErrorTypeAwareLogger;
 import org.apache.dubbo.common.utils.CollectionUtils;
 import org.apache.dubbo.common.utils.StringUtils;
 import org.apache.dubbo.remoting.http12.HttpChannel;
@@ -52,7 +53,12 @@ import io.netty.handler.codec.http.multipart.InterfaceHttpData;
 import io.netty.handler.codec.http.multipart.InterfaceHttpData.HttpDataType;
 import io.netty.handler.codec.http2.Http2Headers.PseudoHeaderName;
 
+import static org.apache.dubbo.common.constants.LoggerCodeConstants.INTERNAL_ERROR;
+import static org.apache.dubbo.common.logger.LoggerFactory.getErrorTypeAwareLogger;
+
 public class DefaultHttpRequest implements HttpRequest {
+
+    private static final ErrorTypeAwareLogger LOGGER = getErrorTypeAwareLogger(DefaultHttpRequest.class);
 
     private final HttpMetadata metadata;
     private final HttpChannel channel;
@@ -278,7 +284,7 @@ public class DefaultHttpRequest implements HttpRequest {
     public List<Locale> locales() {
         List<Locale> locales = this.locales;
         if (locales == null) {
-            locales = HttpUtils.parseAcceptLanguage(headers.getFirst(HttpHeaderNames.CONTENT_LANGUAGE.getKey()));
+            locales = HttpUtils.parseAcceptLanguage(headers.getFirst(HttpHeaderNames.ACCEPT_LANGUAGE.getKey()));
             if (locales.isEmpty()) {
                 locales = Collections.singletonList(Locale.getDefault());
             }
@@ -310,7 +316,7 @@ public class DefaultHttpRequest implements HttpRequest {
         }
         host = getHost0();
         if (host != null) {
-            int index = host.lastIndexOf(':');
+            int index = getHostPortSeparator(host);
             return index == -1 ? host : host.substring(0, index);
         }
         return localHost();
@@ -324,10 +330,16 @@ public class DefaultHttpRequest implements HttpRequest {
         }
         String host = getHost0();
         if (host != null) {
-            int index = host.lastIndexOf(':');
-            return index == -1 ? -1 : Integer.parseInt(host.substring(0, index));
+            int index = getHostPortSeparator(host);
+            return index == -1 ? -1 : Integer.parseInt(host.substring(index + 1));
         }
         return localPort();
+    }
+
+    private static int getHostPortSeparator(String host) {
+        int index = host.lastIndexOf(':');
+        // IPv6 地址内部的冒号不能作为端口分隔符。
+        return index > host.lastIndexOf(']') ? index : -1;
     }
 
     private String getHost0() {
@@ -673,6 +685,22 @@ public class DefaultHttpRequest implements HttpRequest {
         if (HttpMethods.isPost(method)) {
             postDecoder = null;
             postParsed = false;
+        }
+    }
+
+    @Override
+    public void destroyPostDecoder() {
+        HttpPostRequestDecoder postDecoder = this.postDecoder;
+        if (postDecoder == null) {
+            return;
+        }
+        this.postDecoder = null;
+        // Keep the parsed flag so that the decoder is not lazily recreated after the request has completed.
+        postParsed = true;
+        try {
+            postDecoder.destroy();
+        } catch (Exception e) {
+            LOGGER.warn(INTERNAL_ERROR, "", "", "Error while destroying the post request decoder", e);
         }
     }
 

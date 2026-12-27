@@ -22,6 +22,11 @@ import org.apache.dubbo.common.logger.LoggerFactory;
 import java.util.Locale;
 import java.util.Objects;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Consumer;
+
+import static org.apache.dubbo.common.constants.LoggerCodeConstants.COMMON_FAILED_NOTIFY_EVENT;
 
 public class SerializeSecurityManager {
     private static final ErrorTypeAwareLogger logger =
@@ -34,6 +39,8 @@ public class SerializeSecurityManager {
     private final Set<String> disAllowedPrefix = new ConcurrentHashSet<>();
 
     private final Set<AllowClassNotifyListener> listeners = new ConcurrentHashSet<>();
+    private final ConcurrentHashMap<Consumer<Class<?>>, AtomicBoolean> resolvedClassObservers =
+            new ConcurrentHashMap<>();
 
     private final Set<String> warnedClasses = new ConcurrentHashSet<>(1);
 
@@ -42,6 +49,34 @@ public class SerializeSecurityManager {
     private volatile SerializeCheckStatus defaultCheckStatus = AllowClassNotifyListener.DEFAULT_STATUS;
 
     private volatile Boolean checkSerializable = null;
+
+    /**
+     * Registers an optional observer for types accepted by the default serialization class checker.
+     * An observer runs on the calling thread and should avoid blocking. The checker supplies
+     * type metadata only, once for each successful check.
+     */
+    public void addResolvedClassObserver(Consumer<Class<?>> observer) {
+        resolvedClassObservers.putIfAbsent(Objects.requireNonNull(observer, "observer"), new AtomicBoolean());
+    }
+
+    public void removeResolvedClassObserver(Consumer<Class<?>> observer) {
+        resolvedClassObservers.remove(observer);
+    }
+
+    void notifyClassResolved(Class<?> type) {
+        if (resolvedClassObservers.isEmpty() || type.isPrimitive()) {
+            return;
+        }
+        resolvedClassObservers.forEach((observer, failureLogged) -> {
+            try {
+                observer.accept(type);
+            } catch (RuntimeException | LinkageError failure) {
+                if (failureLogged.compareAndSet(false, true)) {
+                    logger.warn(COMMON_FAILED_NOTIFY_EVENT, "", "", "Serialization class observer failed", failure);
+                }
+            }
+        });
+    }
 
     public void addToAlwaysAllowed(String className) {
         boolean modified = alwaysAllowedPrefix.add(className);
