@@ -239,9 +239,8 @@ class PreferredTrafficClusterInvokerTest {
     @Test
     void noPreferredAndNoSelectableBackupThrows() {
         // No preferred, and the backup room has no weight (absent -> 0, sc never hits) -> must throw.
-        // Note: if the backup room had a weight, the current implementation would return the backup
-        //       when sc hits and only throw when sc misses (non-deterministic); this test only covers
-        //       the deterministic failure path of "no selectable room".
+        // preferredInvoker == null is checked before chosedInvoker is used, so this always throws
+        // regardless of the sc value.
         PreferredTrafficClusterInvoker invoker = newInvoker(RoomWeightConfig.EMPTY);
         given(invocation.getMethodName()).willReturn("anyMethod");
         List<Invoker> noPreferred = java.util.Arrays.asList(backup); // only backup, no preferred
