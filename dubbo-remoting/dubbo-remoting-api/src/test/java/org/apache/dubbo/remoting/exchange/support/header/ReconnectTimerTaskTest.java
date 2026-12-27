@@ -18,6 +18,7 @@ package org.apache.dubbo.remoting.exchange.support.header;
 
 import org.apache.dubbo.common.URL;
 import org.apache.dubbo.common.timer.HashedWheelTimer;
+import org.apache.dubbo.common.timer.Timeout;
 
 import java.util.Collections;
 import java.util.concurrent.TimeUnit;
@@ -26,6 +27,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.mockito.Mockito;
 
 import static org.apache.dubbo.common.constants.CommonConstants.DUBBO_VERSION_KEY;
 import static org.apache.dubbo.remoting.Constants.HEARTBEAT_CHECK_TICK;
@@ -87,5 +89,19 @@ class ReconnectTimerTaskTest {
         await().atMost(2, TimeUnit.SECONDS)
                 .pollInterval(10, TimeUnit.MILLISECONDS)
                 .untilAsserted(() -> Assertions.assertTrue(channel.getReconnectCount() > 1));
+    }
+
+    @Test
+    void testCancelledTaskDoesNotReconnectWhenRunFiresLate() throws Exception {
+        MockChannel lateChannel = new MockChannel();
+        ReconnectTimerTask lateTask =
+                new ReconnectTimerTask(() -> Collections.singleton(lateChannel), reconnectTimer, 60_000L, 60_000);
+        lateTask.cancel();
+
+        // A timeout that was already firing when cancel() happened must not
+        // reconnect a channel whose client is being closed.
+        lateTask.run(Mockito.mock(Timeout.class));
+
+        Assertions.assertEquals(0, lateChannel.getReconnectCount());
     }
 }

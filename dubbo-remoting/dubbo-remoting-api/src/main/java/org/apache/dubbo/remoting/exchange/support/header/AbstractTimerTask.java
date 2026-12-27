@@ -83,11 +83,24 @@ public abstract class AbstractTimerTask implements TimerTask {
     }
 
     @Override
-    public synchronized void run(Timeout timeout) throws Exception {
-        Collection<Channel> channels = channelProvider.getChannels();
-        for (Channel channel : channels) {
-            if (!channel.isClosed()) {
-                doTask(channel);
+    public void run(Timeout timeout) throws Exception {
+        // Do not hold this task's monitor while doTask() runs: a task such as
+        // ReconnectTimerTask calls back into HeaderExchangeClient.reconnect(),
+        // which is synchronized on the client, while HeaderExchangeClient.close()
+        // holds the client monitor and calls cancel(), which is synchronized on
+        // this task. Holding the task monitor across doTask() therefore creates
+        // a lock-ordering deadlock between close() and the timer thread, and the
+        // timer is shared by all clients. cancel() and reput() stay synchronized
+        // with each other, so a cancelled task still cannot reschedule itself.
+        if (!cancel) {
+            Collection<Channel> channels = channelProvider.getChannels();
+            for (Channel channel : channels) {
+                if (cancel) {
+                    break;
+                }
+                if (!channel.isClosed()) {
+                    doTask(channel);
+                }
             }
         }
         reput(timeout);
