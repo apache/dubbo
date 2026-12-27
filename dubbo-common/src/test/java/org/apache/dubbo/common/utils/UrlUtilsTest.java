@@ -409,6 +409,16 @@ class UrlUtilsTest {
         // Matching must backtrack when an early '*' consumes too much.
         assertTrue(UrlUtils.isMatchGlobPattern("a*a*a*b", "aaab"));
         assertFalse(UrlUtils.isMatchGlobPattern("a*a*a*b", "aaa"));
+        // A literal '*' in the value is just a character the wildcard can
+        // consume; it must not swallow the wildcard itself.
+        assertTrue(UrlUtils.isMatchGlobPattern("a*b", "a**b"));
+        assertTrue(UrlUtils.isMatchGlobPattern("*ab", "*xab"));
+        assertTrue(UrlUtils.isMatchGlobPattern("a*", "a*b"));
+        assertTrue(UrlUtils.isMatchGlobPattern("*", "*"));
+        assertTrue(UrlUtils.isMatchGlobPattern("a*b", "a*b"));
+        assertTrue(UrlUtils.isMatchGlobPattern("*a*", "*a*"));
+        assertFalse(UrlUtils.isMatchGlobPattern("a*b", "a**c"));
+        assertFalse(UrlUtils.isMatchGlobPattern("*ab", "*xac"));
     }
 
     @Test

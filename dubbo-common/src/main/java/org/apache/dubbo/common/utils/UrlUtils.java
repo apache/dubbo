@@ -482,12 +482,15 @@ public class UrlUtils {
         int starIndex = -1;
         int starValueIndex = 0;
         while (valueIndex < value.length()) {
-            if (patternIndex < pattern.length() && pattern.charAt(patternIndex) == value.charAt(valueIndex)) {
-                patternIndex++;
-                valueIndex++;
-            } else if (patternIndex < pattern.length() && pattern.charAt(patternIndex) == '*') {
+            // Check '*' before literal equality: a literal '*' in the value
+            // must be consumable by the wildcard (with a backtrack point),
+            // not matched against the wildcard itself.
+            if (patternIndex < pattern.length() && pattern.charAt(patternIndex) == '*') {
                 starIndex = patternIndex++;
                 starValueIndex = valueIndex;
+            } else if (patternIndex < pattern.length() && pattern.charAt(patternIndex) == value.charAt(valueIndex)) {
+                patternIndex++;
+                valueIndex++;
             } else if (starIndex != -1) {
                 patternIndex = starIndex + 1;
                 valueIndex = ++starValueIndex;
