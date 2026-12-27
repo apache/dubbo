@@ -53,6 +53,7 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ThreadLocalRandom;
@@ -87,14 +88,19 @@ public abstract class AbstractMetadataReport implements MetadataReport {
 
     protected static final int ONE_DAY_IN_MILLISECONDS = 60 * 24 * 60 * 1000;
     private static final int FOUR_HOURS_IN_MILLISECONDS = 60 * 4 * 60 * 1000;
+    // Max times to retry to save properties to local cache file
+    private static final int MAX_RETRY_TIMES_SAVE_PROPERTIES = 3;
+    // Default interval in millisecond for saving properties to local cache file
+    private static final long DEFAULT_INTERVAL_SAVE_PROPERTIES = 500L;
     // Log output
     protected final ErrorTypeAwareLogger logger = LoggerFactory.getErrorTypeAwareLogger(getClass());
 
     // Local disk cache, where the special key value.registries records the list of metadata centers, and the others are
     // the list of notified service providers
     final Properties properties = new Properties();
-    private final ExecutorService reportCacheExecutor =
-            Executors.newFixedThreadPool(1, new NamedThreadFactory("DubboSaveMetadataReport", true));
+    private final ScheduledExecutorService reportCacheExecutor =
+            Executors.newScheduledThreadPool(1, new NamedThreadFactory("DubboSaveMetadataReport", true));
+    private final AtomicInteger savePropertiesRetryTimes = new AtomicInteger();
     final Map<MetadataIdentifier, Object> allMetadataReports = new ConcurrentHashMap<>(4);
 
     private final AtomicLong lastCacheChanged = new AtomicLong();
@@ -216,17 +222,41 @@ public abstract class AbstractMetadataReport implements MetadataReport {
                     lock.release();
                 }
             }
+            savePropertiesRetryTimes.set(0);
         } catch (Throwable e) {
-            if (version < lastCacheChanged.get()) {
+            if (savePropertiesRetryTimes.incrementAndGet() >= MAX_RETRY_TIMES_SAVE_PROPERTIES) {
+                logger.warn(
+                        COMMON_UNEXPECTED_EXCEPTION,
+                        "",
+                        "",
+                        "Failed to save service store file after retrying " + MAX_RETRY_TIMES_SAVE_PROPERTIES
+                                + " times, cause: " + e.getMessage(),
+                        e);
+                savePropertiesRetryTimes.set(0);
                 return;
-            } else {
-                reportCacheExecutor.execute(new SaveProperties(lastCacheChanged.incrementAndGet()));
             }
+
+            if (version < lastCacheChanged.get()) {
+                savePropertiesRetryTimes.set(0);
+                return;
+            }
+
+            try {
+                reportCacheExecutor.schedule(
+                        new SaveProperties(lastCacheChanged.incrementAndGet()),
+                        DEFAULT_INTERVAL_SAVE_PROPERTIES,
+                        TimeUnit.MILLISECONDS);
+            } catch (RejectedExecutionException rejected) {
+                // The executor has been shut down by destroy(), do not retry any more.
+                savePropertiesRetryTimes.set(0);
+                return;
+            }
+
             logger.warn(
                     COMMON_UNEXPECTED_EXCEPTION,
                     "",
                     "",
-                    "Failed to save service store file, cause: " + e.getMessage(),
+                    "Failed to save service store file, will retry, cause: " + e.getMessage(),
                     e);
         }
     }

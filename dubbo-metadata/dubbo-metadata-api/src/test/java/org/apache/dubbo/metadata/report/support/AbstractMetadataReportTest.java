@@ -30,6 +30,8 @@ import org.apache.dubbo.metadata.report.identifier.SubscriberMetadataIdentifier;
 import org.apache.dubbo.rpc.model.ApplicationModel;
 import org.apache.dubbo.rpc.model.FrameworkModel;
 
+import java.io.File;
+import java.nio.file.Files;
 import java.util.Calendar;
 import java.util.HashMap;
 import java.util.List;
@@ -325,6 +327,48 @@ class AbstractMetadataReportTest {
         String v3 = abstractMetadataReport.store.get(consumerMetadataIdentifier.getUniqueKey(KeyTypeEnum.UNIQUE_KEY));
         Map v3Map = JsonUtils.toJavaObject(v3, Map.class);
         checkParam(v3Map, application, version + "_3");
+    }
+
+    @Test
+    void testSavePropertiesRetryIsBoundedWhenCacheFileCannotBeWritten() throws Exception {
+        // Point the local cache file at a non-empty directory so every save attempt fails.
+        File cacheDir = Files.createTempDirectory("dubbo-metadata-cache").toFile();
+        File unwritableCacheFile = new File(cacheDir, "cache.properties");
+        assertTrue(unwritableCacheFile.mkdir());
+        File child = new File(unwritableCacheFile, "child");
+        assertTrue(child.createNewFile());
+
+        String filePath = unwritableCacheFile.getAbsolutePath();
+        URL url = URL.valueOf("redis://" + NetUtils.getLocalAddress().getHostName()
+                + ":4444/org.apache.dubbo.metadata.store.InterfaceNameTestService"
+                + "?version=1.0.0&application=saveRetryTest&sync=true&file=" + filePath);
+        NewMetadataReport report = new NewMetadataReport(url, applicationModel);
+        try {
+            ThreadPoolExecutor reportCacheExecutor = (ThreadPoolExecutor) report.getReportCacheExecutor();
+            long completedTaskCount1 = reportCacheExecutor.getCompletedTaskCount();
+
+            storeProvider(
+                    report, "org.apache.dubbo.metadata.store.InterfaceNameTestService", "1.0.0", null, "saveRetryTest");
+
+            // Give any retry loop ample time to spin: a bounded retry finishes within
+            // a couple of seconds, an unbounded one completes thousands of tasks.
+            Thread.sleep(2500L);
+            long completedTasks = reportCacheExecutor.getCompletedTaskCount() - completedTaskCount1;
+            assertTrue(
+                    completedTasks <= 5,
+                    "save-properties retries must be bounded, but " + completedTasks + " tasks completed");
+
+            // Once the cache file becomes writable again, the next store must save it.
+            assertTrue(child.delete());
+            assertTrue(unwritableCacheFile.delete());
+            long completedTaskCount2 = reportCacheExecutor.getCompletedTaskCount();
+            storeProvider(
+                    report, "org.apache.dubbo.metadata.store.InterfaceNameTestService", "1.0.0", null, "saveRetryTest");
+            await().until(() -> reportCacheExecutor.getCompletedTaskCount() > completedTaskCount2);
+            assertTrue(unwritableCacheFile.isFile());
+        } finally {
+            report.destroy();
+        }
     }
 
     @Test
