@@ -31,6 +31,8 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 
 import org.junit.jupiter.api.Assertions;
@@ -294,5 +296,86 @@ class ForkingClusterInvokerTest {
         Assertions.assertTrue(ret instanceof AsyncRpcResult);
         AppResponse response = ((AsyncRpcResult) ret).getResponseFuture().get(5, TimeUnit.SECONDS);
         Assertions.assertEquals("slow-ok", response.getValue());
+    }
+
+    @Test
+    void testAsyncModeDeterminedFromUrlParameter() throws Exception {
+        // In the normal proxy path nobody preselects the invoke mode before
+        // the cluster layer: async comes from the consumer URL (async=true),
+        // so a null invokeMode must not fall back to the blocking path.
+        Assertions.assertNull(invocation.getInvokeMode());
+        URL asyncUrl = URL.valueOf("test://test:11/test?forks=3&timeout=5000&async=true");
+        given(dic.getUrl()).willReturn(asyncUrl);
+        given(dic.getConsumerUrl()).willReturn(asyncUrl);
+
+        AppResponse slowResponse = new AppResponse(invocation);
+        slowResponse.setValue("slow-ok");
+        CompletableFuture<AppResponse> slow = CompletableFuture.supplyAsync(() -> {
+            try {
+                Thread.sleep(300);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            return slowResponse;
+        });
+        AsyncRpcResult slowResult = asyncResult(slow);
+        for (Invoker<ForkingClusterInvokerTest> mockInvoker : invokers) {
+            given(mockInvoker.invoke(any())).willReturn(slowResult);
+            stubInvoker(mockInvoker);
+        }
+
+        ForkingClusterInvoker<ForkingClusterInvokerTest> invoker = new ForkingClusterInvoker<>(dic);
+        Result ret = invoker.invoke(invocation);
+        Assertions.assertTrue(ret instanceof AsyncRpcResult);
+        Assertions.assertNotSame(slowResult, ret);
+        AppResponse response = ((AsyncRpcResult) ret).getResponseFuture().get(5, TimeUnit.SECONDS);
+        Assertions.assertEquals("slow-ok", response.getValue());
+    }
+
+    @Test
+    void testAsyncModeTimesOutWhenNoForkCompletes() throws Exception {
+        invocation.setInvokeMode(InvokeMode.ASYNC);
+        URL timeoutUrl = URL.valueOf("test://test:11/test?forks=3&timeout=200");
+        given(dic.getUrl()).willReturn(timeoutUrl);
+        given(dic.getConsumerUrl()).willReturn(timeoutUrl);
+        // No fork ever completes: the returned future must still finish,
+        // exceptionally, once the configured timeout elapses.
+        for (Invoker<ForkingClusterInvokerTest> mockInvoker : invokers) {
+            given(mockInvoker.invoke(any())).willReturn(asyncResult(new CompletableFuture<>()));
+            stubInvoker(mockInvoker);
+        }
+
+        ForkingClusterInvoker<ForkingClusterInvokerTest> invoker = new ForkingClusterInvoker<>(dic);
+        Result ret = invoker.invoke(invocation);
+        Assertions.assertTrue(ret instanceof AsyncRpcResult);
+        ExecutionException expected = Assertions.assertThrows(
+                ExecutionException.class,
+                () -> ((AsyncRpcResult) ret).getResponseFuture().get(5, TimeUnit.SECONDS));
+        Assertions.assertTrue(expected.getCause() instanceof RpcException);
+        Assertions.assertTrue(((RpcException) expected.getCause()).isTimeout());
+        Assertions.assertTrue(expected.getCause().getMessage().contains("Failed to forking invoke provider"));
+    }
+
+    @Test
+    void testAsyncAllFailuresCompleteWithRpcException() throws Exception {
+        invocation.setInvokeMode(InvokeMode.ASYNC);
+        // Forks that throw surface wrapped in CompletionException; the
+        // combined future must expose the same RpcException contract as the
+        // blocking path, not the raw wrapper.
+        for (Invoker<ForkingClusterInvokerTest> mockInvoker : invokers) {
+            given(mockInvoker.invoke(any())).willThrow(new RuntimeException("broken"));
+            stubInvoker(mockInvoker);
+        }
+        useAllForks();
+
+        ForkingClusterInvoker<ForkingClusterInvokerTest> invoker = new ForkingClusterInvoker<>(dic);
+        Result ret = invoker.invoke(invocation);
+        Assertions.assertTrue(ret instanceof AsyncRpcResult);
+        ExecutionException expected = Assertions.assertThrows(
+                ExecutionException.class,
+                () -> ((AsyncRpcResult) ret).getResponseFuture().get(5, TimeUnit.SECONDS));
+        Assertions.assertTrue(expected.getCause() instanceof RpcException);
+        Assertions.assertFalse(expected.getCause() instanceof CompletionException);
+        Assertions.assertTrue(expected.getCause().getMessage().contains("Failed to forking invoke provider"));
     }
 }

@@ -31,6 +31,7 @@ import org.apache.dubbo.rpc.RpcInvocation;
 import org.apache.dubbo.rpc.cluster.Directory;
 import org.apache.dubbo.rpc.cluster.LoadBalance;
 import org.apache.dubbo.rpc.diagnostics.RpcDiagnostics;
+import org.apache.dubbo.rpc.support.RpcUtils;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -39,6 +40,8 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -51,8 +54,11 @@ import static org.apache.dubbo.rpc.cluster.Constants.DEFAULT_FORKS;
  * The first fork to complete wins. A fork whose result future completes
  * exceptionally (for example on timeout or a broken connection) counts as a
  * failed fork, just like a fork that throws, so a fast failure does not beat
- * a slower success. In async invoke mode the returned result future is
- * completed by that first success, or exceptionally once every fork failed.
+ * a slower success. In async invoke mode (derived from the invocation and
+ * consumer URL, since nobody preselects it before the cluster layer) the
+ * returned result future is completed by that first success, exceptionally
+ * once every fork failed, or exceptionally when the fork timeout elapses
+ * with no fork completed.
  * <p>
  * Invoke a specific number of invokers concurrently, usually used for demanding real-time operations, but need to waste more service resources.
  *
@@ -66,14 +72,17 @@ public class ForkingClusterInvoker<T> extends AbstractClusterInvoker<T> {
      */
     private final ExecutorService executor;
 
+    private final ScheduledExecutorService scheduledExecutor;
+
     public ForkingClusterInvoker(Directory<T> directory) {
         super(directory);
-        executor = directory
+        FrameworkExecutorRepository executorRepository = directory
                 .getUrl()
                 .getOrDefaultFrameworkModel()
                 .getBeanFactory()
-                .getBean(FrameworkExecutorRepository.class)
-                .getSharedExecutor();
+                .getBean(FrameworkExecutorRepository.class);
+        executor = executorRepository.getSharedExecutor();
+        scheduledExecutor = executorRepository.getSharedScheduledExecutor();
     }
 
     @Override
@@ -97,10 +106,32 @@ public class ForkingClusterInvoker<T> extends AbstractClusterInvoker<T> {
                 }
             }
             RpcContext.getServiceContext().setInvokers((List) selected);
-            final boolean asyncMode = invocation instanceof RpcInvocation
-                    && (((RpcInvocation) invocation).getInvokeMode() == InvokeMode.ASYNC
-                            || ((RpcInvocation) invocation).getInvokeMode() == InvokeMode.FUTURE);
+            // Nobody preselects the invoke mode before the cluster layer in
+            // the normal proxy path, so derive it the same way
+            // MockClusterInvoker does: a preselected mode wins, otherwise a
+            // CompletableFuture return type means FUTURE and the async
+            // attachment/URL parameter means ASYNC.
+            final InvokeMode invokeMode = RpcUtils.getInvokeMode(getUrl(), invocation);
+            if (invocation instanceof RpcInvocation) {
+                ((RpcInvocation) invocation).setInvokeMode(invokeMode);
+            }
+            final boolean asyncMode = invokeMode == InvokeMode.ASYNC || invokeMode == InvokeMode.FUTURE;
             final CompletableFuture<AppResponse> combined = asyncMode ? new CompletableFuture<>() : null;
+            if (combined != null) {
+                // Keep the fork timeout in async mode too: if no fork
+                // completes in time, finish the returned future
+                // exceptionally instead of leaving the caller waiting
+                // forever. The caller thread itself never blocks.
+                ScheduledFuture<?> timeoutFuture = scheduledExecutor.schedule(
+                        () -> combined.completeExceptionally(new RpcException(
+                                RpcException.TIMEOUT_EXCEPTION,
+                                "Failed to forking invoke provider " + selected
+                                        + ", but no luck to perform the invocation. Timeout: " + timeout
+                                        + "ms elapsed.")),
+                        Math.max(timeout, 0),
+                        TimeUnit.MILLISECONDS);
+                combined.whenComplete((response, error) -> timeoutFuture.cancel(false));
+            }
             final AtomicInteger count = new AtomicInteger();
             final BlockingQueue<Object> ref = new LinkedBlockingQueue<>(1);
             selected.forEach(invoker -> {
@@ -116,7 +147,7 @@ public class ForkingClusterInvoker<T> extends AbstractClusterInvoker<T> {
                                 executor)
                         .whenComplete((v, t) -> {
                             if (t != null) {
-                                recordFailure(t, selected.size(), count, ref, combined);
+                                recordFailure(t, selected, count, ref, combined);
                             } else if (v instanceof AsyncRpcResult) {
                                 // The protocol invoker returns before the call
                                 // completes, so winning must wait for the result
@@ -126,7 +157,7 @@ public class ForkingClusterInvoker<T> extends AbstractClusterInvoker<T> {
                                     if (error == null) {
                                         recordSuccess((Result) v, response, invocation, ref, combined);
                                     } else {
-                                        recordFailure(error, selected.size(), count, ref, combined);
+                                        recordFailure(error, selected, count, ref, combined);
                                     }
                                 });
                             } else if (v != null) {
@@ -148,14 +179,7 @@ public class ForkingClusterInvoker<T> extends AbstractClusterInvoker<T> {
                                     + ", but no luck to perform the invocation. Timeout: " + timeout + "ms elapsed.");
                 }
                 if (ret instanceof Throwable) {
-                    Throwable e = ret instanceof CompletionException
-                            ? ((CompletionException) ret).getCause()
-                            : (Throwable) ret;
-                    throw new RpcException(
-                            e instanceof RpcException ? ((RpcException) e).getCode() : RpcException.UNKNOWN_EXCEPTION,
-                            "Failed to forking invoke provider " + selected
-                                    + ", but no luck to perform the invocation. " + "Last error is: " + e.getMessage(),
-                            e.getCause() != null ? e.getCause() : e);
+                    throw toRpcException((Throwable) ret, selected);
                 }
                 return (Result) ret;
             } catch (InterruptedException e) {
@@ -185,17 +209,29 @@ public class ForkingClusterInvoker<T> extends AbstractClusterInvoker<T> {
 
     private void recordFailure(
             Throwable error,
-            int selectedSize,
+            List<Invoker<T>> selected,
             AtomicInteger count,
             BlockingQueue<Object> ref,
             CompletableFuture<AppResponse> combined) {
-        if (count.incrementAndGet() >= selectedSize) {
+        if (count.incrementAndGet() >= selected.size()) {
             if (combined != null) {
-                combined.completeExceptionally(error);
+                // Same contract as the blocking path: unwrap the
+                // CompletionException a throwing fork surfaces as and
+                // complete with an RpcException, not the raw wrapper.
+                combined.completeExceptionally(toRpcException(error, selected));
             } else {
                 ref.offer(error);
             }
         }
+    }
+
+    private RpcException toRpcException(Throwable error, List<Invoker<T>> selected) {
+        Throwable e = error instanceof CompletionException && error.getCause() != null ? error.getCause() : error;
+        return new RpcException(
+                e instanceof RpcException ? ((RpcException) e).getCode() : RpcException.UNKNOWN_EXCEPTION,
+                "Failed to forking invoke provider " + selected + ", but no luck to perform the invocation. "
+                        + "Last error is: " + e.getMessage(),
+                e.getCause() != null ? e.getCause() : e);
     }
 
     private AppResponse toAppResponse(Result result, Invocation invocation) {
