@@ -58,6 +58,7 @@ import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Paths;
 import java.sql.Timestamp;
+import java.time.DateTimeException;
 import java.time.Instant;
 import java.time.ZoneId;
 import java.time.ZonedDateTime;
@@ -231,7 +232,12 @@ public class GeneralTypeConverter implements TypeConverter {
                 case "java.time.LocalDateTime":
                     return toZonedDateTime(str).toLocalDateTime();
                 case "java.time.ZoneId":
-                    return TimeZone.getTimeZone(str).toZoneId();
+                    try {
+                        return ZoneId.of(str);
+                    } catch (DateTimeException ignored) {
+                        // Preserve legacy time zone aliases such as PST.
+                        return TimeZone.getTimeZone(str).toZoneId();
+                    }
                 case "java.util.TimeZone":
                     return TimeZone.getTimeZone(str);
                 case "java.io.File":

@@ -21,10 +21,14 @@ import org.apache.dubbo.rpc.model.FrameworkModel;
 import org.apache.dubbo.rpc.protocol.tri.rest.argument.GeneralTypeConverter;
 import org.apache.dubbo.rpc.protocol.tri.rest.util.TypeUtils;
 
+import java.time.ZoneId;
 import java.util.List;
+import java.util.TimeZone;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -32,6 +36,19 @@ class GeneralTypeConverterTest {
     private static final Logger logger = LoggerFactory.getLogger(GeneralTypeConverterTest.class);
 
     public List<? extends Number>[] items;
+
+    @ParameterizedTest
+    @ValueSource(strings = {"-05:00", "+05:30", "UTC+08:00", "Europe/Paris"})
+    void convertsZoneIds(String id) {
+        GeneralTypeConverter converter = new GeneralTypeConverter(FrameworkModel.defaultModel());
+        Assertions.assertEquals(ZoneId.of(id), converter.convert(id, ZoneId.class));
+    }
+
+    @Test
+    void retainsLegacyTimeZoneAliases() {
+        GeneralTypeConverter converter = new GeneralTypeConverter(FrameworkModel.defaultModel());
+        Assertions.assertEquals(TimeZone.getTimeZone("PST").toZoneId(), converter.convert("PST", ZoneId.class));
+    }
 
     @Test
     void convert() throws NoSuchFieldException {
