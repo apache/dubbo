@@ -281,6 +281,22 @@ public abstract class AbstractConfig implements Serializable {
         return "get" + name.substring(0, 1).toUpperCase(Locale.ROOT) + name.substring(1);
     }
 
+    private static String calculatePropertyToIsGetter(String name) {
+        return "is" + name.substring(0, 1).toUpperCase(Locale.ROOT) + name.substring(1);
+    }
+
+    /**
+     * Finds the getter of a property, which may be a {@code getX()} method or, for
+     * {@link Boolean} properties such as {@code check}, an {@code isX()} method.
+     */
+    private Method findPropertyGetter(Class<?> clazz, String propertyName) throws NoSuchMethodException {
+        try {
+            return clazz.getMethod(calculatePropertyToGetter(propertyName));
+        } catch (NoSuchMethodException e) {
+            return clazz.getMethod(calculatePropertyToIsGetter(propertyName));
+        }
+    }
+
     private static String calculatePropertyToSetter(String name) {
         return "set" + name.substring(0, 1).toUpperCase(Locale.ROOT) + name.substring(1);
     }
@@ -647,8 +663,7 @@ public abstract class AbstractConfig implements Serializable {
                 Method getterMethod;
                 try {
                     String propertyName = extractPropertyName(method.getName());
-                    String getterName = calculatePropertyToGetter(propertyName);
-                    getterMethod = this.getClass().getMethod(getterName);
+                    getterMethod = findPropertyGetter(this.getClass(), propertyName);
                 } catch (Exception ignore) {
                     continue;
                 }
@@ -948,8 +963,10 @@ public abstract class AbstractConfig implements Serializable {
 
     private boolean isPropertySet(Object target, List<Method> methods, String propertyName) {
         try {
-            String getterName = calculatePropertyToGetter(propertyName);
-            Method getterMethod = findGetMethod(methods, getterName);
+            Method getterMethod = findGetMethod(methods, calculatePropertyToGetter(propertyName));
+            if (getterMethod == null) {
+                getterMethod = findGetMethod(methods, calculatePropertyToIsGetter(propertyName));
+            }
             if (getterMethod == null) {
                 return false;
             }
