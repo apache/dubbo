@@ -53,6 +53,7 @@ public class ExecutionChannelHandler extends WrappedChannelHandler {
                 // this scenario from happening, but a better solution should be considered later.
                 if (t instanceof RejectedExecutionException) {
                     sendFeedback(channel, (Request) message, t);
+                    return;
                 }
                 throw new ExecutionException(message, channel, getClass() + " error when process received event.", t);
             }
