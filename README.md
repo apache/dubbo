@@ -1,6 +1,6 @@
 # Apache Dubbo Project
 
-Build Status
+[![Build Status](https://github.com/apache/dubbo/workflows/Build%20and%20Test/badge.svg?branch=master)](https://github.com/apache/dubbo/actions/workflows/build-and-test.yml?query=branch%3Amaster+)
 [![Build Status](https://api.travis-ci.com/apache/dubbo.svg?branch=master)](https://travis-ci.com/github/apache/dubbo)
 [![Codecov](https://codecov.io/gh/apache/dubbo/branch/master/graph/badge.svg)](https://codecov.io/gh/apache/dubbo)
 ![Maven](https://img.shields.io/maven-central/v/org.apache.dubbo/dubbo.svg)
@@ -30,14 +30,14 @@ We are now collecting Dubbo user info to help us to improve Dubbo further. Kindl
 
 ## Getting started
 
-The following code snippet comes from Dubbo Samples. You may clone the sample project and step into the `dubbo-samples-api` subdirectory before proceeding.
+For a current quickstart sample, see [Dubbo Samples](https://github.com/apache/dubbo-samples/tree/master/11-quickstart). You may clone the sample project and step into the `11-quickstart` subdirectory before proceeding.
 
 ```bash
 # git clone https://github.com/apache/dubbo-samples.git
-# cd dubbo-samples/dubbo-samples-api
+# cd dubbo-samples/11-quickstart
 ```
 
-There's a README file under `dubbo-samples-api` directory. We recommend referencing the samples in that directory by following the below-mentioned instructions: 
+There's a [README](https://github.com/apache/dubbo-samples/tree/master/11-quickstart/README.md) file under the `11-quickstart` directory. We recommend referencing the samples in that directory by following the instructions there. 
 
 ### Maven dependency
 
@@ -71,8 +71,6 @@ public interface GreetingsService {
 }
 ```
 
-*See api/GreetingsService.java on GitHub.*
-
 ### Implement service interface for the provider
 
 ```java
@@ -88,13 +86,10 @@ public class GreetingsServiceImpl implements GreetingsService {
 }
 ```
 
-*See provider/GreetingsServiceImpl.java on GitHub.*
-
 ### Start service provider
 
 ```java
 package org.apache.dubbo.samples.provider;
-
 
 import org.apache.dubbo.config.ApplicationConfig;
 import org.apache.dubbo.config.RegistryConfig;
@@ -120,8 +115,6 @@ public class Application {
 }
 ```
 
-*See provider/Application.java on GitHub.*
-
 ### Build and run the provider
 
 ```bash
@@ -133,7 +126,6 @@ public class Application {
 
 ```java
 package org.apache.dubbo.samples.client;
-
 
 import org.apache.dubbo.config.ApplicationConfig;
 import org.apache.dubbo.config.ReferenceConfig;
@@ -154,7 +146,6 @@ public class Application {
     }
 }
 ```
-*See consumer/Application.java on GitHub.*
 
 ### Build and run the consumer
 
@@ -164,7 +155,6 @@ public class Application {
 ```
 
 The consumer will print out `hi, dubbo` on the screen.
-
 
 ### Next steps
 
