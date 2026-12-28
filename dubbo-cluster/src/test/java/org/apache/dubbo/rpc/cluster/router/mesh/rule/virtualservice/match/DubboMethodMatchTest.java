@@ -19,6 +19,7 @@ package org.apache.dubbo.rpc.cluster.router.mesh.rule.virtualservice.match;
 import org.apache.dubbo.rpc.RpcInvocation;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 
 import org.junit.jupiter.api.Test;
@@ -155,5 +156,40 @@ class DubboMethodMatchTest {
                 null, "test", "", "", new Class[] {int.class, String.class, boolean.class}, new Object[] {
                     10, "sayHello", false
                 })));
+    }
+
+    @Test
+    void numArgDoesNotMatchNullOrNonNumericValue() {
+        DubboMethodMatch dubboMethodMatch = new DubboMethodMatch();
+        dubboMethodMatch.setArgs(Collections.singletonList(numArg(0, 10.0)));
+
+        assertTrue(dubboMethodMatch.isMatch(
+                new RpcInvocation(null, "test", "", "", new Class[] {Integer.class}, new Object[] {10})));
+        assertTrue(dubboMethodMatch.isMatch(
+                new RpcInvocation(null, "test", "", "", new Class[] {String.class}, new Object[] {"10"})));
+        assertFalse(dubboMethodMatch.isMatch(
+                new RpcInvocation(null, "test", "", "", new Class[] {Integer.class}, new Object[] {null})));
+        assertFalse(dubboMethodMatch.isMatch(
+                new RpcInvocation(null, "test", "", "", new Class[] {String.class}, new Object[] {"abc"})));
+    }
+
+    @Test
+    void argIndexOutOfRangeDoesNotMatch() {
+        DubboMethodMatch dubboMethodMatch = new DubboMethodMatch();
+        dubboMethodMatch.setArgs(Collections.singletonList(numArg(1, 10.0)));
+
+        assertFalse(dubboMethodMatch.isMatch(
+                new RpcInvocation(null, "test", "", "", new Class[] {Integer.class}, new Object[] {10})));
+    }
+
+    private static DubboMethodArg numArg(int index, double exact) {
+        DoubleMatch doubleMatch = new DoubleMatch();
+        doubleMatch.setExact(exact);
+        ListDoubleMatch listDoubleMatch = new ListDoubleMatch();
+        listDoubleMatch.setOneof(Collections.singletonList(doubleMatch));
+        DubboMethodArg arg = new DubboMethodArg();
+        arg.setIndex(index);
+        arg.setNum_value(listDoubleMatch);
+        return arg;
     }
 }

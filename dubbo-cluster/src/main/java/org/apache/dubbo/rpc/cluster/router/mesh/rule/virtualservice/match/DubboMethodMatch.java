@@ -119,8 +119,8 @@ public class DubboMethodMatch {
 
             for (DubboMethodArg dubboMethodArg : args) {
                 int index = dubboMethodArg.getIndex();
-                if (index >= arguments.length) {
-                    throw new IndexOutOfBoundsException("DubboMethodArg index >= parameters.length");
+                if (index < 0 || index >= arguments.length) {
+                    return false;
                 }
                 if (!dubboMethodArg.isMatch(arguments[index])) {
                     return false;
