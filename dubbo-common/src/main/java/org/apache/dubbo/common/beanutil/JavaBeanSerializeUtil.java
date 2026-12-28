@@ -28,10 +28,12 @@ import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.IdentityHashMap;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 
 public final class JavaBeanSerializeUtil {
 
@@ -211,8 +213,9 @@ public final class JavaBeanSerializeUtil {
             return null;
         }
         IdentityHashMap<JavaBeanDescriptor, Object> cache = new IdentityHashMap<>();
+        Set<JavaBeanDescriptor> visited = Collections.newSetFromMap(new IdentityHashMap<>());
         Object result = instantiateForDeserialize(beanDescriptor, loader, cache);
-        deserializeInternal(result, beanDescriptor, loader, cache);
+        deserializeInternal(result, beanDescriptor, loader, cache, visited);
         return result;
     }
 
@@ -220,8 +223,18 @@ public final class JavaBeanSerializeUtil {
             Object result,
             JavaBeanDescriptor beanDescriptor,
             ClassLoader loader,
-            IdentityHashMap<JavaBeanDescriptor, Object> cache) {
+            IdentityHashMap<JavaBeanDescriptor, Object> cache,
+            Set<JavaBeanDescriptor> visited) {
         if (beanDescriptor.isEnumType() || beanDescriptor.isClassType() || beanDescriptor.isPrimitiveType()) {
+            return;
+        }
+
+        // Serialization reuses one descriptor for every occurrence of the same object, so a
+        // cyclic or shared reference reaches this method again with a descriptor that is
+        // already being (or has been) populated. The instance for it is already in the cache;
+        // recursing again would overflow the stack on a cycle and duplicate the contents of a
+        // shared collection or map.
+        if (!visited.add(beanDescriptor)) {
             return;
         }
 
@@ -232,7 +245,7 @@ public final class JavaBeanSerializeUtil {
                 if (item instanceof JavaBeanDescriptor) {
                     JavaBeanDescriptor itemDescriptor = (JavaBeanDescriptor) entry.getValue();
                     item = instantiateForDeserialize(itemDescriptor, loader, cache);
-                    deserializeInternal(item, itemDescriptor, loader, cache);
+                    deserializeInternal(item, itemDescriptor, loader, cache, visited);
                 }
                 Array.set(result, index++, item);
             }
@@ -243,7 +256,7 @@ public final class JavaBeanSerializeUtil {
                 if (item instanceof JavaBeanDescriptor) {
                     JavaBeanDescriptor itemDescriptor = (JavaBeanDescriptor) entry.getValue();
                     item = instantiateForDeserialize(itemDescriptor, loader, cache);
-                    deserializeInternal(item, itemDescriptor, loader, cache);
+                    deserializeInternal(item, itemDescriptor, loader, cache, visited);
                 }
                 collection.add(item);
             }
@@ -255,12 +268,12 @@ public final class JavaBeanSerializeUtil {
                 if (key instanceof JavaBeanDescriptor) {
                     JavaBeanDescriptor keyDescriptor = (JavaBeanDescriptor) entry.getKey();
                     key = instantiateForDeserialize(keyDescriptor, loader, cache);
-                    deserializeInternal(key, keyDescriptor, loader, cache);
+                    deserializeInternal(key, keyDescriptor, loader, cache, visited);
                 }
                 if (value instanceof JavaBeanDescriptor) {
                     JavaBeanDescriptor valueDescriptor = (JavaBeanDescriptor) entry.getValue();
                     value = instantiateForDeserialize(valueDescriptor, loader, cache);
-                    deserializeInternal(value, valueDescriptor, loader, cache);
+                    deserializeInternal(value, valueDescriptor, loader, cache, visited);
                 }
                 map.put(key, value);
             }
@@ -275,7 +288,7 @@ public final class JavaBeanSerializeUtil {
                 if (value instanceof JavaBeanDescriptor) {
                     JavaBeanDescriptor valueDescriptor = (JavaBeanDescriptor) entry.getValue();
                     value = instantiateForDeserialize(valueDescriptor, loader, cache);
-                    deserializeInternal(value, valueDescriptor, loader, cache);
+                    deserializeInternal(value, valueDescriptor, loader, cache, visited);
                 }
 
                 Method method = getSetterMethod(result.getClass(), property, value.getClass());
