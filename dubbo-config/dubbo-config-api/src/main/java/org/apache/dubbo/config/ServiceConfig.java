@@ -73,6 +73,7 @@ import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -155,6 +156,13 @@ public class ServiceConfig<T> extends ServiceConfigBase<T> {
      */
     private transient volatile boolean unexported;
 
+    /**
+     * The pending delayed export task, if {@code delay} is configured. Kept so
+     * that {@link #unexport()} can cancel it instead of letting the service be
+     * exported after it has been unexported (for example during shutdown).
+     */
+    private transient volatile ScheduledFuture<?> delayExportFuture;
+
     private transient volatile AtomicBoolean initialized = new AtomicBoolean(false);
 
     /**
@@ -213,10 +221,23 @@ public class ServiceConfig<T> extends ServiceConfigBase<T> {
 
     @Override
     public synchronized void unexport() {
-        if (!exported && exporters.isEmpty()) {
+        if (unexported) {
             return;
         }
-        if (unexported) {
+        ScheduledFuture<?> pendingDelayExport = delayExportFuture;
+        boolean delayExportPending = pendingDelayExport != null && !pendingDelayExport.isDone();
+        if (delayExportPending) {
+            pendingDelayExport.cancel(false);
+        }
+        if (!exported && exporters.isEmpty()) {
+            if (delayExportPending) {
+                // An export was already initiated but has not happened yet.
+                // Mark the service as unexported so that a delayed export task
+                // that is already starting cannot export it afterwards. A
+                // service that was never exported keeps the old no-op
+                // behaviour and can still be exported later.
+                unexported = true;
+            }
             return;
         }
         cleanupExporters();
@@ -362,6 +383,12 @@ public class ServiceConfig<T> extends ServiceConfigBase<T> {
             if (this.exported) {
                 return;
             }
+            ScheduledFuture<?> pendingDelayExport = delayExportFuture;
+            if (pendingDelayExport != null && !pendingDelayExport.isDone()) {
+                // A delayed export is already scheduled; do not schedule a
+                // second one for the same service.
+                return;
+            }
 
             if (!this.isRefreshed()) {
                 this.refresh();
@@ -412,19 +439,24 @@ public class ServiceConfig<T> extends ServiceConfigBase<T> {
     }
 
     protected void doDelayExport() {
-        ExecutorRepository.getInstance(getScopeModel().getApplicationModel())
+        delayExportFuture = ExecutorRepository.getInstance(getScopeModel().getApplicationModel())
                 .getServiceExportExecutor()
                 .schedule(
                         () -> {
-                            try {
-                                doExport(RegisterTypeEnum.AUTO_REGISTER);
-                            } catch (Exception e) {
-                                logger.error(
-                                        CONFIG_FAILED_EXPORT_SERVICE,
-                                        "configuration server disconnected",
-                                        "",
-                                        "Failed to (async)export service config: " + interfaceName,
-                                        e);
+                            synchronized (ServiceConfig.this) {
+                                if (unexported) {
+                                    return;
+                                }
+                                try {
+                                    doExport(RegisterTypeEnum.AUTO_REGISTER);
+                                } catch (Exception e) {
+                                    logger.error(
+                                            CONFIG_FAILED_EXPORT_SERVICE,
+                                            "configuration server disconnected",
+                                            "",
+                                            "Failed to (async)export service config: " + interfaceName,
+                                            e);
+                                }
                             }
                         },
                         getDelay(),

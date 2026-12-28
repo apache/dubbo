@@ -268,6 +268,34 @@ class ServiceConfigTest {
     }
 
     @Test
+    void testUnexportCancelsPendingDelayedExport() throws Exception {
+        delayService.setDelay(500);
+        delayService.export();
+        // unexport (for example during application shutdown) while the delayed
+        // export is still pending: the service must not be exported afterwards
+        delayService.unexport();
+
+        Thread.sleep(2000);
+        assertFalse(delayService.isExported());
+        assertTrue(delayService.isUnexported());
+        assertTrue(delayService.getExportedUrls().isEmpty());
+        Mockito.verify(protocolDelegate, Mockito.never()).export(Mockito.any(Invoker.class));
+    }
+
+    @Test
+    void testRepeatedExportThenUnexportDoesNotExportDelayedService() throws Exception {
+        delayService.setDelay(500);
+        delayService.export();
+        delayService.export();
+        delayService.unexport();
+
+        Thread.sleep(2000);
+        assertFalse(delayService.isExported());
+        assertTrue(delayService.getExportedUrls().isEmpty());
+        Mockito.verify(protocolDelegate, Mockito.never()).export(Mockito.any(Invoker.class));
+    }
+
+    @Test
     void testUnexport() throws Exception {
         System.setProperty(SHUTDOWN_WAIT_KEY, "0");
         try {
