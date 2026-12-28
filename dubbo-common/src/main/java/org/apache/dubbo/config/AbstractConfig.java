@@ -965,7 +965,13 @@ public abstract class AbstractConfig implements Serializable {
         try {
             Method getterMethod = findGetMethod(methods, calculatePropertyToGetter(propertyName));
             if (getterMethod == null) {
-                getterMethod = findGetMethod(methods, calculatePropertyToIsGetter(propertyName));
+                Method isGetterMethod = findGetMethod(methods, calculatePropertyToIsGetter(propertyName));
+                // Only wrapper Boolean isX() getters can be null when unset; a primitive
+                // boolean isX() getter always returns a value, so treating it as set
+                // would block configured values under OVERRIDE_IF_ABSENT.
+                if (isGetterMethod != null && isGetterMethod.getReturnType() == Boolean.class) {
+                    getterMethod = isGetterMethod;
+                }
             }
             if (getterMethod == null) {
                 return false;

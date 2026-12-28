@@ -75,4 +75,25 @@ class AbstractConfigTest {
             ApplicationModel.reset();
         }
     }
+
+    @Test
+    void testRefreshOverrideIfAbsentAppliesToPrimitiveBooleanIsGetter() {
+        try {
+            System.setProperty(ConfigManager.DUBBO_CONFIG_MODE, ConfigMode.OVERRIDE_IF_ABSENT.name());
+            System.setProperty("dubbo.tracing.baggage.correlation.enabled", "false");
+            ApplicationModel.reset();
+
+            TracingConfig tracingConfig = new TracingConfig();
+            tracingConfig.refresh();
+
+            // Correlation.enabled is a primitive boolean (default true) exposed only
+            // through isEnabled(); it must not be treated as already set, so the
+            // configured value still applies under OVERRIDE_IF_ABSENT.
+            assertFalse(tracingConfig.getBaggage().getCorrelation().isEnabled());
+        } finally {
+            System.clearProperty(ConfigManager.DUBBO_CONFIG_MODE);
+            System.clearProperty("dubbo.tracing.baggage.correlation.enabled");
+            ApplicationModel.reset();
+        }
+    }
 }
