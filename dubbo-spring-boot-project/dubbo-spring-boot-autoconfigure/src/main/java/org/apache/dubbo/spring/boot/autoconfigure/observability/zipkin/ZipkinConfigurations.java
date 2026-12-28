@@ -19,6 +19,7 @@ package org.apache.dubbo.spring.boot.autoconfigure.observability.zipkin;
 import org.apache.dubbo.config.nested.ExporterConfig;
 import org.apache.dubbo.spring.boot.autoconfigure.DubboConfigurationProperties;
 import org.apache.dubbo.spring.boot.autoconfigure.observability.zipkin.customizer.ZipkinRestTemplateBuilderCustomizer;
+import org.apache.dubbo.spring.boot.autoconfigure.observability.zipkin.customizer.ZipkinRestTemplateCustomizer;
 import org.apache.dubbo.spring.boot.autoconfigure.observability.zipkin.customizer.ZipkinWebClientBuilderCustomizer;
 
 import java.time.Duration;
@@ -101,14 +102,17 @@ class ZipkinConfigurations {
         @ConditionalOnMissingBean(Sender.class)
         ZipkinRestTemplateSender restTemplateSender(
                 DubboConfigurationProperties properties,
-                ObjectProvider<ZipkinRestTemplateBuilderCustomizer> customizers) {
+                ObjectProvider<ZipkinRestTemplateBuilderCustomizer> customizers,
+                ObjectProvider<ZipkinRestTemplateCustomizer> templateCustomizers) {
             ExporterConfig.ZipkinConfig zipkinConfig =
                     properties.getTracing().getTracingExporter().getZipkinConfig();
             RestTemplateBuilder restTemplateBuilder = new RestTemplateBuilder()
                     .setConnectTimeout(zipkinConfig.getConnectTimeout())
                     .setReadTimeout(zipkinConfig.getReadTimeout());
             restTemplateBuilder = applyCustomizers(restTemplateBuilder, customizers);
-            return new ZipkinRestTemplateSender(zipkinConfig.getEndpoint(), restTemplateBuilder.build());
+            RestTemplate template = restTemplateBuilder.build();
+            templateCustomizers.orderedStream().forEach(customizer -> customizer.customize(template));
+            return new ZipkinRestTemplateSender(zipkinConfig.getEndpoint(), template);
         }
 
         private RestTemplateBuilder applyCustomizers(
@@ -133,13 +137,17 @@ class ZipkinConfigurations {
 
         @Bean
         @ConditionalOnMissingBean(Sender.class)
-        ZipkinRestTemplateSender restTemplateSender(DubboConfigurationProperties properties) {
+        ZipkinRestTemplateSender restTemplateSender(
+                DubboConfigurationProperties properties,
+                ObjectProvider<ZipkinRestTemplateCustomizer> templateCustomizers) {
             ExporterConfig.ZipkinConfig zipkinConfig =
                     properties.getTracing().getTracingExporter().getZipkinConfig();
             SimpleClientHttpRequestFactory factory = new SimpleClientHttpRequestFactory();
             factory.setConnectTimeout(timeoutMillis(zipkinConfig.getConnectTimeout()));
             factory.setReadTimeout(timeoutMillis(zipkinConfig.getReadTimeout()));
-            return new ZipkinRestTemplateSender(zipkinConfig.getEndpoint(), new RestTemplate(factory));
+            RestTemplate template = new RestTemplate(factory);
+            templateCustomizers.orderedStream().forEach(customizer -> customizer.customize(template));
+            return new ZipkinRestTemplateSender(zipkinConfig.getEndpoint(), template);
         }
     }
 

@@ -18,11 +18,15 @@ package org.apache.dubbo.spring.boot.autoconfigure.observability.zipkin;
 
 import org.apache.dubbo.spring.boot.autoconfigure.observability.zipkin.ZipkinConfigurations.RestTemplateSenderConfiguration;
 import org.apache.dubbo.spring.boot.autoconfigure.observability.zipkin.ZipkinConfigurations.SenderConfiguration;
+import org.apache.dubbo.spring.boot.autoconfigure.observability.zipkin.customizer.ZipkinRestTemplateBuilderCustomizer;
+import org.apache.dubbo.spring.boot.autoconfigure.observability.zipkin.customizer.ZipkinRestTemplateCustomizer;
 import org.apache.dubbo.spring.boot.autoconfigure.observability.zipkin.customizer.ZipkinWebClientBuilderCustomizer;
 
 import java.net.InetSocketAddress;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.Collections;
+import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
@@ -32,6 +36,7 @@ import org.junit.jupiter.api.Test;
 import org.springframework.boot.autoconfigure.AutoConfigurations;
 import org.springframework.boot.test.context.FilteredClassLoader;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
+import org.springframework.core.annotation.Order;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
@@ -105,6 +110,51 @@ class ZipkinAutoConfigurationTest {
         } finally {
             server.stop(0);
         }
+    }
+
+    @Test
+    void runsTemplateCustomizersInOrderWithoutLegacyBuilder() {
+        List<String> calls = new ArrayList<>();
+        senderRunner
+                .withClassLoader(new FilteredClassLoader(URL_SENDER, WEB_CLIENT, LEGACY_BUILDER))
+                .withPropertyValues(ENDPOINT + LOCAL_ENDPOINT)
+                .withBean("last", ZipkinRestTemplateCustomizer.class, () -> template -> calls.add("last"))
+                .withBean(FirstCustomizer.class, () -> new FirstCustomizer(calls))
+                .run(context -> {
+                    assertThat(context).hasSingleBean(ZipkinRestTemplateSender.class);
+                    assertThat(calls).containsExactly("first", "last");
+                });
+    }
+
+    @Order(1)
+    static class FirstCustomizer implements ZipkinRestTemplateCustomizer {
+        private final List<String> calls;
+
+        FirstCustomizer(List<String> calls) {
+            this.calls = calls;
+        }
+
+        @Override
+        public void customize(RestTemplate restTemplate) {
+            calls.add("first");
+        }
+    }
+
+    @Test
+    void runsLegacyBuilderBeforeTemplateCustomizers() {
+        List<String> calls = new ArrayList<>();
+        senderRunner
+                .withClassLoader(new FilteredClassLoader(URL_SENDER, WEB_CLIENT))
+                .withPropertyValues(ENDPOINT + LOCAL_ENDPOINT)
+                .withBean(ZipkinRestTemplateBuilderCustomizer.class, () -> builder -> {
+                    calls.add("builder");
+                    return builder;
+                })
+                .withBean(ZipkinRestTemplateCustomizer.class, () -> template -> calls.add("template"))
+                .run(context -> {
+                    assertThat(context).hasSingleBean(ZipkinRestTemplateSender.class);
+                    assertThat(calls).containsExactly("builder", "template");
+                });
     }
 
     @Test

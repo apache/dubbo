@@ -146,6 +146,19 @@ jobs:
       - name: "Build Dubbo with maven"
         run: |
           ./mvnw ${{ env.MAVEN_ARGS }} clean install -Psources,skip-spotless,checkstyle -Dmaven.test.skip=true -DembeddedZookeeperPath=${{ github.workspace }}/.tmp/zookeeper
+      - name: "Calculate Dubbo Version"
+        id: dubbo-version
+        run: |
+          REVISION=`awk '/<revision>[^<]+<\/revision>/{gsub(/<revision>|<\/revision>/,"",$1);print $1;exit;}' ./pom.xml`
+          echo "version=$REVISION" >> $GITHUB_OUTPUT
+          echo "dubbo version: $REVISION"
+      - name: "Test the Zipkin sender on Spring Boot 4"
+        env:
+          DUBBO_VERSION: ${{ steps.dubbo-version.outputs.version }}
+        run: >-
+          ./mvnw ${{ env.MAVEN_ARGS }}
+          -f dubbo-spring-boot-project/dubbo-spring-boot-autoconfigure/src/it/zipkin-boot4/pom.xml
+          -Ddubbo.version="$DUBBO_VERSION" test
       - name: "Save dubbo cache"
         uses: actions/cache/save@v4
         with:
@@ -177,12 +190,6 @@ jobs:
         with:
           name: "checkstyle-file"
           path: ${{ github.workspace }}/checkstyle.zip
-      - name: "Calculate Dubbo Version"
-        id: dubbo-version
-        run: |
-          REVISION=`awk '/<revision>[^<]+<\/revision>/{gsub(/<revision>|<\/revision>/,"",$1);print $1;exit;}' ./pom.xml`
-          echo "version=$REVISION" >> $GITHUB_OUTPUT
-          echo "dubbo version: $REVISION"
 
   unit-test-prepare:
     name: "Preparation for Unit Test"
