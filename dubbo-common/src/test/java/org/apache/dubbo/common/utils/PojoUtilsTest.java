@@ -61,6 +61,7 @@ import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -274,6 +275,21 @@ class PojoUtilsTest {
         assertTrue(o instanceof String[]);
         assertEquals(((String[]) o)[0], "FRIDAY");
         assertEquals(((String[]) o)[1], "SATURDAY");
+    }
+
+    @Test
+    void testGeneralizeEnumArrayWithNullElement() throws Exception {
+        Object days = new Day[] {Day.FRIDAY, null, Day.SATURDAY};
+        Object o = PojoUtils.generalize(days);
+        assertTrue(o instanceof String[]);
+        assertEquals(((String[]) o)[0], "FRIDAY");
+        assertNull(((String[]) o)[1]);
+        assertEquals(((String[]) o)[2], "SATURDAY");
+
+        Object realized = PojoUtils.realize(o, Day[].class);
+        assertEquals(((Day[]) realized)[0], Day.FRIDAY);
+        assertNull(((Day[]) realized)[1]);
+        assertEquals(((Day[]) realized)[2], Day.SATURDAY);
     }
 
     @Test

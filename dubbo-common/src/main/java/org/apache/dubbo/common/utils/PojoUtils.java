@@ -151,7 +151,8 @@ public class PojoUtils {
             int len = Array.getLength(pojo);
             String[] values = new String[len];
             for (int i = 0; i < len; i++) {
-                values[i] = ((Enum<?>) Array.get(pojo, i)).name();
+                Enum<?> element = (Enum<?>) Array.get(pojo, i);
+                values[i] = element == null ? null : element.name();
             }
             return values;
         }

@@ -158,4 +158,27 @@ class GenericImplFilterTest {
         genericImplFilter.invoke(invoker, invocation);
         Assertions.assertEquals("true", invocation.getAttachment(GENERIC_KEY));
     }
+
+    @Test
+    void testInvokeWith$InvokeJavaGenericNullArgument() throws Exception {
+
+        Method genericInvoke = GenericService.class.getMethods()[0];
+
+        RpcInvocation invocation = new RpcInvocation(
+                $INVOKE,
+                GenericService.class.getName(),
+                "org.apache.dubbo.rpc.support.DemoService:dubbo",
+                genericInvoke.getParameterTypes(),
+                new Object[] {"getPerson", new String[] {Person.class.getCanonicalName()}, new Object[] {null}});
+
+        URL url = URL.valueOf("test://test:11/org.apache.dubbo.rpc.support.DemoService?"
+                + "accesslog=true&group=dubbo&version=1.1&generic=nativejava");
+        Invoker invoker = Mockito.mock(Invoker.class);
+        when(invoker.invoke(any(Invocation.class))).thenReturn(new AppResponse(new Person("person", 10)));
+        when(invoker.getUrl()).thenReturn(url);
+
+        // A null argument is a legitimate value and must not fail the type check.
+        genericImplFilter.invoke(invoker, invocation);
+        Assertions.assertEquals("nativejava", invocation.getAttachment(GENERIC_KEY));
+    }
 }
