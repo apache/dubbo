@@ -62,11 +62,14 @@ class FileTest {
         ignoredModules.add(Pattern.compile("dubbo-mcp"));
         // This executable fixture is built only by xds-native-test and is never published.
         ignoredModules.add(Pattern.compile("dubbo-xds-native-test-app"));
+        // The Boot 4 Zipkin integration test consumes the starter and is never published.
+        ignoredModules.add(Pattern.compile("zipkin-boot4-test"));
 
         ignoredArtifacts.add(Pattern.compile("dubbo-demo.*"));
         ignoredArtifacts.add(Pattern.compile("dubbo-test.*"));
         ignoredArtifacts.add(Pattern.compile("dubbo-annotation-processor"));
         ignoredArtifacts.add(Pattern.compile("dubbo-xds-native-test-app"));
+        ignoredArtifacts.add(Pattern.compile("zipkin-boot4-test"));
 
         ignoredModulesInDubboAll.add(Pattern.compile("dubbo"));
         ignoredModulesInDubboAll.add(Pattern.compile("dubbo-all-shaded"));
