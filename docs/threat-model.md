@@ -448,10 +448,11 @@ metadata failure-cause diagnostics.
 
 **Severity tier:** Security-critical.
 
-**Provenance:** Current `dubbo-xds` security/discovery implementation and targeted
-local/native light evidence in the [implementation plan](../dubbo-test/xds/IMPLEMENTATION-PLAN.md).
-See the [operations guide](../dubbo-xds/OPERATIONS.md) and support matrix for
-configuration, diagnostic scope and pending concentrated acceptance.
+**Provenance:** The `dubbo-xds` security/discovery implementation and its
+[configuration and support contract](../dubbo-xds/README.md).
+See the [operations guide](../dubbo-xds/OPERATIONS.md) for deployment checks and
+diagnostic scope, and the [native verifier guide](../dubbo-test/xds/istio/README.md)
+for reproducible security and lifecycle checks.
 
 ## §9 Security properties the project does *not* provide
 

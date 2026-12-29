@@ -16,6 +16,7 @@
  */
 package org.apache.dubbo.xds.registry;
 
+import org.apache.dubbo.common.URL;
 import org.apache.dubbo.common.utils.NetUtils;
 import org.apache.dubbo.config.ApplicationConfig;
 import org.apache.dubbo.config.MetricsConfig;
@@ -26,22 +27,33 @@ import org.apache.dubbo.config.ServiceConfig;
 import org.apache.dubbo.config.bootstrap.DubboBootstrap;
 import org.apache.dubbo.metadata.MetadataService;
 import org.apache.dubbo.registry.client.metadata.MetadataServiceDelegation;
+import org.apache.dubbo.registry.support.RegistryManager;
 import org.apache.dubbo.rpc.RpcContext;
 import org.apache.dubbo.rpc.TriRpcStatus;
 import org.apache.dubbo.rpc.model.FrameworkModel;
 import org.apache.dubbo.xds.client.XdsResourceType;
+import org.apache.dubbo.xds.managed.ManagedWorkload;
+import org.apache.dubbo.xds.managed.TestWorkloadAgent;
 import org.apache.dubbo.xds.registry.XdsServiceDiscoveryTest.Ads;
 import org.apache.dubbo.xds.security.NativeSecurityTestSupport;
 
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 
+import com.google.protobuf.ListValue;
+import com.google.protobuf.Struct;
+import com.google.protobuf.Value;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -67,6 +79,224 @@ class XdsBootstrapTest {
     @Test
     void normalBootstrapSupportsTwoReferencesToTheSameServiceWithDifferentProtocols() throws Exception {
         normalBootstrap(true);
+    }
+
+    @Test
+    void managedConsumerStartsBeforeProviderAndRecoversFromAnEmptyMapping() throws Exception {
+        NativeSecurityTestSupport.writeIdentity(certificates);
+        FrameworkModel providerFramework = new FrameworkModel();
+        FrameworkModel consumerFramework = new FrameworkModel();
+        DubboBootstrap provider = DubboBootstrap.newInstance(providerFramework);
+        DubboBootstrap consumer = DubboBootstrap.newInstance(consumerFramework);
+        AtomicReference<Struct> available = new AtomicReference<>();
+        AtomicReference<String> revision = new AtomicReference<>();
+        String target = "tri://echo.test.svc.cluster.local:7070";
+        Value supported = Value.newBuilder().setBoolValue(true).build();
+        AtomicBoolean declaredBeforeLds = new AtomicBoolean();
+        AtomicBoolean observedCall = new AtomicBoolean();
+        AtomicBoolean observedProvider = new AtomicBoolean();
+        AtomicBoolean visible = new AtomicBoolean(true);
+        AtomicBoolean stopped = new AtomicBoolean();
+        try (Ads ads = new Ads()) {
+            int port = NetUtils.getAvailablePort();
+            String bootstrap = NativeSecurityTestSupport.bootstrap(certificates, ads.server.getPort());
+            Path file = certificates.resolve("bootstrap.json");
+            Files.write(file, bootstrap.getBytes(StandardCharsets.UTF_8));
+            ads.workloadPort = port;
+            String inbound = "xds.istio.io/grpc/lds/inbound/0.0.0.0:" + port;
+            ads.clusterOverrides.put(CLUSTER, NativeSecurityTestSupport.cluster(CLUSTER, false));
+            ads.listenerOverrides.put(inbound, NativeSecurityTestSupport.listener(port, false));
+            ads.endpoints("127.0.0.1");
+            TestWorkloadAgent.install(consumer.getApplicationModel(), file.toString(), request -> {
+                if (request.containsFields("reports")) {
+                    for (Value item :
+                            request.getFieldsOrThrow("reports").getListValue().getValuesList()) {
+                        Struct report = item.getStructValue();
+                        if (!report.getFieldsOrThrow("ready").getBoolValue()) continue;
+                        boolean acked = report.getFieldsOrThrow("resources").getListValue().getValuesList().stream()
+                                .allMatch(resource -> "ACKED"
+                                        .equals(resource.getStructValue()
+                                                .getFieldsOrThrow("status")
+                                                .getStringValue()));
+                        for (Value destination : report.getFieldsOrThrow("destinations")
+                                .getListValue()
+                                .getValuesList()) {
+                            if (acked
+                                    && destination
+                                                    .getStructValue()
+                                                    .getFieldsOrThrow("logical")
+                                                    .getStructValue()
+                                                    .getFieldsOrThrow("successful")
+                                                    .getNumberValue()
+                                            > 0
+                                    && destination
+                                                    .getStructValue()
+                                                    .getFieldsOrThrow("successful")
+                                                    .getNumberValue()
+                                            > 0) observedCall.set(true);
+                        }
+                    }
+                }
+                Struct contract = available.get();
+                ListValue.Builder bindings = ListValue.newBuilder();
+                if (visible.get()
+                        && contract != null
+                        && request.getFieldsOrThrow("references")
+                                .getListValue()
+                                .getValuesList()
+                                .contains(Value.newBuilder()
+                                        .setStructValue(contract)
+                                        .build())) {
+                    Struct binding = Struct.newBuilder()
+                            .putFields(
+                                    "contract",
+                                    Value.newBuilder().setStructValue(contract).build())
+                            .putFields(
+                                    "application",
+                                    Value.newBuilder()
+                                            .setStringValue("sdk-provider")
+                                            .build())
+                            .putFields(
+                                    "target",
+                                    Value.newBuilder()
+                                            .setStringValue("tri://echo.test.svc.cluster.local:7070")
+                                            .build())
+                            .build();
+                    bindings.addValues(Value.newBuilder().setStructValue(binding));
+                }
+                Struct.Builder response = Struct.newBuilder()
+                        .putFields("revisionSupport", supported)
+                        .putFields(
+                                "bindings",
+                                Value.newBuilder().setListValue(bindings).build());
+                if (bindings.getValuesCount() != 0 && revision.get() != null) {
+                    response.putFields("metadataRevisions", revisionHints(target, revision.get()));
+                }
+                return response.build();
+            });
+            TestWorkloadAgent.install(provider.getApplicationModel(), file.toString(), request -> {
+                if (request.getFieldsOrThrow("stopping").getBoolValue()) stopped.set(true);
+                if (request.getFieldsOrThrow("served")
+                                .getStructValue()
+                                .getFieldsOrThrow("successful")
+                                .getNumberValue()
+                        > 0) observedProvider.set(true);
+                for (Value item :
+                        request.getFieldsOrThrow("providers").getListValue().getValuesList()) {
+                    Struct contract = item.getStructValue();
+                    if (Business.class
+                            .getName()
+                            .equals(contract.getFieldsOrThrow("interface").getStringValue())) {
+                        if (!ads.names
+                                .getOrDefault(XdsResourceType.LDS.getTypeUrl(), Collections.emptyList())
+                                .contains(inbound)) {
+                            declaredBeforeLds.set(true);
+                        }
+                        if (request.getFieldsOrThrow("ready").getBoolValue()) {
+                            revision.set(
+                                    request.getFieldsOrThrow("metadataRevision").getStringValue());
+                            available.set(contract);
+                        } else {
+                            assertFalse(request.containsFields("metadataRevision"));
+                        }
+                    }
+                }
+                return Struct.newBuilder()
+                        .putFields("revisionSupport", supported)
+                        .putFields(
+                                "bindings",
+                                Value.newBuilder()
+                                        .setListValue(ListValue.getDefaultInstance())
+                                        .build())
+                        .build();
+            });
+            ReferenceConfig<Business> reference = new ReferenceConfig<>();
+            reference.setInterface(Business.class);
+            reference.setGroup("business-group");
+            reference.setVersion("1.2.3");
+            reference.setTimeout(1000);
+            reference.setRetries(0);
+            consumer.application(new ApplicationConfig("sdk-consumer"))
+                    .reference(reference)
+                    .start();
+            assertNotNull(ManagedWorkload.get(consumer.getApplicationModel()));
+            Business remote = reference.get();
+            assertThrows(RuntimeException.class, () -> remote.echo("early"));
+            ServiceConfig<Business> service = new ServiceConfig<>();
+            service.setInterface(Business.class);
+            service.setGroup("business-group");
+            service.setVersion("1.2.3");
+            service.setRef(new Business() {
+                public String echo(String value) {
+                    return "managed:" + value;
+                }
+
+                public CompletableFuture<String> asyncEcho(String value) {
+                    return CompletableFuture.completedFuture(echo(value));
+                }
+            });
+            provider.application(new ApplicationConfig("sdk-provider"))
+                    .protocol(new ProtocolConfig("tri", port))
+                    .service(service)
+                    .start();
+            assertTrue(declaredBeforeLds.get());
+            await(() -> available.get() != null);
+            awaitEcho(remote, true);
+            assertTrue(revision.get().matches("[0-9a-f]{32}"));
+            await(() -> hasRevision(consumer, target, revision.get()));
+            long reportDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+            while ((!observedCall.get() || !observedProvider.get()) && System.nanoTime() < reportDeadline)
+                Thread.sleep(50);
+            assertTrue(observedCall.get(), "Missing client logical call or attempt");
+            assertTrue(observedProvider.get(), "Missing provider execution");
+
+            // Change the application metadata without changing ADS, the Pod or the original contract.
+            String initial = revision.get();
+            XdsServiceDiscovery local =
+                    RegistryManager.getInstance(provider.getApplicationModel()).getServiceDiscoveries().stream()
+                            .filter(XdsServiceDiscovery.class::isInstance)
+                            .map(XdsServiceDiscovery.class::cast)
+                            .findFirst()
+                            .get();
+            local.getLocalMetadata()
+                    .addService(URL.valueOf("tri://127.0.0.1:" + port + "/demo.Additional")
+                            .setScopeModel(provider.getApplicationModel()));
+            local.update();
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(12);
+            while (System.nanoTime() < deadline
+                    && (initial.equals(revision.get()) || !hasRevision(consumer, target, revision.get())))
+                Thread.sleep(50);
+            assertNotEquals(initial, revision.get());
+            assertTrue(hasRevision(consumer, target, revision.get()));
+            awaitEcho(remote, true);
+            visible.set(false);
+            awaitEcho(remote, false);
+            visible.set(true);
+            awaitEcho(remote, true);
+            provider.destroy();
+            assertTrue(stopped.get());
+        } finally {
+            consumer.destroy();
+            provider.destroy();
+            consumerFramework.destroy();
+            providerFramework.destroy();
+            RpcContext.removeContext();
+        }
+    }
+
+    private static void awaitEcho(Business remote, boolean expected) throws Exception {
+        long end = System.nanoTime() + TimeUnit.SECONDS.toNanos(12);
+        do {
+            try {
+                if ("managed:call".equals(remote.echo("call")) && expected) return;
+            } catch (RuntimeException unavailable) {
+                if (!expected) return;
+            } finally {
+                RpcContext.removeContext();
+            }
+            Thread.sleep(250);
+        } while (System.nanoTime() < end);
+        fail("Did not converge to expected availability " + expected);
     }
 
     private void normalBootstrap(boolean dual) throws Exception {
@@ -236,6 +466,37 @@ class XdsBootstrapTest {
         params.put("file-cache", "false");
         config.setParameters(params);
         return config;
+    }
+
+    private static boolean hasRevision(DubboBootstrap consumer, String target, String revision) {
+        return RegistryManager.getInstance(consumer.getApplicationModel()).getServiceDiscoveries().stream()
+                .filter(discovery -> discovery instanceof XdsServiceDiscovery)
+                .flatMap(discovery -> discovery.getInstances(target).stream())
+                .anyMatch(instance ->
+                        revision.equals(instance.getServiceMetadata().getRevision())
+                                && revision.equals(instance.getMetadata().get("dubbo.metadata.revision")));
+    }
+
+    private static Value revisionHints(String target, String revision) {
+        Struct hints = Struct.newBuilder()
+                .putFields(
+                        "application",
+                        Value.newBuilder().setStringValue("sdk-provider").build())
+                .putFields(
+                        "generation",
+                        Value.newBuilder().setStringValue(revision + revision).build())
+                .putFields(
+                        "revisions",
+                        Value.newBuilder()
+                                .setListValue(ListValue.newBuilder()
+                                        .addValues(Value.newBuilder().setStringValue(revision)))
+                                .build())
+                .build();
+        return Value.newBuilder()
+                .setStructValue(Struct.newBuilder()
+                        .putFields(
+                                target, Value.newBuilder().setStructValue(hints).build()))
+                .build();
     }
 
     private static void await(BooleanSupplier condition) throws Exception {

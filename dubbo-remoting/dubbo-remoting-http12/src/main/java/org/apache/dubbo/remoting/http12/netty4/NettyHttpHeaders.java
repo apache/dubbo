@@ -20,11 +20,11 @@ import org.apache.dubbo.remoting.http12.HttpHeaders;
 import org.apache.dubbo.remoting.http12.message.HttpHeadersMapAdapter;
 
 import java.util.AbstractSet;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.Iterator;
 import java.util.List;
-import java.util.ListIterator;
 import java.util.Map;
 import java.util.Map.Entry;
 import java.util.Set;
@@ -67,14 +67,16 @@ public class NettyHttpHeaders<T extends Headers<CharSequence, CharSequence, ?>> 
         if (all.isEmpty()) {
             return Collections.emptyList();
         }
-        ListIterator<CharSequence> it = all.listIterator();
-        while (it.hasNext()) {
-            CharSequence next = it.next();
-            if (next != null && next.getClass() != String.class) {
-                it.set(next.toString());
-            }
+        // HTTP/2 and HTTP/3 may return an immutable list of AsciiString values.
+        if (all.size() == 1) {
+            CharSequence first = all.get(0);
+            return Collections.singletonList(first == null ? null : first.toString());
         }
-        return (List) all;
+        List<String> values = new ArrayList<>(all.size());
+        for (CharSequence value : all) {
+            values.add(value == null ? null : value.toString());
+        }
+        return values;
     }
 
     @Override

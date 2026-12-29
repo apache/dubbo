@@ -31,8 +31,29 @@ import io.netty.buffer.ByteBufOutputStream;
 
 public final class Http1UnaryServerChannelObserver extends Http1ServerChannelObserver {
 
+    private final Runnable onTerminated;
+
     public Http1UnaryServerChannelObserver(HttpChannel httpChannel) {
+        this(httpChannel, null);
+    }
+
+    /**
+     * @param onTerminated invoked once the response has been fully written, on both success and failure
+     */
+    public Http1UnaryServerChannelObserver(HttpChannel httpChannel, Runnable onTerminated) {
         super(httpChannel);
+        this.onTerminated = onTerminated;
+    }
+
+    @Override
+    protected void doOnCompleted(Throwable throwable) {
+        try {
+            super.doOnCompleted(throwable);
+        } finally {
+            if (onTerminated != null) {
+                onTerminated.run();
+            }
+        }
     }
 
     @Override

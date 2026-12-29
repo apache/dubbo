@@ -36,12 +36,15 @@ import org.apache.dubbo.rpc.cluster.router.state.BitList;
 import org.apache.dubbo.rpc.cluster.router.tag.model.TagRouterRule;
 import org.apache.dubbo.rpc.cluster.router.tag.model.TagRuleParser;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.Predicate;
 
 import static org.apache.dubbo.common.constants.CommonConstants.ANYHOST_VALUE;
 import static org.apache.dubbo.common.constants.CommonConstants.ANY_VALUE;
+import static org.apache.dubbo.common.constants.CommonConstants.COMMA_SPLIT_PATTERN;
 import static org.apache.dubbo.common.constants.CommonConstants.TAG_KEY;
 import static org.apache.dubbo.common.constants.LoggerCodeConstants.CLUSTER_TAG_ROUTE_EMPTY;
 import static org.apache.dubbo.common.constants.LoggerCodeConstants.CLUSTER_TAG_ROUTE_INVALID;
@@ -145,8 +148,7 @@ public class TagStateRouter<T> extends AbstractStateRouter<T> implements Configu
             } else {
                 // dynamic tag group doesn't have any item about the requested app OR it's null after filtered by
                 // dynamic tag group but force=false. check static tag
-                result = filterInvoker(
-                        invokers, invoker -> tag.equals(invoker.getUrl().getParameter(TAG_KEY)));
+                result = filterByOrderedTag(invokers, tag);
             }
             // If there's no tagged providers that can match the current tagged request. force.tag is set by default
             // to false, which means it will invoke any providers without a tag unless it's explicitly disallowed.
@@ -215,10 +217,20 @@ public class TagStateRouter<T> extends AbstractStateRouter<T> implements Configu
                 : invocation.getAttachment(TAG_KEY);
         // Tag request
         if (!StringUtils.isEmpty(tag)) {
-            result = filterInvoker(
-                    invokers,
-                    invoker ->
-                            ANY_VALUE.equals(tag) || tag.equals(invoker.getUrl().getParameter(TAG_KEY)));
+            // A wildcard tag request skips tag filtering entirely.
+            result = filterInvoker(invokers, invoker -> ANY_VALUE.equals(tag));
+
+            // Match the requested tag against every invoker's ordered dubbo.tag list, tier by
+            // tier. The order of the comma-separated dubbo.tag value is the priority: a value
+            // at an earlier position is a higher-priority tier. The first (earliest position)
+            // non-empty tier wins; later tiers are only consulted when all earlier tiers are
+            // empty.
+            if (CollectionUtils.isEmpty(result)) {
+                result = filterByOrderedTag(invokers, tag);
+            }
+
+            // Not mandatory, chosen randomly: when no provider declares the requested tag at any
+            // position and force is not set, fall back to providers without a dubbo.tag.
             if (CollectionUtils.isEmpty(result) && !isForceUseTag(invocation)) {
                 result = filterInvoker(
                         invokers,
@@ -229,6 +241,58 @@ public class TagStateRouter<T> extends AbstractStateRouter<T> implements Configu
                     invokers, invoker -> StringUtils.isEmpty(invoker.getUrl().getParameter(TAG_KEY)));
         }
         return result;
+    }
+
+    /**
+     * Returns the 0-based position at which {@code tag} appears in the comma-separated
+     * {@code dubbo.tag} value, or {@code -1} if it is absent. Position {@code 0} is the
+     * highest-priority tag; later positions are lower-priority fallback tiers.
+     */
+    private static int indexOfTag(String tagParam, String tag) {
+        if (StringUtils.isEmpty(tag) || StringUtils.isBlank(tagParam)) {
+            return -1;
+        }
+        // single-tag fast path: no split needed for the common case
+        if (tag.equals(tagParam)) {
+            return 0;
+        }
+        String[] values = COMMA_SPLIT_PATTERN.split(tagParam);
+        for (int i = 0; i < values.length; i++) {
+            if (tag.equals(values[i])) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    /**
+     * Match the requested {@code tag} against the ordered {@code dubbo.tag} list of every
+     * invoker, grouped by the position at which the tag is declared. The tier with the smallest
+     * position (the earliest in list order, i.e. the highest priority) that is non-empty is
+     * returned; tiers are not merged. Returns an empty list when no invoker declares the tag.
+     */
+    private static <T> BitList<Invoker<T>> filterByOrderedTag(BitList<Invoker<T>> invokers, String tag) {
+        if (StringUtils.isEmpty(tag)) {
+            return BitList.emptyList();
+        }
+        // Only the earliest-position (highest-priority) tier is needed, so track the running
+        // minimum position and its members in a single pass instead of grouping every tier.
+        int bestPosition = Integer.MAX_VALUE;
+        List<Invoker<T>> bestTier = new ArrayList<>();
+        for (Invoker<T> invoker : invokers) {
+            int position = indexOfTag(invoker.getUrl().getParameter(TAG_KEY), tag);
+            if (position < 0) {
+                continue;
+            }
+            if (position < bestPosition) {
+                bestPosition = position;
+                bestTier.clear();
+            }
+            if (position == bestPosition) {
+                bestTier.add(invoker);
+            }
+        }
+        return bestTier.isEmpty() ? BitList.emptyList() : new BitList<>(bestTier);
     }
 
     @Override

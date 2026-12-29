@@ -346,6 +346,8 @@ class XdsPriorityTest {
             publish(f, first, fallback);
             ports(f, primary.getPort(), f.replacementPort);
             assertEquals("blue:primary", call(f, "primary"));
+            XdsLoadBalance lb = XdsLeastRequestTest.loadBalance(f.consumer);
+            assertEquals(2, lb.priorityWatchCount());
             publish(
                     f,
                     first.toBuilder()
@@ -354,6 +356,7 @@ class XdsPriorityTest {
                             .build(),
                     fallback);
             ports(f, f.replacementPort);
+            assertEquals(1, lb.priorityWatchCount(), "Withdrawn transports must be released without another pick");
             assertEquals("replacement:unhealthy", call(f, "unhealthy"));
             publish(f, first.toBuilder().clearLbEndpoints().build(), fallback);
             ports(f, f.replacementPort);
@@ -367,30 +370,45 @@ class XdsPriorityTest {
             publish(f, first, fallback);
             ports(f, primary.getPort(), f.replacementPort);
             assertEquals("blue:recovered", call(f, "recovered"));
+            publish(f);
+            ports(f);
+            assertEquals(0, lb.priorityWatchCount());
             assertEquals(0, f.green.calls.get(), "Priority failover stays inside the chosen route cluster");
         }
     }
 
     @Test
-    void leastRequestZeroEndpointWeightRemainsPublishedAcrossPolicyUpdates() throws Exception {
+    void roundRobinAndLeastRequestKeepZeroWeightEndpointsAcrossPolicyUpdates() throws Exception {
         try (Fixture f = new Fixture()) {
             XdsEndpoint primary = primary(f);
             LocalityLbEndpoints first = locality(f, primary.getPort(), "primary", 0, 1, 0, HealthStatus.HEALTHY);
             LocalityLbEndpoints fallback = locality(f, f.replacementPort, "fallback", 1, 1, 1, HealthStatus.HEALTHY);
             publish(f, first, fallback);
-            ports(f, f.replacementPort);
-            assertEquals("replacement:rr", call(f, "rr"));
+            ports(f, primary.getPort(), f.replacementPort);
+            assertEquals("blue:rr", call(f, "rr"));
             Cluster least = primary.getCluster().toBuilder()
                     .setLbPolicy(Cluster.LbPolicy.LEAST_REQUEST)
                     .build();
             f.ads.clusterOverrides.put(least.getName(), least);
             f.ads.send(XdsResourceType.CDS.getTypeUrl());
+            await(() -> f.directory.getAllInvokers().stream()
+                    .anyMatch(i ->
+                            least.equals(NativeTlsAdapter.endpoint(i.getUrl()).getCluster())));
             ports(f, primary.getPort(), f.replacementPort);
+            // An LB policy change rewrites connection.identity, so every endpoint re-negotiates
+            // its transport. Invoker availability only proves TCP connectivity, not the HTTP/2
+            // preface behind ConnectivityState.READY. A handshake failure before that first READY
+            // publishes TRANSIENT_FAILURE and legitimately fails the priority over, so the probe
+            // has to wait for the rebuilt transports instead of tolerating that failover window.
+            awaitReady(f, primary.getPort(), f.replacementPort);
             assertEquals("blue:least", call(f, "least"));
             f.ads.clusterOverrides.put(primary.getCluster().getName(), primary.getCluster());
             f.ads.send(XdsResourceType.CDS.getTypeUrl());
-            ports(f, f.replacementPort);
-            assertEquals("replacement:rr-again", call(f, "rr-again"));
+            await(() -> f.directory.getAllInvokers().stream().anyMatch(i -> primary.getCluster()
+                    .equals(NativeTlsAdapter.endpoint(i.getUrl()).getCluster())));
+            ports(f, primary.getPort(), f.replacementPort);
+            awaitReady(f, primary.getPort(), f.replacementPort);
+            assertEquals("blue:rr-again", call(f, "rr-again"));
         }
     }
 
@@ -495,7 +513,11 @@ class XdsPriorityTest {
             for (LocalityLbEndpoints invalid : Arrays.asList(
                     first,
                     fallback.toBuilder().setPriority(2).build(),
-                    fallback.toBuilder().setPriority(-1).build())) {
+                    fallback.toBuilder().setPriority(-1).build(),
+                    fallback.toBuilder()
+                            .setPriority(0)
+                            .setLoadBalancingWeight(UInt32Value.of(-1))
+                            .build())) {
                 f.ads.lastRejection = null;
                 publish(f, first, invalid);
                 await(() -> f.ads.lastRejection != null);
@@ -577,6 +599,29 @@ class XdsPriorityTest {
                 .collect(Collectors.toSet())
                 .equals(wanted));
         await(() -> f.directory.getAllInvokers().stream().allMatch(Invoker::isAvailable));
+    }
+
+    private static void awaitReady(Fixture f, int... expected) throws Exception {
+        Set<Integer> wanted = Arrays.stream(expected).boxed().collect(Collectors.toSet());
+        await(() -> {
+            List<Invoker<?>> invokers = f.directory.getAllInvokers().stream()
+                    .filter(i -> wanted.contains(i.getUrl().getPort()))
+                    .collect(Collectors.toList());
+            // A rebuild can briefly drop a port from the directory; an empty selection must not
+            // satisfy allMatch vacuously before the replacement invoker is even published.
+            if (invokers.stream()
+                            .map(i -> i.getUrl().getPort())
+                            .collect(Collectors.toSet())
+                            .size()
+                    != wanted.size()) {
+                return false;
+            }
+            return invokers.stream().allMatch(i -> {
+                Object provider = i.getUrl().getAttribute(ConnectionStateProvider.ATTRIBUTE);
+                return provider instanceof ConnectionStateProvider
+                        && ((ConnectionStateProvider) provider).getConnectivityState() == State.READY;
+            });
+        });
     }
 
     private static void await(BooleanSupplier condition) throws Exception {

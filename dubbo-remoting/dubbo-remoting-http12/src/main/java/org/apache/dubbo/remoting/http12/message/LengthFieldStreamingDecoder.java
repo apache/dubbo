@@ -67,7 +67,7 @@ public class LengthFieldStreamingDecoder implements StreamingDecoder {
         this.lengthFieldOffset = lengthFieldOffset;
         this.lengthFieldLength = lengthFieldLength;
         this.requiredLength = lengthFieldOffset + lengthFieldLength;
-        Configuration conf = ConfigurationUtils.getEnvConfiguration(ApplicationModel.defaultModel());
+        Configuration conf = ConfigurationUtils.getGlobalConfiguration(ApplicationModel.defaultModel());
         this.maxMessageSize = conf.getInt(Constants.H2_SETTINGS_MAX_MESSAGE_SIZE, 50 * 1024 * 1024);
     }
 
@@ -104,16 +104,17 @@ public class LengthFieldStreamingDecoder implements StreamingDecoder {
             return;
         }
         closing = true;
-        if (!inDelivery && isStalled()) {
-            doClose();
+        if (!inDelivery) {
+            closeIfStalled();
         }
     }
 
-    /**
-     * Actually close the decoder and notify the listener.
-     */
-    private void doClose() {
+    private void closeIfStalled() {
         if (closed) {
+            return;
+        }
+        checkEndOfInput();
+        if (!isStalled()) {
             return;
         }
         closed = true;
@@ -182,8 +183,8 @@ public class LengthFieldStreamingDecoder implements StreamingDecoder {
                 }
                 processBody();
             }
-            if (closing && isStalled()) {
-                doClose();
+            if (closing) {
+                closeIfStalled();
             }
         } catch (IOException e) {
             throw new DecodeException(e);
@@ -198,6 +199,20 @@ public class LengthFieldStreamingDecoder implements StreamingDecoder {
     private boolean isStalled() {
         return requiredLength != 0 && accumulate.available() == 0;
     }
+
+    private void checkEndOfInput() {
+        int remaining = accumulate.available();
+        boolean truncated = remaining < requiredLength && (state == DecodeState.PAYLOAD || remaining > 0);
+        try {
+            validateEndOfInput(truncated, remaining);
+        } catch (RuntimeException e) {
+            onStreamClosed();
+            throw e;
+        }
+    }
+
+    /** Protocols may reject incomplete frames without discarding complete frames awaiting demand. */
+    protected void validateEndOfInput(boolean truncated, int bufferedBytes) {}
 
     private void processHeader() throws IOException {
         byte[] offsetData = new byte[lengthFieldOffset];

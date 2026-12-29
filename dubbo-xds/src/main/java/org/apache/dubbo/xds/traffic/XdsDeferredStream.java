@@ -21,41 +21,84 @@ import org.apache.dubbo.common.stream.ClientResponseObserver;
 import org.apache.dubbo.common.stream.StreamObserver;
 import org.apache.dubbo.rpc.CancellationContext;
 import org.apache.dubbo.rpc.TriRpcStatus;
+import org.apache.dubbo.rpc.model.PackableMethod;
 import org.apache.dubbo.rpc.protocol.tri.CancelableStreamObserver;
 import org.apache.dubbo.rpc.protocol.tri.RequestMetadata;
 import org.apache.dubbo.rpc.protocol.tri.call.ClientCall;
+import org.apache.dubbo.rpc.protocol.tri.call.SerializedRequest;
 import org.apache.dubbo.rpc.protocol.tri.observer.ClientCallToObserverAdapter;
 
 import java.util.ArrayDeque;
 import java.util.Deque;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.function.Consumer;
+import java.util.function.BooleanSupplier;
+import java.util.function.Supplier;
 
-/** Streaming API available before fault delay ends, with bounded pending writes and unchanged Triple callbacks. */
+/** Deferred writes retain only encoded bytes, bounded at call/reference/process scope. */
 final class XdsDeferredStream extends CancelableStreamObserver<Object>
         implements ClientResponseObserver<Object, Object> {
+    static final int MAX_OPERATIONS = 128;
     private final StreamObserver<Object> response;
     private final CancellationContext lifecycle;
+    private final Supplier<PackableMethod> packer;
+    private volatile PackableMethod requestPacker;
+    private final XdsBufferBudget.Call budget;
+    private final XdsExecutionPool.Permit execution;
     private final AtomicBoolean terminal = new AtomicBoolean();
+    private final Object callbacks = new Object();
     private final Bridge bridge = new Bridge();
     final ClientCallToObserverAdapter<Object> writer = new ClientCallToObserverAdapter<>(bridge, true);
 
-    @SuppressWarnings("unchecked")
-    XdsDeferredStream(StreamObserver<?> response, CancellationContext lifecycle) {
-        this.response = (StreamObserver<Object>) response;
-        this.lifecycle = lifecycle;
+    XdsDeferredStream(
+            StreamObserver<?> response,
+            CancellationContext lifecycle,
+            PackableMethod packer,
+            XdsBufferBudget.Call budget) {
+        this(response, lifecycle, () -> packer, budget, null);
     }
 
     @SuppressWarnings("unchecked")
-    synchronized void prepare() {
-        if (response instanceof CancelableStreamObserver) {
-            ((CancelableStreamObserver<Object>) response).setCancellationContext(lifecycle);
+    XdsDeferredStream(
+            StreamObserver<?> response,
+            CancellationContext lifecycle,
+            Supplier<PackableMethod> packer,
+            XdsBufferBudget.Call budget,
+            XdsExecutionPool.Permit execution) {
+        this.execution = execution;
+        this.response = (StreamObserver<Object>) response;
+        this.lifecycle = lifecycle;
+        this.packer = packer;
+        this.budget = budget;
+        lifecycle.addListener(ignored -> bridge.close());
+    }
+
+    private PackableMethod packer() {
+        if (requestPacker == null) requestPacker = packer.get();
+        return requestPacker;
+    }
+
+    XdsBufferBudget.Reservation encodeInitial(Object message, BooleanSupplier cancelled) throws Exception {
+        return budget.encode(packer(), message, cancelled);
+    }
+
+    @SuppressWarnings("unchecked")
+    void prepare() {
+        synchronized (callbacks) {
+            if (terminal.get()) return;
+            if (response instanceof CancelableStreamObserver) {
+                ((CancelableStreamObserver<Object>) response).setCancellationContext(lifecycle);
+            }
+            if (response instanceof ClientResponseObserver) {
+                ((ClientResponseObserver<Object, Object>) response).beforeStart(writer);
+            } else if (response instanceof CancelableStreamObserver) {
+                ((CancelableStreamObserver<Object>) response).beforeStart(writer);
+            }
         }
-        if (response instanceof ClientResponseObserver) {
-            ((ClientResponseObserver<Object, Object>) response).beforeStart(writer);
-        } else if (response instanceof CancelableStreamObserver) {
-            ((CancelableStreamObserver<Object>) response).beforeStart(writer);
-        }
+    }
+
+    @Override
+    public void beforeStart(ClientCallToObserverAdapter<Object> actual) {
+        beforeStart((ClientCallStreamObserver<Object>) actual);
     }
 
     @Override
@@ -64,7 +107,7 @@ final class XdsDeferredStream extends CancelableStreamObserver<Object>
         actual.setOnReadyHandler(() -> {
             bridge.activate();
             Runnable handler = writer.getOnReadyHandler();
-            if (!terminal.get() && handler != null) handler.run();
+            if (!terminal.get() && writer.isReady() && handler != null) handler.run();
         });
     }
 
@@ -77,106 +120,245 @@ final class XdsDeferredStream extends CancelableStreamObserver<Object>
     }
 
     @Override
-    public synchronized void onNext(Object value) {
-        if (!terminal.get()) response.onNext(value);
+    public void onNext(Object value) {
+        synchronized (callbacks) {
+            if (!terminal.get()) response.onNext(value);
+        }
+    }
+
+    // State-only purge: safe on the shared timer, with terminal delivery left to a worker.
+    void discardPending() {
+        bridge.close();
     }
 
     @Override
-    public synchronized void onError(Throwable error) {
-        if (terminal.compareAndSet(false, true)) {
-            bridge.close();
-            try {
+    public void onError(Throwable error) {
+        if (!terminal.compareAndSet(false, true)) return;
+        bridge.close();
+        try {
+            synchronized (callbacks) {
                 response.onError(error);
-            } finally {
-                lifecycle.cancel(error);
             }
+        } finally {
+            lifecycle.cancel(error);
         }
     }
 
     @Override
-    public synchronized void onCompleted() {
-        if (terminal.compareAndSet(false, true)) {
-            bridge.close();
-            try {
+    public void onCompleted() {
+        if (!terminal.compareAndSet(false, true)) return;
+        bridge.close();
+        try {
+            synchronized (callbacks) {
                 response.onCompleted();
-            } finally {
-                lifecycle.cancel(null);
             }
+        } finally {
+            lifecycle.cancel(null);
+        }
+    }
+
+    private static final class Operation implements AutoCloseable {
+        static final int MESSAGE = 0;
+        static final int REQUEST = 1;
+        static final int HALF_CLOSE = 2;
+        final int kind;
+        final Object value;
+        final XdsBufferBudget.Reservation reservation;
+
+        Operation(int kind, Object value, XdsBufferBudget.Reservation reservation) {
+            this.kind = kind;
+            this.value = value;
+            this.reservation = reservation;
+        }
+
+        void send(ClientCallStreamObserver<Object> delegate) {
+            if (kind == MESSAGE) delegate.onNext(value);
+            else if (kind == REQUEST) delegate.request((Integer) value);
+            else delegate.onCompleted();
+        }
+
+        public void close() {
+            if (reservation != null) reservation.close();
         }
     }
 
     private final class Bridge implements ClientCall {
-        private final Deque<Consumer<ClientCallStreamObserver<Object>>> pending = new ArrayDeque<>();
+        private final Deque<Operation> pending = new ArrayDeque<>();
+        // Preserve submission order without making cancellation wait for application serialization.
+        private final Object submissions = new Object();
         private ClientCallStreamObserver<Object> actual;
         private boolean started;
-        private boolean closed;
+        private boolean draining;
+        private volatile boolean closed;
         private boolean auto = true;
         private Integer initial;
         private String compression;
 
-        synchronized void bind(ClientCallStreamObserver<Object> delegate) {
-            if (closed || lifecycle.isCancelled()) {
-                delegate.onError(TriRpcStatus.CANCELLED.asException());
-                return;
+        void bind(ClientCallStreamObserver<Object> delegate) {
+            boolean cancelled;
+            synchronized (this) {
+                cancelled = closed || lifecycle.isCancelled();
+                if (!cancelled) {
+                    actual = delegate;
+                    if (compression != null) delegate.setCompression(compression);
+                    if (initial != null) delegate.disableAutoRequestWithInitial(initial);
+                    else if (!auto) delegate.disableAutoFlowControl();
+                }
             }
-            actual = delegate;
-            if (compression != null) delegate.setCompression(compression);
-            if (initial != null) delegate.disableAutoRequestWithInitial(initial);
-            else if (!auto) delegate.disableAutoFlowControl();
+            if (cancelled) delegate.onError(TriRpcStatus.CANCELLED.asException());
         }
 
-        synchronized void activate() {
-            if (closed || actual == null || started) return;
-            started = true;
-            while (!pending.isEmpty() && !closed) pending.removeFirst().accept(actual);
+        void activate() {
+            synchronized (this) {
+                if (closed || actual == null) return;
+                started = true;
+            }
+            drain();
         }
 
         synchronized void close() {
             closed = true;
-            pending.clear();
+            while (!pending.isEmpty()) pending.removeFirst().close();
             actual = null;
         }
 
-        private synchronized void operation(Consumer<ClientCallStreamObserver<Object>> action) {
-            if (closed) throw new IllegalStateException("Deferred Triple stream has terminated");
-            if (started) {
-                action.accept(actual);
-                return;
+        private void operation(int kind, Object value) {
+            synchronized (this) {
+                // Cancellation or a remote terminal can win the race with the last local half-close.
+                if (closed && kind == Operation.HALF_CLOSE) return;
+                if (closed) throw new IllegalStateException("Deferred Triple stream has terminated");
             }
-            if (pending.size() >= 128) {
-                cancelByLocal(TriRpcStatus.fromCode(TriRpcStatus.Code.RESOURCE_EXHAUSTED)
-                        .withDescription("Fault-delayed stream pending operation limit reached")
-                        .asException());
-                return;
+            ClientCallStreamObserver<Object> direct = null;
+            try {
+                synchronized (submissions) {
+                    synchronized (this) {
+                        if (closed || lifecycle.isCancelled()) return;
+                        // A direct write is never queued, even if readiness changes concurrently.
+                        if (kind == Operation.MESSAGE
+                                && started
+                                && actual != null
+                                && actual.isReady()
+                                && !draining
+                                && pending.isEmpty()) {
+                            draining = true;
+                            direct = actual;
+                        } else if (pending.size() >= MAX_OPERATIONS) {
+                            throw TriRpcStatus.fromCode(TriRpcStatus.Code.RESOURCE_EXHAUSTED)
+                                    .withDescription("xDS deferred stream pending operation limit reached")
+                                    .asException();
+                        }
+                    }
+                    if (direct == null) {
+                        // The gate lock must never cover an application codec: deadline/cancel can purge now.
+                        final Object message = value;
+                        XdsBufferBudget.Reservation reservation = null;
+                        if (kind == Operation.MESSAGE) {
+                            reservation = execution == null || message instanceof SerializedRequest
+                                    ? budget.encode(packer(), message, () -> closed || lifecycle.isCancelled())
+                                    : execution.encode(() ->
+                                            budget.encode(packer(), message, () -> closed || lifecycle.isCancelled()));
+                        }
+                        boolean retained = false;
+                        try {
+                            synchronized (this) {
+                                if (closed || lifecycle.isCancelled()) return;
+                                if (reservation != null) value = reservation.encoded();
+                                pending.addLast(new Operation(kind, value, reservation));
+                                retained = true;
+                            }
+                        } finally {
+                            if (!retained && reservation != null) reservation.close();
+                        }
+                    }
+                }
+                if (direct != null) {
+                    XdsBufferBudget.Reservation encoded = null;
+                    try {
+                        if (execution != null) {
+                            final Object message = value;
+                            encoded = execution.encode(
+                                    () -> budget.encode(packer(), message, () -> closed || lifecycle.isCancelled()));
+                            value = encoded.encoded();
+                        }
+                        if (!lifecycle.isCancelled()) direct.onNext(value);
+                    } finally {
+                        if (encoded != null) encoded.close();
+                        synchronized (this) {
+                            draining = false;
+                        }
+                    }
+                }
+                drain();
+            } catch (Throwable error) {
+                cancelByLocal(error);
             }
-            pending.addLast(action);
+        }
+
+        private void drain() {
+            synchronized (this) {
+                if (draining || closed || !started || actual == null) return;
+                draining = true;
+            }
+            try {
+                for (; ; ) {
+                    Operation operation;
+                    ClientCallStreamObserver<Object> delegate;
+                    synchronized (this) {
+                        if (closed
+                                || pending.isEmpty()
+                                || actual == null
+                                || (pending.peekFirst().kind == Operation.MESSAGE && !actual.isReady())) {
+                            draining = false;
+                            return;
+                        }
+                        operation = pending.peekFirst();
+                        pending.removeFirst();
+                        delegate = actual;
+                    }
+                    // Do not hold the gate lock across downstream calls or lifecycle callbacks.
+                    try {
+                        if (!lifecycle.isCancelled()) operation.send(delegate);
+                    } finally {
+                        operation.close();
+                    }
+                }
+            } catch (Throwable error) {
+                synchronized (this) {
+                    draining = false;
+                }
+                cancelByLocal(error);
+            }
         }
 
         public synchronized boolean isReady() {
-            return !closed && started && actual != null && actual.isReady();
+            return !closed && started && !draining && pending.isEmpty() && actual != null && actual.isReady();
         }
 
         public void cancelByLocal(Throwable error) {
+            Throwable cause = error == null ? TriRpcStatus.CANCELLED.asException() : error;
             ClientCallStreamObserver<Object> delegate;
             synchronized (this) {
                 delegate = actual;
                 close();
             }
-            lifecycle.cancel(error == null ? TriRpcStatus.CANCELLED.asException() : error);
-            if (delegate != null) delegate.onError(error == null ? TriRpcStatus.CANCELLED.asException() : error);
+            try {
+                if (delegate != null) delegate.onError(cause);
+            } finally {
+                onError(cause);
+            }
         }
 
         public void request(int count) {
             if (count <= 0) throw new IllegalArgumentException("Request count must be positive");
-            operation(delegate -> delegate.request(count));
+            operation(Operation.REQUEST, count);
         }
 
         public void sendMessage(Object value) {
-            operation(delegate -> delegate.onNext(value));
+            operation(Operation.MESSAGE, value);
         }
 
         public void halfClose() {
-            operation(ClientCallStreamObserver::onCompleted);
+            operation(Operation.HALF_CLOSE, null);
         }
 
         public synchronized boolean isAutoRequest() {

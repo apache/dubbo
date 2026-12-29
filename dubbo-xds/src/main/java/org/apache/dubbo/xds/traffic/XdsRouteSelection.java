@@ -18,6 +18,7 @@ package org.apache.dubbo.xds.traffic;
 
 import org.apache.dubbo.xds.client.XdsResourceGraph.ClusterLease;
 import org.apache.dubbo.xds.client.XdsResourceGraph.Snapshot;
+import org.apache.dubbo.xds.managed.WorkloadReport;
 
 import java.util.Collections;
 import java.util.LinkedHashMap;
@@ -34,6 +35,7 @@ public final class XdsRouteSelection implements AutoCloseable {
     private final Map<String, String> faultHeaders;
     private final ClusterLease lease;
     private final long requestHash;
+    WorkloadReport.Counts counts;
 
     XdsRouteSelection(Snapshot snapshot, XdsRouteTable.Match route, String cluster, Map<String, String> headers) {
         this(snapshot, route, cluster, headers, null);
@@ -111,7 +113,10 @@ public final class XdsRouteSelection implements AutoCloseable {
     }
 
     XdsRouteSelection updated(Snapshot current) {
-        return new XdsRouteSelection(current, route, cluster, headers, lease, faultHeaders, requestHash);
+        XdsRouteSelection retained =
+                new XdsRouteSelection(current, route, cluster, headers, lease, faultHeaders, requestHash);
+        retained.counts = counts;
+        return retained;
     }
 
     public void close() {

@@ -450,6 +450,11 @@ public abstract class AbstractServiceDiscovery implements ServiceDiscovery {
                 });
             }
         }
+        cacheLocalMetadata(metadataInfo);
+    }
+
+    /** Keep the revision available to MetadataService even for discovery backends with async reporting. */
+    protected void cacheLocalMetadata(MetadataInfo metadataInfo) {
         MetadataInfo clonedMetadataInfo = metadataInfo.clone();
         metadataInfos.put(metadataInfo.getRevision(), new MetadataInfoStat(clonedMetadataInfo));
     }

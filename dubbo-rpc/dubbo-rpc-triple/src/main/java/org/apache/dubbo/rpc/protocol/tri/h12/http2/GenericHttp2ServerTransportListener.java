@@ -225,7 +225,8 @@ public class GenericHttp2ServerTransportListener extends AbstractServerTransport
         if (inputClosed) {
             closeInput(input, QUEUED);
         }
-        return new Http2InputMessageFrame(message.id(), input, message.isEndStream());
+        return new Http2InputMessageFrame(
+                message.id(), input, message.isEndStream(), message.getDataLength(), message.getFlowControlledBytes());
     }
 
     protected PendingInput newPendingInput(Http2InputMessage message) {
@@ -284,6 +285,8 @@ public class GenericHttp2ServerTransportListener extends AbstractServerTransport
 
     @Override
     public void cancelByRemote(long errorCode) {
+        // The form/multipart decoder is released by close() once the stream channel is closed, so that
+        // application code still reading multipart parts is not racing with the release.
         closeInputs();
         responseObserver.cancel(CancelStreamException.fromRemote(errorCode));
         if (serverCallListener != null) {
@@ -301,6 +304,9 @@ public class GenericHttp2ServerTransportListener extends AbstractServerTransport
 
     @Override
     public void close() {
+        // The stream channel is closed on every outcome (success, failure, cancellation), which makes
+        // this the terminal hook for releasing the form/multipart decoder of the request.
+        disposeRequest();
         closeInputs();
         responseObserver.close();
     }

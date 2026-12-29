@@ -26,6 +26,7 @@ import java.util.Collection;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -76,7 +77,29 @@ public final class XdsRouteTable {
     }
 
     public Match match(Map<String, String> headers) {
-        String authority = headers.getOrDefault(":authority", "").toLowerCase(Locale.ROOT);
+        Host selected = selectHost(headers.getOrDefault(":authority", ""));
+        if (selected == null) return null;
+        for (Match route : selected.routes) {
+            if (route.matches(headers)) {
+                return route;
+            }
+        }
+        return null;
+    }
+
+    /** Discover all possible destinations for this authority, without choosing a route or drawing a weight. */
+    public Set<String> clustersForAuthority(String authority) {
+        Host selected = selectHost(authority);
+        if (selected == null) return Collections.emptySet();
+        Set<String> names = new LinkedHashSet<>();
+        for (Match route : selected.routes) {
+            names.addAll(route.clusters.keySet());
+        }
+        return Collections.unmodifiableSet(names);
+    }
+
+    private Host selectHost(String value) {
+        String authority = value.toLowerCase(Locale.ROOT);
         if (ignorePort) {
             int port = authority.lastIndexOf(':');
             if (port > authority.lastIndexOf(']')) {
@@ -94,15 +117,7 @@ public final class XdsRouteTable {
                 }
             }
         }
-        if (selected == null) {
-            return null;
-        }
-        for (Match route : selected.routes) {
-            if (route.matches(headers)) {
-                return route;
-            }
-        }
-        return null;
+        return selected;
     }
 
     public static Match select(Snapshot snapshot, Map<String, String> headers) {

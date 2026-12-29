@@ -157,8 +157,15 @@ public class NettyHttp2FrameCodec extends ChannelDuplexHandler {
     }
 
     private Http2InputMessage onHttp2DataFrame(Http2DataFrame dataFrame) {
+        ByteBuf content = dataFrame.content();
+        int dataLength = content.readableBytes();
+        int flowControlledBytes = dataFrame.initialFlowControlledBytes();
         return new Http2InputMessageFrame(
-                dataFrame.stream().id(), new ByteBufInputStream(dataFrame.content(), true), dataFrame.isEndStream());
+                dataFrame.stream().id(),
+                new ByteBufInputStream(content, true),
+                dataFrame.isEndStream(),
+                dataLength,
+                flowControlledBytes);
     }
 
     @SuppressWarnings("unchecked")

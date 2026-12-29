@@ -21,7 +21,14 @@ import org.apache.dubbo.common.extension.ExtensionScope;
 import org.apache.dubbo.common.extension.SPI;
 import org.apache.dubbo.rpc.model.FrameworkModel;
 
-/** Decorates every selected listener, including the default non-SPI factory, before request dispatch. */
+/**
+ * Decorates every selected listener, including the default non-SPI factory, before request dispatch.
+ *
+ * <p>The decorated listener returned by {@link #decorate} is registered on the stream channel's close future
+ * as the terminal cleanup hook. Implementations must forward {@code close()} (and the other lifecycle
+ * callbacks) to the wrapped listener, otherwise request resources such as the form/multipart decoder
+ * will never be released.
+ */
 @SPI(scope = ExtensionScope.FRAMEWORK)
 public interface Http2ServerTransportListenerDecorator {
     Http2TransportListener decorate(

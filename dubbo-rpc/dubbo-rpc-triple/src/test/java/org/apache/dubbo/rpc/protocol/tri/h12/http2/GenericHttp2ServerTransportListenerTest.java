@@ -75,6 +75,30 @@ class GenericHttp2ServerTransportListenerTest {
         framework.destroy();
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void pendingInputWrapperPreservesKnownAndUnknownLengthEvidence(boolean known) throws Exception {
+        initialize(Runnable::run);
+        input = new CountingInput();
+        Http2InputMessage original =
+                known ? new Http2InputMessageFrame(37, input, true, 2, 9) : new Http2InputMessageFrame(37, input, true);
+        Http2InputMessage wrapped = listener.onDataReceived(original);
+        try {
+            assertEquals(37, wrapped.id());
+            assertTrue(wrapped.isEndStream());
+            assertNotSame(original.getBody(), wrapped.getBody());
+            assertEquals(known ? 2 : -1, wrapped.getDataLength());
+            assertEquals(known ? 9 : -1, wrapped.getFlowControlledBytes());
+            assertEquals(0, wrapped.getBody().read());
+            assertEquals(known ? 2 : -1, wrapped.getDataLength());
+            assertEquals(known ? 9 : -1, wrapped.getFlowControlledBytes());
+        } finally {
+            wrapped.close();
+            listener.close();
+        }
+        assertReleasedOnce();
+    }
+
     @Test
     void releasesRejectedDataWithoutWaitingForClose() throws Exception {
         CountDownLatch running = new CountDownLatch(1);

@@ -77,6 +77,11 @@ public class Http2ChannelDelegate implements H2StreamChannel {
     }
 
     @Override
+    public CompletableFuture<Void> execute(Runnable task) {
+        return h2StreamChannel.execute(task);
+    }
+
+    @Override
     public void consumeBytes(int numBytes) throws Exception {
         h2StreamChannel.consumeBytes(numBytes);
     }

@@ -56,7 +56,21 @@ public abstract class AbstractPeer implements Endpoint, ChannelHandler {
 
     @Override
     public void close() {
+        markClosed();
+    }
+
+    /**
+     * Complete the peer lifecycle after a transport has confirmed that its asynchronous close succeeded.
+     * This method does not close transport resources itself.
+     */
+    protected final void markClosed() {
         closed = true;
+    }
+
+    /** Start a new lifecycle after the previous transport has fully terminated. */
+    protected final void markReopened() {
+        closing = false;
+        closed = false;
     }
 
     @Override

@@ -112,6 +112,33 @@ class MethodConfigTest {
         SysProps.clear();
     }
 
+    @Reference(
+            methods = {
+                @Method(name = "inherited"),
+                @Method(
+                        name = "specific",
+                        contentType = "application/json",
+                        contentTypes = {"application/grpc", "application/proto"})
+            })
+    private DemoService mediaTypes;
+
+    @Test
+    void tripleMethodOptionsKeepUnsetValuesAndCopyArraySettings() throws NoSuchFieldException {
+        Method[] declarations = getClass()
+                .getDeclaredField("mediaTypes")
+                .getAnnotation(Reference.class)
+                .methods();
+        List<MethodConfig> configs = MethodConfig.constructMethodConfig(declarations);
+        Assertions.assertNull(configs.get(0).getContentType());
+        Assertions.assertNull(configs.get(0).getContentTypes());
+        MethodConfig method = configs.get(1);
+        assertEquals("application/json", method.getContentType());
+        String[] values = method.getContentTypes();
+        values[0] = "application/json";
+        Assertions.assertArrayEquals(declarations[1].contentTypes(), method.getContentTypes());
+        Assertions.assertThrows(IllegalArgumentException.class, () -> method.setContentTypes());
+    }
+
     // TODO remove this test
     @Test
     void testStaticConstructor() throws NoSuchFieldException {

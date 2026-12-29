@@ -17,6 +17,7 @@
 package org.apache.dubbo.rpc.protocol.tri.h12.grpc;
 
 import org.apache.dubbo.remoting.http12.message.StreamingDecoder;
+import org.apache.dubbo.rpc.RpcException;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
@@ -30,9 +31,58 @@ import java.util.List;
 import org.junit.jupiter.api.Test;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class GrpcStreamingDecoderTest {
+
+    @Test
+    void deliversEmptyUnaryMessageBeforeClosingFromCreditCallback() {
+        GrpcStreamingDecoder decoder = new GrpcStreamingDecoder();
+        decoder.requireUnaryMessage();
+        List<String> events = new ArrayList<>();
+        decoder.setFragmentListener(new StreamingDecoder.FragmentListener() {
+            @Override
+            public void bytesRead(int numBytes) {
+                decoder.close();
+            }
+
+            @Override
+            public void onFragmentMessage(InputStream rawMessage, int messageLength) {
+                events.add(readString(rawMessage));
+            }
+
+            @Override
+            public void onClose() {
+                events.add("closed");
+            }
+        });
+
+        decoder.request(1);
+        decoder.decode(new ByteArrayInputStream(frame("")));
+
+        assertEquals(Arrays.asList("", "closed"), events);
+    }
+
+    @Test
+    void rejectsTruncatedPayloadOnClose() {
+        GrpcStreamingDecoder decoder = new GrpcStreamingDecoder();
+        decoder.request(1);
+        decoder.decode(new ByteArrayInputStream(Arrays.copyOf(frame("ab"), 6)));
+
+        RpcException exception = assertThrows(RpcException.class, decoder::close);
+        assertEquals("Incomplete gRPC frame", exception.getMessage());
+    }
+
+    @Test
+    void rejectsTruncatedPayloadWhenDemandArrivesAfterClose() {
+        GrpcStreamingDecoder decoder = new GrpcStreamingDecoder();
+        decoder.decode(new ByteArrayInputStream(Arrays.copyOf(frame("ab"), 6)));
+        decoder.close();
+
+        RpcException exception = assertThrows(RpcException.class, () -> decoder.request(1));
+        assertEquals("Incomplete gRPC frame", exception.getMessage());
+    }
 
     @Test
     void reportsOnlyRequestedBytesAcrossPartialAndCoalescedFrames() {

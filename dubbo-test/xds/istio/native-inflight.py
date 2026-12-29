@@ -20,15 +20,19 @@
 
 import argparse
 import copy
+import hashlib
 import importlib.util
 import json
 import pathlib
+import re
 import shutil
 import subprocess
 import tarfile
 import tempfile
 import time
 import uuid
+import zipfile
+from contextlib import ExitStack
 
 loader = importlib.util.spec_from_file_location("native_policy", pathlib.Path(__file__).with_name("native-policy.py"))
 policy = importlib.util.module_from_spec(loader)
@@ -37,6 +41,83 @@ smoke = policy.smoke
 OWNER = "dubbo.apache.org/native-inflight-owner"
 KINDS = ("virtualservice", "destinationrule", "peerauthentication", "authorizationpolicy")
 PRINCIPAL = "spiffe://cluster.local/ns/dubbo-xds-native/sa/native-xds"
+EVIDENCE_CLASS = "live"
+_native_rpc = _fixture_channel = _read_hold = None
+
+
+def runtime_inputs(bundle, jar):
+    records = []
+    for path in [jar] + sorted((bundle / "lib").iterdir()):
+        if path.is_symlink() or not path.is_file() or path.suffix != ".jar":
+            raise ValueError("Runtime must contain only regular jars")
+        match = re.fullmatch(r"(.+?)-(\d[^/]*)\.jar", path.name)
+        if not match:
+            raise ValueError("Unknown runtime artifact")
+        name, version = match.groups()
+        group, source = "filename-only", "filename"
+        with zipfile.ZipFile(path) as archive:
+            identities = set()
+            for entry in archive.namelist():
+                if re.fullmatch(r"META-INF/maven/[^/]+/[^/]+/pom.properties", entry):
+                    props = dict(line.split("=", 1) for line in archive.read(entry).decode().splitlines()
+                                 if "=" in line and not line.startswith(("#", "!")))
+                    if props.get("artifactId") == name:
+                        identities.add((props.get("groupId"), props.get("version")))
+            if identities:
+                if len(identities) != 1 or next(iter(identities))[1] != version or not next(iter(identities))[0]:
+                    raise ValueError("Ambiguous/mismatched runtime Maven identity")
+                group, version = next(iter(identities))
+                source = "maven"
+            elif name.startswith("dubbo-"):
+                raise ValueError("Missing reactor Maven identity")
+        digest = hashlib.sha256()
+        with path.open("rb") as stream:
+            for block in iter(lambda: stream.read(1024 * 1024), b""):
+                digest.update(block)
+        records.append({"file": path.relative_to(bundle).as_posix(), "sha256": digest.hexdigest(),
+                        "group": group, "artifact": name, "version": version, "identity_source": source})
+    identity = [{k: entry[k] for k in ("file", "sha256")} for entry in records]
+    return {"sha256": hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest(), "files": records}
+
+
+def measure_runtime(kube, pod, inputs):
+    output = smoke.run(kube, "-n", policy.NAMESPACE, "exec", pod, "-c", "app", "--", "sha256sum",
+                       *("/runtime/" + entry["file"] for entry in inputs["files"]))
+    lines = [line.split() for line in output.splitlines()]
+    if any(len(line) != 2 or not re.fullmatch(r"[a-f0-9]{64}", line[0]) for line in lines):
+        raise AssertionError("Malformed measured runtime hashes")
+    actual = {line[1]: line[0] for line in lines}
+    if len(actual) != len(lines) or actual != {"/runtime/" + entry["file"]: entry["sha256"] for entry in inputs["files"]}:
+        raise AssertionError("Uploaded in-flight runtime hash mismatch")
+    measured = [{**entry, "sha256": actual["/runtime/" + entry["file"]],
+                 "version_evidence": "hash-matched-" + entry["identity_source"]} for entry in inputs["files"]]
+    jdk = smoke.run(kube, "-n", policy.NAMESPACE, "exec", pod, "-c", "app", "--", "sh", "-c", "java -version 2>&1").strip()
+    agent = smoke.run(kube, "-n", policy.NAMESPACE, "exec", pod, "-c", "istio-proxy", "--", "pilot-agent", "version").strip()
+    if not jdk or not agent:
+        raise AssertionError("Missing measured JDK/agent version")
+    identity = [{k: entry[k] for k in ("file", "sha256")} for entry in measured]
+    return {"measured_runtime_sha256": hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest(),
+            "files": measured, "jdk": jdk, "agent": agent, "evidence_class": EVIDENCE_CLASS,
+            "live_verified": EVIDENCE_CLASS == "live"}
+
+
+def delete_with_uid(kube, kind, name, uid):
+    # The hardening runner injects its namespace/owner gate here. Standalone
+    # callers have already checked fixture ownership; the server must check UID.
+    paths = {"pod": ("api/v1", "pods"), "service": ("api/v1", "services"),
+             "peerauthentication": ("apis/security.istio.io/v1", "peerauthentications"),
+             "authorizationpolicy": ("apis/security.istio.io/v1", "authorizationpolicies"),
+             "destinationrule": ("apis/networking.istio.io/v1", "destinationrules"),
+             "virtualservice": ("apis/networking.istio.io/v1", "virtualservices")}
+    if kind not in paths or not uid or not re.fullmatch(r"[a-z0-9-]+", name) or not re.fullmatch(r"[a-z0-9-]+", policy.NAMESPACE):
+        raise ValueError("Invalid UID deletion target")
+    api, plural = paths[kind]
+    path = "/" + api + "/namespaces/" + policy.NAMESPACE + "/" + plural + "/" + name
+    result = subprocess.run(kube + ["delete", "--raw", path, "-f", "-"],
+                            input=json.dumps({"apiVersion": "v1", "kind": "DeleteOptions", "preconditions": {"uid": uid}}),
+                            text=True, capture_output=True, timeout=60)
+    if result.returncode:
+        raise RuntimeError("UID-guarded in-flight deletion failed")
 
 
 def main():
@@ -48,16 +129,22 @@ def main():
     parser.add_argument("--all-streams", action="store_true", help="Also hold actual IDL client-streaming and bidi calls")
     parser.add_argument("--retired-peer", action="store_true", help="Keep an A-credential peer and verify rejection after root retirement (root case only)")
     parser.add_argument("--timeout", type=int, default=180, help="Startup/cleanup timeout")
+    parser.add_argument("--runtime-image", type=smoke.runtime_bundle.pinned_image, help="Pinned native test image, registry/path@sha256:...")
+    parser.add_argument("--overlay-xds-jar", action="store_true", help="Replace only dubbo-xds before full verification")
+    parser.add_argument("--upload-timeout", type=int, default=600, help="Runtime bundle transfer timeout, 180-900 seconds")
     parser.add_argument("--output", type=pathlib.Path, required=True)
     options = parser.parse_args()
+    if options.overlay_xds_jar and not options.runtime_image:
+        parser.error("--overlay-xds-jar requires --runtime-image")
+    if not 180 <= options.upload_timeout <= 900:
+        parser.error("--upload-timeout must be between 180 and 900 seconds")
     if options.timeout < 1:
         parser.error("Timeouts must be positive")
     if options.retired_peer and options.case != "root":
         parser.error("--retired-peer requires --case root")
     kube = [options.kubectl, "--kubeconfig", options.kubeconfig, "--request-timeout=30s"]
-    jar = options.bundle / "dubbo-xds-native-test-app-3.3.7-SNAPSHOT.jar"
-    if not jar.is_file() or not (options.bundle / "lib").is_dir():
-        raise ValueError("Build the current native application bundle first")
+    jar = smoke.resolve_jar(options.bundle)
+    inputs = runtime_inputs(options.bundle, jar)
     baseline = {kind: policy.get_object(kube, kind, "echo") for kind in KINDS}
     retained_pods = {name: policy.get_object(kube, "pod", name)["metadata"]["uid"]
                      for name in ("echo-client", "echo-v1", "echo-v2")}
@@ -70,6 +157,9 @@ def main():
     cluster = "outbound|7070||" + host
     report = {"owner": run, "namespace": policy.NAMESPACE, "service": host, "case": options.case, "retired_peer": options.retired_peer, "all_streams": options.all_streams, "status": "running",
               "cleaned_up": False, "cases": [], "observations": [], "pod_uids": {},
+              "evidence_class": EVIDENCE_CLASS, "live_verified": False,
+              "runtime_image": options.runtime_image, "overlay_xds_jar": options.overlay_xds_jar,
+              "input_runtime": inputs, "input_runtime_sha256": inputs["sha256"], "pod_runtime_measurements": {},
               "scope": {"withdrawal": "EDS withdrawal with provider-started async unary/server stream",
                         "rbac": "Business-only RBAC DENY/update/recovery with provider-started async unary/server stream",
                         "provider-agent": "Actual provider pilot-agent container restart with dispatched unary/server stream and subsequent fresh inbound RBAC",
@@ -83,6 +173,7 @@ def main():
         {"apiVersion": "v1", "kind": "List", "items": [policy.configuration(x) for x in baseline.values()]}, indent=2) + "\n")
     resources = []
     root_material = None
+    channels = ExitStack()
 
     def save():
         options.output.write_text(json.dumps(report, indent=2) + "\n")
@@ -122,7 +213,7 @@ def main():
         current = policy.get_object(kube, kind, name)
         if current["metadata"].get("labels", {}).get(OWNER) != run or current["metadata"]["uid"] != uid:
             raise AssertionError("Refusing to delete an unowned in-flight resource")
-        smoke.run(kube, "-n", policy.NAMESPACE, "delete", kind, name, "--wait=false")
+        delete_with_uid(kube, kind, name, uid)
         policy.wait_for("owned resource deletion", lambda: smoke.run(kube, "-n", policy.NAMESPACE,
                         "get", kind, name, "--ignore-not-found=true", "-o", "name"), lambda v: not v.strip(), options.timeout)
 
@@ -130,9 +221,13 @@ def main():
         return any(text in stderr.lower() for text in ("connection reset by peer", "unexpected eof"))
 
     def read_json(pod, filename):
+        if _read_hold is not None and pod == provider and filename.startswith("/runtime/holds/"):
+            return _read_hold(pod, filename)
         return json.loads(smoke.run(kube, "-n", policy.NAMESPACE, "exec", pod, "-c", "app", "--", "cat", filename))
 
     def rpc(method="echo", protocol="tri", count=1, message="native-inflight", key="native-test"):
+        if _native_rpc is not None:
+            return _native_rpc(kube, method, protocol, count, message, key, pod=consumer, service=host)
         name = uuid.uuid4().hex
         path = "/runtime/commands/" + name
         properties = "method=" + method + "\nprotocol=" + protocol + "\ncount=" + str(count) + "\nmessage=" + message + "\nkey=" + key + "\nservice=" + host + "\ntimeout=3000\n"
@@ -354,14 +449,17 @@ def main():
                                       {"route": [{"destination": {"host": host, "port": {"number": 7070}}}]}]}})
         with tempfile.TemporaryDirectory(prefix="native-inflight-") as temporary:
             archive = pathlib.Path(temporary) / "bundle.tgz"
-            with tarfile.open(archive, "w:gz") as output:
-                output.add(jar, arcname=jar.name)
-                output.add(options.bundle / "lib", arcname="lib")
+            if options.overlay_xds_jar:
+                smoke.runtime_bundle.xds_overlay(options.bundle, inputs, archive)
+            elif not options.runtime_image:
+                with tarfile.open(archive, "w:gz") as output:
+                    output.add(jar, arcname=jar.name)
+                    output.add(options.bundle / "lib", arcname="lib")
             for name, role, argument in ((provider, "rotation-provider" if options.case == "root" else "provider", "inflight"), (consumer, "consumer", host)):
                 meta = metadata(name, {"app": service if name == provider else service + "-client"})
                 meta["annotations"] = {"inject.istio.io/templates": "grpc-agent", "proxy.istio.io/config": json.dumps({
                     "holdApplicationUntilProxyStarts": True})}
-                container = {"name": "app", "image": app["image"], "resources": copy.deepcopy(app["resources"]),
+                container = {"name": "app", "image": options.runtime_image or app["image"], "resources": copy.deepcopy(app["resources"]),
                              "env": [{"name": "JAVA_TOOL_OPTIONS", "value": "-XX:ActiveProcessorCount=2"}]
                                     + ([{"name": "NATIVE_XDS_STREAMS", "value": "true"}] if options.all_streams else []),
                              "command": ["sh", "-c", "while [ ! -f /runtime/bundle-ready ]; do sleep 1; done; "
@@ -376,14 +474,25 @@ def main():
                     "serviceAccountName": "native-xds", "restartPolicy": ("Always" if name == provider and options.case == "provider-agent" else "Never"), "containers": [container],
                     "volumes": [{"name": "runtime", "emptyDir": {}}]}})
             for name in (provider, consumer):
-                print("Uploading the native in-flight bundle to " + name, flush=True)
+                print("Preparing the native in-flight bundle in " + name, flush=True)
                 smoke.run(kube, "-n", policy.NAMESPACE, "wait", "--for=jsonpath={.status.phase}=Running", "pod/" + name,
                           "--timeout=" + str(options.timeout) + "s", timeout=options.timeout + 20)
                 pod = policy.get_object(kube, "pod", name)
                 report["pod_uids"][name] = pod["metadata"]["uid"]
-                smoke.run(kube, "-n", policy.NAMESPACE, "cp", str(archive), name + ":/runtime/bundle.tgz", "-c", "app", timeout=180)
-                smoke.run(kube, "-n", policy.NAMESPACE, "exec", name, "-c", "app", "--", "sh", "-c",
-                          "tar xzf /runtime/bundle.tgz -C /runtime && rm /runtime/bundle.tgz")
+                if options.runtime_image:
+                    image_id = smoke.runtime_bundle.check_image(pod, options.runtime_image)
+                    report.setdefault("runtime_image_ids", {})[name] = image_id
+                    smoke.run(kube, "-n", policy.NAMESPACE, "exec", name, "-c", "app", "--", "sh", "-c",
+                              smoke.runtime_bundle.IMAGE_COPY)
+                if not options.runtime_image or options.overlay_xds_jar:
+                    smoke.run(kube, "-n", policy.NAMESPACE, "cp", str(archive), name + ":/runtime/bundle.tgz", "-c", "app", timeout=options.upload_timeout)
+                    smoke.run(kube, "-n", policy.NAMESPACE, "exec", name, "-c", "app", "--", "sh", "-c",
+                              "tar xzf /runtime/bundle.tgz -C /runtime && rm /runtime/bundle.tgz")
+                measurement = measure_runtime(kube, name, inputs)
+                if measurement["measured_runtime_sha256"] != inputs["sha256"]:
+                    raise AssertionError("In-flight measured runtime identity differs from input")
+                report["pod_runtime_measurements"][name] = {**measurement, "uid": report["pod_uids"][name]}
+                save()
                 if options.case == "root":
                     root_material.publish(kube, policy.NAMESPACE, name, "provider" if name == provider else "consumer", "initial")
                 smoke.run(kube, "-n", policy.NAMESPACE, "exec", name, "-c", "app", "--", "touch", "/runtime/bundle-ready")
@@ -394,6 +503,9 @@ def main():
                 value.get("targets", {}).get(protocol + "://" + host + ":" + port, {}).get("available_instances") == count
                 for protocol, port in (("tri", "7070"), ("dubbo", "7071"))))
 
+        if _fixture_channel is not None:
+            for pod in (provider, consumer):
+                channels.enter_context(_fixture_channel(pod))
         first = policy.wait_for("isolated discovery", lambda: rpc("inspect"), lambda v: shape(v, 1), options.timeout)
         record("isolated-baseline", first)
         business(count=2)
@@ -634,6 +746,10 @@ def main():
     finally:
         print("Removing only owned in-flight resources and checking the retained echo policies", flush=True)
         errors = []
+        try:
+            channels.close()
+        except Exception as caught:
+            errors.append(type(caught).__name__)
         for kind, name, uid in reversed(resources):
             try:
                 value = smoke.run(kube, "-n", policy.NAMESPACE, "get", kind, name, "--ignore-not-found=true", "-o", "json")
@@ -642,7 +758,7 @@ def main():
                     continue
                 if current["metadata"].get("labels", {}).get(OWNER) != run or (uid is not None and current["metadata"]["uid"] != uid):
                     raise AssertionError("Refusing to delete an unowned in-flight resource")
-                smoke.run(kube, "-n", policy.NAMESPACE, "delete", kind, name, "--ignore-not-found=true", "--wait=false")
+                delete_with_uid(kube, kind, name, current["metadata"]["uid"])
             except Exception as caught:
                 errors.append(type(caught).__name__)
         try:
@@ -674,6 +790,7 @@ def main():
             report["cleaned_up"] = True
             if failure is None:
                 report["status"] = "passed"
+                report["live_verified"] = EVIDENCE_CLASS == "live" and len(report["pod_runtime_measurements"]) == 2
         save()
     if failure is not None:
         raise failure

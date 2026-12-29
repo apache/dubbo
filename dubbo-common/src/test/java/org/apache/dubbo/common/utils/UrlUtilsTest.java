@@ -52,6 +52,19 @@ class UrlUtilsTest {
     }
 
     @Test
+    void testParseUrlIpV6BracketedWithoutPort() {
+        URL url = UrlUtils.parseURL("dubbo://[::1]/com.foo.Bar", null);
+        assertEquals("[::1]", url.getHost());
+        // parseURL fills its default port when the address carries none
+        assertEquals(9090, url.getPort());
+        assertEquals("com.foo.Bar", url.getPath());
+
+        URL legacy = UrlUtils.valueOf("dubbo://[::1]/com.foo.Bar");
+        assertEquals("[::1]", legacy.getHost());
+        assertEquals(0, legacy.getPort());
+    }
+
+    @Test
     void testParseUrl() {
         String address = "remote://root:alibaba@127.0.0.1:9090/dubbo.test.api";
         URL url = UrlUtils.parseURL(address, null);

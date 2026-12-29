@@ -16,7 +16,6 @@
  */
 package org.apache.dubbo.xds.traffic;
 
-import org.apache.dubbo.common.utils.NamedThreadFactory;
 import org.apache.dubbo.rpc.AppResponse;
 import org.apache.dubbo.rpc.AsyncRpcResult;
 import org.apache.dubbo.rpc.FutureContext;
@@ -32,57 +31,68 @@ import org.apache.dubbo.rpc.protocol.tri.UnaryRetryState;
 
 import java.util.HashMap;
 import java.util.Set;
-import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
-import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledFuture;
-import java.util.concurrent.ScheduledThreadPoolExecutor;
-import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Function;
 
 /** Bounded attempt execution, a single total deadline and cancellation, owned by the native Cluster. */
 final class XdsRetryExecutor implements AutoCloseable {
-    private final ScheduledThreadPoolExecutor timer =
-            new ScheduledThreadPoolExecutor(1, new NamedThreadFactory("dubbo-xds-retry-timer", true));
-    private final ThreadPoolExecutor workers = new ThreadPoolExecutor(
-            2,
-            4,
-            30,
-            TimeUnit.SECONDS,
-            new ArrayBlockingQueue<>(1024),
-            new NamedThreadFactory("dubbo-xds-retry", true));
+    private final XdsExecutionPool.Lease resources;
+    private final boolean ownsLease;
     private final Set<Call> calls = ConcurrentHashMap.newKeySet();
     private volatile boolean closed;
 
     XdsRetryExecutor() {
-        timer.setRemoveOnCancelPolicy(true);
+        this(XdsExecutionPool.acquire(), true);
     }
 
-    Call newCall(Invocation invocation, XdsRetryPolicy policy, Function<RpcInvocation, Result> attempt) {
-        Call call = new Call(invocation, policy, attempt);
-        calls.add(call);
-        if (closed) {
-            call.cancel(false);
+    XdsRetryExecutor(XdsExecutionPool.Lease resources) {
+        this(resources, false);
+    }
+
+    private XdsRetryExecutor(XdsExecutionPool.Lease resources, boolean ownsLease) {
+        this.resources = resources;
+        this.ownsLease = ownsLease;
+    }
+
+    XdsExecutionPool.Snapshot snapshot() {
+        return resources.snapshot();
+    }
+
+    synchronized Call newCall(Invocation invocation, XdsRetryPolicy policy, Function<RpcInvocation, Result> attempt) {
+        if (closed)
+            throw TriRpcStatus.CANCELLED
+                    .withDescription("xDS retry executor closed")
+                    .asException();
+        XdsExecutionPool.Permit permit = resources.admit();
+        try {
+            Call call = new Call(invocation, policy, attempt, permit);
+            calls.add(call);
+            return call;
+        } catch (RuntimeException | Error error) {
+            permit.close();
+            throw error;
         }
-        return call;
     }
 
     @Override
     public void close() {
-        closed = true;
+        synchronized (this) {
+            closed = true;
+        }
         calls.forEach(call -> call.cancel(false));
-        timer.shutdownNow();
-        workers.shutdownNow();
+        if (ownsLease) resources.close();
     }
 
     final class Call extends CompletableFuture<AppResponse> {
         private final AtomicBoolean finished = new AtomicBoolean();
+        private final XdsExecutionPool.Permit permit;
         private final Invocation invocation;
         private final XdsRetryPolicy policy;
         private final Function<RpcInvocation, Result> invoke;
@@ -95,7 +105,12 @@ final class XdsRetryExecutor implements AutoCloseable {
         private int attempts;
         private long nextBackoff;
 
-        Call(Invocation invocation, XdsRetryPolicy policy, Function<RpcInvocation, Result> invoke) {
+        Call(
+                Invocation invocation,
+                XdsRetryPolicy policy,
+                Function<RpcInvocation, Result> invoke,
+                XdsExecutionPool.Permit permit) {
+            this.permit = permit;
             this.invocation = invocation;
             this.policy = policy;
             this.invoke = invoke;
@@ -108,12 +123,12 @@ final class XdsRetryExecutor implements AutoCloseable {
                 return;
             }
             try {
-                expiry = timer.schedule(
+                expiry = permit.schedule(
                         this::expired, Math.max(0, deadline.timeRemaining(TimeUnit.NANOSECONDS)), TimeUnit.NANOSECONDS);
                 dispatch();
-            } catch (RejectedExecutionException error) {
+            } catch (RuntimeException error) {
                 finish(
-                        new AppResponse(TriRpcStatus.UNAVAILABLE
+                        new AppResponse(TriRpcStatus.fromCode(TriRpcStatus.Code.RESOURCE_EXHAUSTED)
                                 .withDescription("xDS retry executor is closed or saturated")
                                 .withCause(error)
                                 .asException()),
@@ -127,15 +142,26 @@ final class XdsRetryExecutor implements AutoCloseable {
                 return;
             }
             try {
-                queued = workers.submit(this::attempt);
-            } catch (RejectedExecutionException error) {
-                finish(
+                queued = permit.execute(this::attempt);
+            } catch (RuntimeException error) {
+                enqueue(() -> finish(
                         new AppResponse(TriRpcStatus.fromCode(TriRpcStatus.Code.RESOURCE_EXHAUSTED)
                                 .withDescription("xDS retry executor is saturated")
                                 .withCause(error)
                                 .asException()),
                         null,
-                        true);
+                        true));
+            }
+        }
+
+        private synchronized void enqueue(Runnable action) {
+            if (finished.get()) return;
+            try {
+                queued = permit.execute(action);
+            } catch (RuntimeException error) {
+                permit.cancelPending();
+                // Cancellation removed the real queue entries, leaving reserved terminal capacity.
+                queued = permit.execute(() -> finish(new AppResponse(error), null, true));
             }
         }
 
@@ -184,7 +210,7 @@ final class XdsRetryExecutor implements AutoCloseable {
                     }
                     active = source;
                 }
-                source.whenComplete((response, error) -> received(state, response, error));
+                source.whenComplete((response, error) -> enqueue(() -> received(state, response, error)));
             } catch (Throwable error) {
                 received(state, null, error);
             } finally {
@@ -234,9 +260,15 @@ final class XdsRetryExecutor implements AutoCloseable {
                 nextBackoff = policy.nextBackoff(nextBackoff);
             }
             try {
-                backoff = timer.schedule(this::dispatch, delay, TimeUnit.NANOSECONDS);
-            } catch (RejectedExecutionException rejected) {
-                finish(response, error == null ? null : unwrap(error), false);
+                backoff = permit.schedule(this::dispatch, delay, TimeUnit.NANOSECONDS);
+            } catch (RuntimeException rejected) {
+                finish(
+                        new AppResponse(TriRpcStatus.fromCode(TriRpcStatus.Code.RESOURCE_EXHAUSTED)
+                                .withDescription("xDS retry timer budget exhausted")
+                                .withCause(rejected)
+                                .asException()),
+                        null,
+                        true);
             }
         }
 
@@ -249,19 +281,28 @@ final class XdsRetryExecutor implements AutoCloseable {
                     true);
         }
 
-        private synchronized void finish(AppResponse response, Throwable error, boolean cancelActive) {
-            if (!finished.compareAndSet(false, true)) {
-                return;
+        private void finish(AppResponse response, Throwable error, boolean cancelActive) {
+            CompletableFuture<AppResponse> source;
+            synchronized (this) {
+                if (!finished.compareAndSet(false, true)) return;
+                source = cancelActive ? active : null;
+                active = null;
+                cleanup();
             }
-            cleanup(cancelActive);
-            if (error == null) {
-                complete(response);
-            } else {
-                completeExceptionally(error);
-            }
+            permit.execute(() -> {
+                try {
+                    // Cancelling a source may execute arbitrary completion handlers.
+                    if (source != null) source.cancel(false);
+                    if (error == null) complete(response);
+                    else completeExceptionally(error);
+                } finally {
+                    permit.close();
+                }
+            });
         }
 
-        private void cleanup(boolean cancelActive) {
+        private void cleanup() {
+            permit.cancelPending();
             if (expiry != null) {
                 expiry.cancel(false);
             }
@@ -271,20 +312,25 @@ final class XdsRetryExecutor implements AutoCloseable {
             if (queued != null) {
                 queued.cancel(false);
             }
-            if (cancelActive && active != null) {
-                active.cancel(false);
-            }
             request.close();
             calls.remove(this);
         }
 
         @Override
-        public synchronized boolean cancel(boolean mayInterruptIfRunning) {
-            if (!finished.compareAndSet(false, true)) {
-                return false;
+        public boolean cancel(boolean mayInterruptIfRunning) {
+            CompletableFuture<AppResponse> source;
+            synchronized (this) {
+                if (!finished.compareAndSet(false, true)) return false;
+                source = active;
+                active = null;
+                cleanup();
             }
-            cleanup(true);
-            return super.cancel(mayInterruptIfRunning);
+            try {
+                if (source != null) source.cancel(false);
+                return super.cancel(mayInterruptIfRunning);
+            } finally {
+                permit.close();
+            }
         }
     }
 

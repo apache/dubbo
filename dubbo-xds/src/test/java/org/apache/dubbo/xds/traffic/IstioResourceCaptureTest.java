@@ -16,16 +16,25 @@
  */
 package org.apache.dubbo.xds.traffic;
 
+import org.apache.dubbo.xds.bootstrap.Bootstrapper.BootstrapInfo;
+import org.apache.dubbo.xds.client.XdsClient;
+import org.apache.dubbo.xds.client.XdsClient.ResourceWatcher;
+import org.apache.dubbo.xds.client.XdsResourceGraph;
+import org.apache.dubbo.xds.client.XdsResourceType;
+import org.apache.dubbo.xds.registry.DiscoveryTarget;
 import org.apache.dubbo.xds.traffic.XdsRouteTable.Match;
 
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.function.Consumer;
 
 import com.google.protobuf.Message;
 import com.google.protobuf.TextFormat;
+import com.google.protobuf.UInt32Value;
 import io.grpc.xds.shaded.io.envoyproxy.envoy.config.cluster.v3.Cluster;
 import io.grpc.xds.shaded.io.envoyproxy.envoy.config.endpoint.v3.ClusterLoadAssignment;
 import io.grpc.xds.shaded.io.envoyproxy.envoy.config.listener.v3.Listener;
@@ -34,10 +43,13 @@ import io.grpc.xds.shaded.io.envoyproxy.envoy.config.route.v3.RouteConfiguration
 import io.grpc.xds.shaded.io.envoyproxy.envoy.config.route.v3.VirtualHost;
 import io.grpc.xds.shaded.io.envoyproxy.envoy.extensions.filters.http.fault.v3.HTTPFault;
 import io.grpc.xds.shaded.io.envoyproxy.envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager;
+import io.grpc.xds.shaded.io.envoyproxy.envoy.extensions.load_balancing_policies.ring_hash.v3.RingHash;
+import io.grpc.xds.shaded.io.envoyproxy.envoy.extensions.load_balancing_policies.round_robin.v3.RoundRobin;
 import io.grpc.xds.shaded.io.envoyproxy.envoy.extensions.transport_sockets.tls.v3.UpstreamTlsContext;
 import org.junit.jupiter.api.Test;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.Mockito.*;
 
 class IstioResourceCaptureTest {
     private static final String TARGET = "echo-policy.dubbo-xds-test.svc.cluster.local";
@@ -187,6 +199,117 @@ class IstioResourceCaptureTest {
         assertEquals(captured.getName(), selected.selectCluster());
         assertEquals(3, selected.getRetryPolicy().getMaxAttempts());
         assertEquals(0, selected.getTimeoutNanos(1_000));
+    }
+
+    @Test
+    void graphValidatesTypedRingOnBothCdsAndEdsUpdatesAndRetainsTheOriginalCluster() throws Exception {
+        Cluster captured = read("hash-ring", "cds", Cluster.newBuilder()).build();
+        Cluster typedRing = XdsLbPolicyTest.typed(
+                captured.toBuilder().setLbPolicy(Cluster.LbPolicy.ROUND_ROBIN).build(), RingHash.getDefaultInstance());
+        ClusterLoadAssignment endpoints =
+                read("hash-ring", "eds", ClusterLoadAssignment.newBuilder()).build();
+        ClusterLoadAssignment duplicate =
+                endpoints.toBuilder().addEndpoints(endpoints.getEndpoints(0)).build();
+        try (GraphCapture graph = new GraphCapture()) {
+            graph.publish(XdsResourceType.CDS, typedRing);
+            assertEquals("EDS", graph.graph.getWaitingFor());
+            assertTrue(graph.graph.getSnapshot().getClusters().isEmpty());
+            graph.publish(XdsResourceType.EDS, endpoints);
+            assertSame(typedRing, graph.graph.getSnapshot().getClusters().get(typedRing.getName()));
+            assertThrows(IllegalArgumentException.class, () -> graph.publish(XdsResourceType.EDS, duplicate));
+            assertSame(endpoints, graph.graph.getSnapshot().getEndpoints().get(endpoints.getClusterName()));
+        }
+        try (GraphCapture graph = new GraphCapture()) {
+            Cluster typedRr = XdsLbPolicyTest.typed(captured, RoundRobin.getDefaultInstance());
+            graph.publish(XdsResourceType.CDS, typedRr);
+            graph.publish(XdsResourceType.EDS, duplicate);
+            assertThrows(IllegalArgumentException.class, () -> graph.publish(XdsResourceType.CDS, typedRing));
+            assertSame(typedRr, graph.graph.getSnapshot().getClusters().get(typedRr.getName()));
+        }
+    }
+
+    @Test
+    void graphUsesPerLocalityValidationForWrappedRingRatherThanTheLegacyEnum() throws Exception {
+        Cluster captured = read("hash-ring", "cds", Cluster.newBuilder()).build();
+        Cluster wrapped = XdsLbPolicyTest.typed(captured, XdsLbPolicyTest.wrap(RingHash.getDefaultInstance()));
+        ClusterLoadAssignment endpoints =
+                read("hash-ring", "eds", ClusterLoadAssignment.newBuilder()).build();
+        ClusterLoadAssignment perLocality = endpoints.toBuilder()
+                .addEndpoints(endpoints.getEndpoints(0).toBuilder()
+                        .setLoadBalancingWeight(UInt32Value.of(1))
+                        .setLocality(endpoints.getEndpoints(0).getLocality().toBuilder()
+                                .setZone("another-zone")))
+                .build();
+        try (GraphCapture graph = new GraphCapture()) {
+            graph.publish(XdsResourceType.CDS, wrapped);
+            graph.publish(XdsResourceType.EDS, perLocality);
+            assertThrows(IllegalArgumentException.class, () -> graph.publish(XdsResourceType.CDS, captured));
+            assertSame(wrapped, graph.graph.getSnapshot().getClusters().get(wrapped.getName()));
+            assertThrows(
+                    IllegalArgumentException.class,
+                    () -> graph.publish(
+                            XdsResourceType.EDS,
+                            perLocality.toBuilder()
+                                    .addEndpoints(perLocality.getEndpoints(0))
+                                    .build()));
+        }
+    }
+
+    /** Runs graph subscription validators before delivering the same raw message, as ADS does. */
+    private static final class GraphCapture implements AutoCloseable {
+        private final Map<XdsResourceType<?>, ResourceWatcher<Message>> watchers = new HashMap<>();
+        private final Map<XdsResourceType<?>, Consumer<Message>> validators = new HashMap<>();
+        private final Map<XdsResourceType<?>, Map<String, Message>> accepted = new HashMap<>();
+        private final XdsResourceGraph graph;
+
+        GraphCapture() throws Exception {
+            XdsClient client = mock(XdsClient.class, call -> {
+                if ("acceptedResources".equals(call.getMethod().getName())) {
+                    return accepted.getOrDefault(call.getArgument(0), Collections.emptyMap());
+                }
+                return RETURNS_DEFAULTS.answer(call);
+            });
+            when(client.getLoadStats()).thenReturn(new XdsLoadStats());
+            doAnswer(call -> {
+                        XdsResourceType<?> type = call.getArgument(0);
+                        watchers.put(type, call.getArgument(2));
+                        validators.put(type, call.getArgument(3));
+                        return (AutoCloseable) () -> {
+                            watchers.remove(type);
+                            validators.remove(type);
+                        };
+                    })
+                    .when(client)
+                    .watch(any(), anyString(), any(), any());
+            BootstrapInfo bootstrap = mock(BootstrapInfo.class);
+            when(bootstrap.clientListenerName(anyString())).thenReturn("listener");
+            graph = new XdsResourceGraph(
+                    client,
+                    bootstrap,
+                    new DiscoveryTarget("echo-ring.dubbo-xds-test.svc.cluster.local", 7070, "tri"),
+                    ignored -> {},
+                    error -> fail("Unexpected graph error", error));
+            publish(
+                    XdsResourceType.LDS,
+                    read("hash-ring", "lds", Listener.newBuilder()).build());
+            publish(
+                    XdsResourceType.RDS,
+                    read("hash-ring", "rds", RouteConfiguration.newBuilder()).build());
+        }
+
+        <T extends Message> void publish(XdsResourceType<T> type, T message) {
+            validators.get(type).accept(message);
+            // Model protocol commit before callbacks; real delayed-callback ADS regressions live in XdsClientTest.
+            accepted.put(type, Collections.singletonMap(type.name(message), message));
+            watchers.get(type).onChanged(message);
+        }
+
+        @Override
+        public void close() {
+            graph.close();
+            assertTrue(watchers.isEmpty());
+            assertTrue(validators.isEmpty());
+        }
     }
 
     private static <T extends Message.Builder> T read(String name, T builder) throws Exception {

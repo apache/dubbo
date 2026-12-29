@@ -24,6 +24,7 @@ import java.security.cert.X509Certificate;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
@@ -38,7 +39,10 @@ final class IdentityCertificateChain {
             Collection<? extends Certificate> certificates =
                     factory.generateCertificates(new ByteArrayInputStream(pem));
             if (certificates.isEmpty()) throw new IllegalArgumentException("Empty xDS identity certificate chain");
-            Set<Certificate> authorities = new HashSet<>(factory.generateCertificates(new ByteArrayInputStream(roots)));
+            // An identity-only provider need not own the policy's trust files.
+            Set<Certificate> authorities = roots == null
+                    ? Collections.emptySet()
+                    : new HashSet<>(factory.generateCertificates(new ByteArrayInputStream(roots)));
             Set<Certificate> seen = new HashSet<>();
             List<X509Certificate> chain = new ArrayList<>();
             for (Certificate value : certificates) {
@@ -46,6 +50,7 @@ final class IdentityCertificateChain {
                 // Equality compares complete DER certificates, not subjects or public keys.
                 if (!seen.add(candidate)) continue;
                 if (chain.isEmpty()) {
+                    candidate.checkValidity();
                     chain.add(candidate);
                     continue;
                 }
@@ -54,11 +59,20 @@ final class IdentityCertificateChain {
                         && previous.getIssuerX500Principal().equals(candidate.getSubjectX500Principal())) {
                     try {
                         previous.verify(candidate.getPublicKey());
-                        chain.add(candidate);
-                        continue;
                     } catch (Exception invalidIssuer) {
                         if (!bundleRoot(candidate, authorities)) throw invalidIssuer;
+                        continue;
                     }
+                    boolean[] usage = candidate.getKeyUsage();
+                    if (candidate.getBasicConstraints() < 0 || (usage != null && (usage.length <= 5 || !usage[5]))) {
+                        throw new IllegalArgumentException("Non-CA issuer in xDS identity chain");
+                    }
+                    if (candidate.getBasicConstraints() < chain.size() - 1) {
+                        throw new IllegalArgumentException("Issuer path length exceeded in xDS identity chain");
+                    }
+                    candidate.checkValidity();
+                    chain.add(candidate);
+                    continue;
                 }
                 // Istiod appends the complete root bundle after its certificate chain. These
                 // roots are not extra identity issuers. A retired self-signed CA may still be in
@@ -81,7 +95,7 @@ final class IdentityCertificateChain {
     }
 
     private static boolean bundleRoot(X509Certificate certificate, Set<Certificate> authorities) {
-        return authorities.contains(certificate) || (certificate.getBasicConstraints() >= 0 && selfSigned(certificate));
+        return certificate.getBasicConstraints() >= 0 && (authorities.contains(certificate) || selfSigned(certificate));
     }
 
     private static boolean selfSigned(X509Certificate certificate) {

@@ -51,7 +51,8 @@ public class DefaultHttp11ServerTransportListener
     public DefaultHttp11ServerTransportListener(HttpChannel httpChannel, URL url, FrameworkModel frameworkModel) {
         super(frameworkModel, url, httpChannel);
         this.httpChannel = httpChannel;
-        responseObserver = prepareResponseObserver(new Http1UnaryServerChannelObserver(httpChannel));
+        responseObserver =
+                prepareResponseObserver(new Http1UnaryServerChannelObserver(httpChannel, this::disposeRequest));
     }
 
     private Http1ServerChannelObserver prepareResponseObserver(Http1ServerChannelObserver responseObserver) {
@@ -80,7 +81,8 @@ public class DefaultHttp11ServerTransportListener
             case UNARY:
                 return new AutoCompleteUnaryServerCallListener(invocation, invoker, responseObserver);
             case SERVER_STREAM:
-                responseObserver = prepareResponseObserver(new Http1SseServerChannelObserver(httpChannel));
+                responseObserver =
+                        prepareResponseObserver(new Http1SseServerChannelObserver(httpChannel, this::disposeRequest));
                 responseObserver.addHeadersCustomizer((hs, t) ->
                         hs.set(HttpHeaderNames.CONTENT_TYPE.getKey(), MediaType.TEXT_EVENT_STREAM.getName()));
                 return new AutoCompleteServerStreamServerCallListener(invocation, invoker, responseObserver);

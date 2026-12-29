@@ -148,7 +148,7 @@ spec:
     command:
     - sh
     - -c
-    - while [ ! -f /runtime/bundle-ready ]; do sleep 1; done; exec java -jar /runtime/dubbo-xds-native-test-app-3.3.7-SNAPSHOT.jar
+    - while [ ! -f /runtime/bundle-ready ]; do sleep 1; done; exec java -jar /runtime/dubbo-xds-native-test-app-*.jar
       provider v1 /runtime
     env:
     - name: JAVA_TOOL_OPTIONS
@@ -195,7 +195,7 @@ spec:
     command:
     - sh
     - -c
-    - while [ ! -f /runtime/bundle-ready ]; do sleep 1; done; exec java -jar /runtime/dubbo-xds-native-test-app-3.3.7-SNAPSHOT.jar
+    - while [ ! -f /runtime/bundle-ready ]; do sleep 1; done; exec java -jar /runtime/dubbo-xds-native-test-app-*.jar
       provider v2 /runtime
     env:
     - name: JAVA_TOOL_OPTIONS
@@ -242,7 +242,7 @@ spec:
     command:
     - sh
     - -c
-    - while [ ! -f /runtime/bundle-ready ]; do sleep 1; done; exec java -jar /runtime/dubbo-xds-native-test-app-3.3.7-SNAPSHOT.jar
+    - while [ ! -f /runtime/bundle-ready ]; do sleep 1; done; exec java -jar /runtime/dubbo-xds-native-test-app-*.jar
       consumer echo.dubbo-xds-native.svc.cluster.local /runtime
     env:
     - name: JAVA_TOOL_OPTIONS

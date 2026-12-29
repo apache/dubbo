@@ -30,7 +30,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
-/** Instances arrive with individually fetched metadata; no revision lookup or port inference is performed. */
+/** Instances already carry endpoint-verified metadata. No further lookup or port inference is needed. */
 public final class XdsServiceInstancesChangedListener extends ServiceInstancesChangedListener {
     public XdsServiceInstancesChangedListener(Set<String> serviceNames, ServiceDiscovery discovery) {
         super(serviceNames, discovery);

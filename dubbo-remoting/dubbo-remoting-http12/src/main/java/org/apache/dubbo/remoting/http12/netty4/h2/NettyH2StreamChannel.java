@@ -31,10 +31,14 @@ import org.apache.dubbo.remoting.http12.netty4.NettyHttpChannelFutureListener;
 import javax.net.ssl.SSLSession;
 
 import java.net.SocketAddress;
+import java.nio.channels.ClosedChannelException;
+import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.RejectedExecutionException;
 
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.ByteBufOutputStream;
+import io.netty.channel.EventLoop;
 import io.netty.handler.codec.http2.DefaultHttp2ResetFrame;
 import io.netty.handler.codec.http2.Http2Connection;
 import io.netty.handler.codec.http2.Http2Stream;
@@ -113,6 +117,42 @@ public class NettyH2StreamChannel implements H2StreamChannel {
         NettyHttpChannelFutureListener nettyHttpChannelFutureListener = new NettyHttpChannelFutureListener();
         http2StreamChannel.write(resetFrame).addListener(nettyHttpChannelFutureListener);
         return nettyHttpChannelFutureListener;
+    }
+
+    @Override
+    public CompletableFuture<Void> execute(Runnable task) {
+        Objects.requireNonNull(task, "task");
+        CompletableFuture<Void> result = new CompletableFuture<>();
+        if (!http2StreamChannel.isActive()) {
+            result.completeExceptionally(new ClosedChannelException());
+            return result;
+        }
+        EventLoop eventLoop = http2StreamChannel.eventLoop();
+        if (eventLoop.isShuttingDown()) {
+            result.completeExceptionally(new RejectedExecutionException("Stream event loop is shutting down"));
+            return result;
+        }
+        try {
+            eventLoop.execute(() -> {
+                if (!http2StreamChannel.isActive()) {
+                    result.completeExceptionally(new ClosedChannelException());
+                    return;
+                }
+                if (eventLoop.isShuttingDown()) {
+                    result.completeExceptionally(new RejectedExecutionException("Stream event loop is shutting down"));
+                    return;
+                }
+                try {
+                    task.run();
+                    result.complete(null);
+                } catch (Throwable failure) {
+                    result.completeExceptionally(failure);
+                }
+            });
+        } catch (RejectedExecutionException rejected) {
+            result.completeExceptionally(rejected);
+        }
+        return result;
     }
 
     @Override

@@ -37,6 +37,7 @@ import org.apache.dubbo.rpc.RpcException;
 import org.apache.dubbo.rpc.cluster.Cluster;
 import org.apache.dubbo.rpc.cluster.Configurator;
 import org.apache.dubbo.rpc.cluster.Constants;
+import org.apache.dubbo.rpc.cluster.PreRoutingRouter.RoutingConflictException;
 import org.apache.dubbo.rpc.cluster.RouterChain;
 import org.apache.dubbo.rpc.cluster.RouterFactory;
 import org.apache.dubbo.rpc.cluster.SingleRouterChain;
@@ -213,6 +214,9 @@ public abstract class DynamicDirectory<T> extends AbstractDirectory<T> implement
             // Get invokers from cache, only runtime routers will be executed.
             List<Invoker<T>> result = singleRouterChain.route(getConsumerUrl(), invokers, invocation);
             return result == null ? BitList.emptyList() : result;
+        } catch (RoutingConflictException conflict) {
+            // Governance rejection is terminal, not a temporarily empty endpoint set.
+            throw conflict;
         } catch (Throwable t) {
             // 2-1 - Failed to execute routing.
             logger.error(

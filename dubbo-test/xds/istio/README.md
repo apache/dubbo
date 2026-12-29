@@ -19,22 +19,75 @@ under the License.
 
 # Istio proxyless xDS test environment
 
-This environment validates Istio's control plane using its gRPC-Go echo application
-and Dubbo's native ADS probes. Separate native Dubbo applications have passed
-light checks for discovery, traffic policies, security, recovery and four in-flight
-RPC forms across actual Istiod CA transitions; concentrated native acceptance remains pending.
-Work is in the main Dubbo checkout, on branch `3.3`.
+## Isolated Istiod load reporting
 
-See the [implementation plan](../IMPLEMENTATION-PLAN.md) for the current native
-Dubbo milestones and acceptance criteria.
+The optional LRS fixture runs a real Istiod and the native provider and consumer in one disposable Linux test Pod.
+Each workload has its own pilot-agent, bootstrap and Unix socket. The workload reaches the agent
+over its Unix socket. The agent authenticates to Istiod with a temporary
+workload certificate. Istiod watches a file-backed ServiceEntry, so the Pod
+can run with service-account token mounting disabled.
+
+Build the experimental binaries from Istio tag `1.31.1` in a disposable build
+directory. Apply the patches from this directory in the following order. The
+file-registry change supplies an empty namespace collection when Istiod runs
+without a Kubernetes registry.
+
+```sh
+for change in outlier security lrs-cds lrs-proxy lrs-server; do
+  git apply "$fixture/grpcgen-1.31.1-$change.patch" || exit 1
+done
+git apply "$fixture/istio-1.31.1-file-registry.patch"
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o "$out/pilot-discovery" ./pilot/cmd/pilot-discovery
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o "$out/pilot-agent" ./pilot/cmd/pilot-agent
+```
+
+Here `fixture` is the absolute path to this directory and `out` is the output
+directory. In the Pod, place `lrs-control-plane.sh` at `/tmp/lrs-test.sh`, both
+binaries under `/tmp`, the matching native test application at
+`/tmp/dubbo-lrs/application.jar`, and its Maven runtime JARs in
+`/tmp/dubbo-lrs/lib/`. The Pod needs Bash, OpenSSL, curl and Java 21. Run the
+following in the Pod. Each run uses fresh certificates and result files.
+
+```sh
+bash /tmp/lrs-test.sh setup
+bash /tmp/lrs-test.sh verify
+```
+
+Copy only `/tmp/dubbo-lrs/results/` out of the Pod. Run
+`python3 verify-lrs.py <copied-results-directory>` on the host. The check
+compares accepted CDS and RDS, provider retry headers, Dubbo attempt counters
+and Istiod metrics across the disabled, enabled and rollback phases. It holds
+two real calls across a reporting interval, overflows the accepted CDS limit,
+then verifies completion and gauge release. Periodic Dubbo metadata refresh
+uses the same cluster capacity. The fixture schedules it outside the measured
+window and checks its counters. For an independent negative control, run
+`StockLrsCds <outbound-cluster-name>` with the Dubbo test runtime on a stock
+Istio grpc-agent Pod. It waits for accepted EDS-type CDS and checks that the
+workload opens no LRS reporter. Keep the experiment in its own Pod.
+The `DUBBO_GRPC_LRS` gate is off by default.
+
+To exercise sustained ADS backpressure locally, select
+`XdsClientTest#sustainedAdsBurstSurvivesSlowAdmissionAndRepeatedReconnects`
+with `-Ddubbo.xds.soakSeconds=1800`. The test records one-minute heap and flow
+samples and validates every ACK, named rejection and ordered endpoint delivery.
+
+
+This directory contains reproducible Istio control-plane probes and native Dubbo
+RPC fixtures. Use the [module guide](../../../dubbo-xds/README.md) for SDK
+configuration and the [operations guide](../../../dubbo-xds/OPERATIONS.md) for
+deployment and diagnosis. Test reports belong outside the source checkout.
+
+Unless stated otherwise, run commands from the repository root. The installation
+and resource-capture commands using bare filenames run from `dubbo-test/xds/istio`.
+Use an absolute `--output` path for reports; in the maintainer workspace, keep
+new run reports under `~/dubbo/docs/xds/evidence/<run-id>/`.
 
 ## Installation
 
-Validated on Kubernetes `v1.36.2-aliyun.1`, with virtual-kubelet workloads, using
-Istio `1.31.1`. Install the official release's local Helm charts; its public chart
-repository did not contain this version during setup. Prerequisites: kubectl,
-Helm, Python 3, grpcurl, and the official Istio release directory with its
-`manifests/charts` directory. The application image is pinned by digest.
+These fixtures target Kubernetes with virtual-kubelet workloads and Istio
+`1.31.1`. Prerequisites: kubectl, Helm, Python 3, grpcurl, and the official Istio
+release directory with its `manifests/charts` directory. The application image is
+pinned by digest. Run the following installation commands from this directory.
 
 ```bash
 bash install.sh /path/to/kubeconfig /path/to/istio-1.31.1
@@ -102,76 +155,12 @@ The observed bootstrap contains:
 Local `insecure` channel credentials do not select business-connection security.
 That is determined separately by the xDS cluster/listener TLS contexts. The supplied
 certificate provider backs those contexts. Verification checks key readability
-without reading or retaining key contents. `bootstrap-observed.json` contains
-only bootstrap configuration and public workload identifiers, not credentials.
+without reading or retaining key contents. The bootstrap verifier's output
+contains configuration and public workload identifiers, not credentials.
 
-## Dubbo implementation decisions
-
-1. Implement a complete bootstrap parser. Standard discovery order is
-   `GRPC_XDS_BOOTSTRAP` (file), then `GRPC_XDS_BOOTSTRAP_CONFIG` (inline JSON), as
-   in gRPC-Go. An explicit Dubbo override may take precedence. Do not prioritize
-   a hardcoded default path over explicitly supplied configuration. Treat invalid
-   explicit configuration as an error. Allow a bounded startup wait for an
-   agent-generated file/socket, followed by reconnect with backoff.
-2. Support a Linux Unix Domain Socket transport for ADS, in addition to TCP,
-   using a compatible Netty native transport. Ordinary TCP-only Netty connections
-   cannot consume this injected bootstrap. Select the first supported configured
-   channel credential; reject a server with no supported credential rather than
-   silently choosing plaintext.
-3. Share one ADS session per local agent/workload. Reuse it across consumers,
-   providers, references, registries, and ApplicationModels in the same process.
-   Put the runtime at the framework/workload scope, with subscriptions and
-   reference-counted lifecycle; reject incompatible identities for the same local
-   agent endpoint. Istio 1.31.1 closes an existing stream when another registers.
-   The combined echo client/server reproduced overlapping-stream EOF failures;
-   separate client/provider pods resolved them. Multiple SDK processes sharing
-   the same agent would also need coordination; one SDK workload per Pod is the
-   initial deployment contract.
-4. Preserve generated Node identity/metadata. Parse the inbound listener template
-   and substitute the actual server bind address/port. Use the Service FQDN and
-   **Service port** for outbound discovery; use EDS' workload port for connecting.
-   This test uses Service port 7070 and workload port 17070, which differ.
-5. Supply shared certificate providers to Triple's client/server TLS contexts,
-   refresh certificate snapshots consistently, validate peer identities/SANs,
-   and preserve required TLS/authentication on missing or invalid updates.
-   Implement actual listener RBAC enforcement; receiving configuration alone is
-   insufficient. Unsupported mandatory security policies must not be ignored.
-6. Bootstrap only discovers the control plane. References still need the explicit
-   Kubernetes Service/application target, Service port, and invocation protocol.
-   Discovery caches retain these dimensions. A MetadataService call can recover
-   interface and protocol metadata after an instance is found; it cannot invent
-   a reachable metadata port/protocol/group or bypass the service's authorization.
-   The revision-free metadata entry must therefore be supplied or agreed as a
-   deployment convention. Neither revision lookup nor interface-application mapping
-   is required for this phase.
-
-The `3.3-dev-xds` Bootstrapper is a useful starting point but currently returns
-null after JSON parsing and has incomplete source-selection behavior. It is not
-a functioning replacement for the above runtime contract.
-
-## Observed verification, 2026-10-11
-
-- Istiod and all three echo deployments ready; agent-only injection and app-side
-  bootstrap/certificate-path access verified.
-- Initial xDS discovery: 30/30 successful calls.
-- 20/80 routing: 200 calls, v1=48 and v2=152 (sampling, not an exact ratio assertion).
-- Reconfigured to v2 only: 30/30 v2 calls, then restored 20/80.
-- STRICT mTLS plus principal ALLOW policy: 50/50 calls successful (v1=12, v2=38).
-- Plaintext to business Service port: rejected with server-preface EOF.
-- Authorization DENY test: 5/5 rejected with `PermissionDenied`. The temporary
-  policy was removed; a further 30/30 calls succeeded (v1=7, v2=23).
-- Istio analysis and all server-side dry-run admission requests passed. Local
-  OpenAPI download timed out; the successful dry-run used `--validate=false`.
-
-These checks establish a working reference environment.
-
-The native Java `XdsProbe` has also been compiled and run in a Linux agent-only
-Pod using `native-probe.yaml`: the injected bootstrap connected over the local
-UDS and resolved two outbound clusters/EDS resources and an inbound listener,
-with one shared runtime. The process exited with code 0; the temporary Pod and
-Service were removed. This is a control-plane probe, without business RPCs.
-Triple TLS/RBAC execution, certificate rotation and complete traffic-feature
-acceptance remain subsequent implementation/test work.
+Use one SDK workload per Pod and share its ADS runtime across References and
+registries. Preserve the generated Node identity. The SDK discovery and metadata
+configuration contract is documented in the [module guide](../../../dubbo-xds/README.md).
 
 ## Sources
 
@@ -183,8 +172,9 @@ acceptance remain subsequent implementation/test work.
 - [gRFC A27: xDS and bootstrap](https://github.com/grpc/proposal/blob/master/A27-xds-global-load-balancing.md)
 - [gRFC A29: xDS TLS security](https://github.com/grpc/proposal/blob/master/A29-xds-tls-security.md)
 
+<a id="m5-extension-resource-capture"></a>
 
-## M5 extension resource capture
+## Extension resource capture
 
 `extension-policy.yaml` creates a separate `echo-policy` Service and policies,
 using the existing two Go providers without replacing the baseline `echo`
@@ -223,24 +213,21 @@ kubectl --kubeconfig /path/to/kubeconfig delete \
   -f extension-probe.yaml -f extension-policy.yaml
 ```
 
-The 2026-10-11 native capture succeeded through UDS with all four resources.
-It observed fault in LDS/RDS, max_requests=2 and LEAST_REQUEST in CDS, two healthy
-17070 endpoints in EDS, and no outlier_detection in CDS. Public textproto fixtures
-and baseline parser checks live in `dubbo-xds/src/test/resources/istio-1.31.1`.
-Temporary resources were removed after copying; the original Go baseline remains.
+Public textproto fixtures and parser checks are in
+`dubbo-xds/src/test/resources/istio-1.31.1`. The extension sample contains fault,
+max_requests=2 and LEAST_REQUEST; it contains no outlier_detection field.
 
+<a id="m5-hash-resource-capture"></a>
 
-## M5 hash resource capture
+## Hash resource capture
 
 `hash-policy.yaml` creates independent `echo-ring` and `echo-maglev` Services,
 DestinationRules and VirtualServices using the existing two providers. Both
-request header `x-user` hashing and ISTIO_MUTUAL. `hash-probe.yaml` runs the
-native diagnostic collector against both Services. It only verifies control-plane
-output; native Dubbo execution is covered separately by local RPC tests and
-later Kubernetes acceptance.
+native diagnostic collector against both Services. It checks control-plane
+output only; run the native policy fixture separately to check business behavior.
 
 Build the module and assemble its runtime jars. Replace the bundle's
-`dubbo-xds-3.3.7-SNAPSHOT.jar` with the latest built jar before copying it;
+`dubbo-xds-<revision>.jar` with the latest built jar before copying it and
 remove stale duplicate module jars. The jar must contain `XdsResourceCapture`.
 No kubeconfig or certificate/private-key contents belong in this bundle.
 
@@ -271,22 +258,13 @@ kubectl --kubeconfig /path/to/kubeconfig delete \
   -f hash-probe.yaml -f hash-policy.yaml
 ```
 
-The 2026-10-11 capture observed legacy RING_HASH with minimum size 1024,
-MAGLEV with table size 65537, `x-user` route hash policy in both, two workload
-port 17070 endpoints and file-provider mTLS/SPIFFE identities. Eight public
-textproto resources are checked in under `istio-1.31.1/hash-ring` and
-`istio-1.31.1/hash-maglev`. Native Triple accepts RING_HASH and explicitly NACKs
-MAGLEV, preserving the prior valid graph.
+Public textproto fixtures are in `istio-1.31.1/hash-ring` and
+`istio-1.31.1/hash-maglev` under the xDS module's test resources. The SDK accepts
+RING_HASH and explicitly NACKs MAGLEV while retaining the last valid graph.
 
-The first Pod command failed because its copied bundle was stale and lacked the
-collector class. After replacing the module jar, both collectors were rerun
-manually in the same Pod and each exited 0 with four resources. The original
-Pod exit-code file retained the earlier failure and is not success evidence for
-these reruns. All seven temporary objects were deleted; an explicit Pod/Service
-absence check passed. The original Go baseline remained in place.
+<a id="m5-dual-protocol-resource-capture"></a>
 
-
-## M5 dual-protocol resource capture
+## Dual-protocol resource capture
 
 `dual-protocol-policy.yaml` creates an independent `echo-dual` Service with
 Triple/grpc Service port 7070 targeting workload port 17070, and TCP/Dubbo
@@ -311,13 +289,9 @@ kubectl --kubeconfig /path/to/kubeconfig delete \
   -f dual-protocol-probe.yaml -f dual-protocol-policy.yaml
 ```
 
-The 2026-10-11 capture completed with resources=4 and resources=2, exit-code 0.
-The Triple CDS contains TLS and its two EDS endpoints use 17070; the TCP CDS
-has no transport_socket and its two endpoints use 20880. Public fixtures are
-checked in under `istio-1.31.1/dual-triple` and `dual-dubbo`. All three temporary
-objects were removed and a final absence check passed. Actual Triple/Dubbo RPC,
-metadata filtering and TLS refusal have local test evidence; native Kubernetes
-business acceptance remains pending.
+Public fixtures are in `istio-1.31.1/dual-triple` and `dual-dubbo` under the xDS
+module's test resources. Use the native application below for actual
+Triple/Dubbo RPCs; these capture probes check only resource and port mapping.
 
 ## Native Dubbo application assembly
 
@@ -337,6 +311,8 @@ The root reactor is required; a standalone `-f dubbo-test/xds/pom.xml` build
 requires the parent/import BOMs and dependencies to have been installed first.
 The bundle contains the executable application jar and its `lib` dependencies.
 Rebuild a fresh bundle after dependency-version changes to avoid stale jars.
+The native scripts resolve the executable jar from the bundle. The manifest
+is a template. Let the scripts supply the exact jar name before creating Pods.
 
 `native-application.yaml` owns the isolated namespace `dubbo-xds-native` and
 three Pods: `echo-v1`, `echo-v2` and `echo-client`. Every Pod uses `grpc-agent`
@@ -356,14 +332,6 @@ ports/protocols. MetadataService V1 is exported on Triple workload port 17070;
 the binary reference explicitly reads metadata through Triple Service port 7070.
 Both set the metadata application to `native-xds-provider`.
 
-On 2026-10-11, five cases passed: eight Triple synchronous calls, four Triple
-asynchronous calls, two Triple server-streaming calls returning six messages,
-four binary synchronous calls and two binary asynchronous calls. Both v1/v2
-providers returned values. The ADS diagnostic state was READY and all eight
-LDS/RDS/CDS/EDS resources were ACKED. This verifies assembly and light business
-execution; it does not establish a weighted distribution, negative security,
-rotation, reconnect or mixed-load acceptance result.
-
 The script retains this environment for subsequent acceptance. Run without
 `--deploy` to repeat calls against the retained Pods. The original Go baseline
 in `dubbo-xds-test` is unaffected. To remove the owned native test environment,
@@ -375,6 +343,116 @@ kubectl --kubeconfig /path/to/kubeconfig delete \
 ```
 
 ## Native online policy checks
+
+For an isolated combined batch, `native-hardening.py` creates a unique namespace,
+records object UIDs from create responses, and runs smoke, policy, traffic and
+in-flight checks against a freshly built bundle. Set `EXPECTED_SERVER` to the
+approved Kubernetes API server URL. The runner verifies an exact match with the
+selected kubeconfig before contacting the cluster. Run the local regression suite
+first, then build from the repository root and save reports outside the checkout:
+
+```sh
+BUILD_STARTED_AT=$(python3 -c 'import time; print(time.time())')
+mvn -P xds-native-test -pl dubbo-test/xds -am -Dmaven.test.skip=true clean package
+python3 dubbo-test/xds/istio/native-hardening.py \
+  --expected-server "${EXPECTED_SERVER:?}" \
+  --kubeconfig /path/to/kubeconfig \
+  --bundle "$PWD/dubbo-test/xds/target" \
+  --build-started-at "$BUILD_STARTED_AT" \
+  --output /path/to/reports/native-hardening.json
+```
+
+To distribute the same bundle through a registry, use the following alternative
+after the clean build above. Set `REPOSITORY` to an existing private repository
+that the cluster can pull from, without a tag. Use a new tag for each build.
+Keep registry credentials and the kubeconfig outside the build context.
+
+```sh
+WORK=$(mktemp -d)
+python3 dubbo-test/xds/istio/native-runtime.py \
+  --bundle "$PWD/dubbo-test/xds/target" --build-started-at "$BUILD_STARTED_AT" \
+  --context "$WORK/context"
+docker buildx build --platform linux/amd64 --push \
+  --tag "${REPOSITORY:?}:${BUILD_TAG:?}" --metadata-file "$WORK/build.json" "$WORK/context"
+DIGEST=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["containerimage.digest"])' "$WORK/build.json")
+python3 dubbo-test/xds/istio/native-hardening.py \
+  --expected-server "${EXPECTED_SERVER:?}" \
+  --kubeconfig /path/to/kubeconfig --runtime-image "$REPOSITORY@$DIGEST" \
+  --bundle "$PWD/dubbo-test/xds/target" --build-started-at "$BUILD_STARTED_AT" \
+  --output /path/to/reports/native-image.json
+```
+
+The context contains a Dockerfile with the pinned base image and an inventory
+of verified runtime files under `bundle/`. The image stores these files under
+`/opt/dubbo-xds` so the emptyDir mount at `/runtime` leaves them accessible.
+The runner checks the requested image in each Pod, copies the bundle inside
+the container, and checks every file against the local SHA-256 inventory
+before starting the JVM. Keep the local bundle unchanged through the run.
+`native-smoke.py --deploy` and `native-inflight.py` also accept
+`--runtime-image registry/repository@sha256:...`. Tag-only references are rejected.
+
+For a change confined to the xDS module, add `--overlay-xds-jar` to the pinned
+image command in `native-hardening.py` or `native-inflight.py`. Use the same
+application and dependency jars as the image, with a newly built
+`lib/dubbo-xds-<version>.jar`. The runner uploads only this jar to the Pod's
+temporary runtime directory. Every runtime file must match the local inventory
+before the application starts. This option does not publish an image.
+
+For the default Kubernetes upload path, add `--upload-timeout 900` on slow links. The runtime bundle
+transfer has a separate budget (600 seconds by default, bounded to 180–900).
+This option also applies to the standalone smoke and in-flight scripts. Pod
+startup/cleanup uses `--timeout` (180 by default, bounded to 1–300 in the combined
+runner); neither setting changes RPC deadlines. Only validated runtime archive
+copies use the larger transfer budget; command-file copies and other Kubernetes
+operations retain their existing bounds.
+
+On a link where a single archive transfer stalls, the combined runner accepts
+`--upload-workers 2` through `--upload-workers 8`. It sends byte ranges to the
+owned app container over separate `kubectl exec -i` streams. Each range and
+the final assembly have Pod identity checks and share one transfer deadline.
+The runner checks the reconstructed archive's SHA-256 before extraction and
+the runtime inventory before startup. The default of one worker keeps
+`kubectl cp`. Parallel transfers cannot be combined with `--runtime-image`.
+
+On a high-latency link, add `--reuse-connections` to the combined runner on
+a Unix host. This starts a temporary `kubectl proxy` on a private Unix socket
+for metadata reads in the run's namespace. Each identity check still fetches
+fresh metadata. After repeated transient proxy failures the runner repeats
+the same read using a fresh kubectl process and verifies the original UID
+and owner. Rejected requests and identity mismatches remain terminal.
+No TCP listener, extra service account, or cluster role is
+required. Regular RPC probes use one exec to publish a checksummed command
+and read its result. If exec returns success with empty or truncated JSON, the
+runner can read the same immutable result file up to two more times. It checks
+that the responses agree on the bytes already received and never reissues the
+RPC. In-flight fixtures keep a separate exec stream open on
+each isolated Pod, validate request and response IDs and check the Pod UID
+before and after the stream. The image must provide sh, base64 and sha256sum.
+Pending requests are never resubmitted after a disconnect. Temporary results
+live on the owned emptyDir until the runner deletes the Pods.
+
+On a failed Kubernetes operation, `last_command_failure` records the operation,
+a fixed failure category and an exit code when available. Use the failed stage
+to distinguish upload/startup errors from RPC failures; raw command arguments,
+server output and exception messages are not included in that field.
+
+In the default mode, if the connection resets or ends while publishing a smoke RPC,
+the runner checks the result for that request UUID without reissuing the RPC.
+A lost acknowledgement when removing a result requires a separate check that
+the file is gone. An ambiguous outcome fails the run.
+
+This runner targets a test cluster with an existing Istiod 1.31.1 deployment.
+It does not change the control plane or reuse an existing namespace. Select a
+subset with `--cases smoke,policy,traffic`; the default also exercises in-flight
+withdrawal and RBAC updates. Offline runner checks use
+`python3 -m unittest discover -s dubbo-test/xds/istio -p test_native_hardening.py`.
+
+The report distinguishes failed checks from cleanup results and records bundle
+hashes and runtime versions. Namespace/Pod preflight and postflight checks detect
+replacement but cannot make `exec`, `cp` or namespace writes atomic with respect
+to another cluster writer; do not concurrently replace this run's resources.
+Interrupted or unverified creation must follow the report's recovery instructions,
+without adopting resources by name or copied labels.
 
 Build and deploy the current application bundle before running:
 
@@ -397,8 +475,6 @@ key mappings. The application diagnostics expose only the accepted cluster
 policy and ring sizes, not raw TLS/certificate resources.
 The size fields are raw CDS wrapper values; omitted wrappers are omitted from
 the current diagnostics. Effective bounds also depend on the Reference's cap.
-The initial policy-run bundle reported zero for an omitted wrapper; that value
-was not an effective ring bound.
 
 The verifier restores both baseline configurations and removes its temporary
 DENY in `finally`, on success or failure. A passed report requires exact spec
@@ -408,13 +484,7 @@ DENY recorded by the test and restore the saved public baseline with
 `kubectl apply -f /path/to/native-policy-report.baseline.json`. Do not use this
 script concurrently with other edits to the owned echo policies.
 
-These checks cover a small set of online changes, rather than the concentrated
-mixed-load, certificate rotation and reconnection acceptance matrix.
-The 2026-10-11 native run passed and restored the baseline: both 100% subset
-routes, all three DENY call forms, RING_HASH acceptance/stability, MAGLEV NACK
-with the previous ring and tested mappings, and final ACKED/READY business
-recovery. Its 16 report records include diagnostics and cleanup checks;
-they are not 16 independent business test cases.
+This fixture checks online policy changes; it does not run a mixed-load suite.
 
 ## Native deadline, retry and fault checks
 
@@ -461,15 +531,6 @@ only after all client/provider checks pass; failed observations are retained.
 The consumer unwraps standard Future exception wrappers before reporting the
 underlying RPC status, while recording exception class names without messages.
 
-On 2026-10-11, the 13-scenario main batch passed after correcting the test
-consumer's Future exception reporting. Its two initial failures and restored
-baselines remain recorded. A subsequent five-scenario targeted batch passed
-with stronger cancellation timing observations: normal completion counted zero
-notifications while working, and each of the four deadline variants counted one.
-The batches cover 14 distinct business scenarios, with four overlapping cases.
-Both restored the exact original VirtualService, ACKED/READY diagnostics and
-business calls. This does not establish the full concentrated acceptance result.
-
 ## Native concurrent request admission
 
 Use the current application bundle, then run this verifier without concurrent
@@ -499,15 +560,6 @@ specs, then checks ADS and a business call. If interrupted, restore its saved
 public `.baseline.json` List with `kubectl apply -f /path/to/baseline.json`.
 This checks one small saturation/completion scenario; cancellation, streaming,
 shared-reference load and the concentrated lifecycle suite have separate scope.
-
-The 2026-10-11 native run initially failed because the readiness/fault gate
-converted a typed local drop into an ordinary status exception, causing three
-retries. After preserving the unary dispatch exception, 32 related local checks
-passed and the native rerun passed: one local drop in about 1ms, no overflow
-dispatch, two admitted completions and a successful recovery call, with zero
-active requests afterwards. Both original policy specs, ADS and business calls
-were restored. The initial failed/restored report remains separate from the
-passed rerun; the five report records include setup and cleanup observations.
 
 ## Native security negative checks
 
@@ -556,24 +608,15 @@ records the selected scope; a single-identity pass does not replace both
 identity checks. The application publishes its completed observation by renaming
 a temporary report file before the verifier reads it.
 
-On 2026-10-11, both identity probes passed, their temporary resources were
-removed, and all four echo policy specs plus ADS/business calls were checked.
-The initial binary check used only a header. A subsequent allowed-identity run
-passed with the complete HTTP/2 SETTINGS frame and the valid binary heartbeat
-control: the open binary port responded, while the protected Triple port closed
-the same request. This targeted run also repeated the allowed business/metadata,
-no-certificate, SAN mismatch and HTTP/1 checks. Both reports retain their scopes;
-their six and five records include setup/cleanup, not independent business cases.
-
 ## Service endpoint withdrawal and discovery isolation
 
 Run the light verifier against the current native SDK bundle:
 
 ```sh
 python3 dubbo-test/xds/istio/native-withdrawal.py \
-  --kubectl /opt/homebrew/bin/kubectl \
-  --kubeconfig /Users/ken/.kube/dubbo-xds-test.yaml \
-  --output /Users/ken/.local/share/dubbo-xds-tools/native-withdrawal-report.json
+  --kubectl kubectl \
+  --kubeconfig /path/to/kubeconfig \
+  --output /path/to/reports/native-withdrawal-report.json
 ```
 
 It first routes Triple exclusively to v1 and requires binary discovery to retain
@@ -588,17 +631,8 @@ label ownership before mutation, and restores the selector, provider labels,
 route, discovery and business calls in `finally`. A failed run retains its
 failure observation even when cleanup restores healthy diagnostics. Check both
 `status` and `restored`; a restored baseline does not make a failed test pass.
-This cluster test covers discovery and new calls. Separate local real-RPC tests
-cover completion of an already dispatched unary call and stream after withdrawal;
-native in-flight and mixed-load acceptance remain pending.
-
-On 2026-10-11, the final light run passed and restored the baseline, with twelve
-records including setup and cleanup. Triple-only v1 routing retained both
-binary providers; accepted empty v1 EDS removed Triple addresses while binary
-calls went to v2. A new Triple call returned local `UNAVAILABLE`, its provider
-token had zero attempts, and v1 calls recovered after restoration. Earlier
-reports retain the two discovered SDK issues and a kubectl upload connection
-reset; their restored baselines do not count as successful test runs.
+This fixture checks discovery and new calls. Use the in-flight fixture below
+for already dispatched calls; neither fixture is a mixed-load benchmark.
 
 ## ADS and native HTTP/2 reconnect
 
@@ -606,9 +640,9 @@ After updating the consumer with the current optional test-application bundle:
 
 ```sh
 python3 dubbo-test/xds/istio/native-reconnect.py \
-  --kubectl /opt/homebrew/bin/kubectl \
-  --kubeconfig /Users/ken/.kube/dubbo-xds-test.yaml \
-  --output /Users/ken/.local/share/dubbo-xds-tools/native-reconnect-report.json
+  --kubectl kubectl \
+  --kubeconfig /path/to/kubeconfig \
+  --output /path/to/reports/native-reconnect-report.json
 ```
 
 The test application closes its actual SDK ADS transport, waits for a replacement
@@ -632,23 +666,16 @@ This is a light SDK-to-agent ADS/native channel check. Agent-to-Istiod failure,
 certificate rotation, in-flight disruption and mixed load remain separate
 acceptance cases.
 
-The 2026-10-11 fixed run (`m6-native-reconnect-fixed-report.json`) passed all
-13 baseline/action/restoration records with `restored=true`. ADS recovered in
-231ms and the native business connection in 1028ms; the same SDK process and
-consumer Pod were retained. The first run failed because the verifier expected
-one response from a three-message stream fixture; its failed/restored report is
-retained, and the corrected run used the same deployed bundle.
-
 ## Native workload certificate rotation
 
 Build the current optional native test bundle, then run:
 
 ```sh
 python3 dubbo-test/xds/istio/native-rotation.py \
-  --kubectl /opt/homebrew/bin/kubectl \
-  --kubeconfig /Users/ken/.kube/dubbo-xds-test.yaml \
+  --kubectl kubectl \
+  --kubeconfig /path/to/kubeconfig \
   --bundle dubbo-test/xds/target \
-  --output /Users/ken/.local/share/dubbo-xds-tools/native-rotation-report.json
+  --output /path/to/reports/native-rotation-report.json
 ```
 
 The verifier creates a unique Service, provider/consumer Pods and narrowly
@@ -684,29 +711,16 @@ This case observes workload leaf renewal and native SDK consumption. CA/root
 rotation, uninterrupted in-flight streams and mixed load have separate acceptance
 requirements. A timeout or a cleaned baseline alone is not a passing result.
 
-The 2026-10-11 corrected run (`m6-native-rotation-fixed-report.json`) passed
-all 14 baseline/action/cleanup records with `cleaned_up=true`. Both leaf
-fingerprints changed, both SDK security epochs advanced from 0 to 1, and a new
-native TLSv1.3/h2 session used both renewed certificates. Neither JVM/Pod
-restarted; subsequent sync, async, server-streaming and binary calls succeeded.
-The two Pods, Service and four policies were removed, with original echo policy
-UID/spec and ADS/business checks passing afterward. Five polling observations
-were retained. The first run failed because its verifier treated the requested
-TTL as the full validity span without Istio's two-minute backdating; its failed
-report and successful cleanup are retained, and the fixed run used the same
-application bundle. This result does not cover CA/root rotation or in-flight
-continuity.
-
 ## Agent upstream loss and Service resource deletion
 
 Build the current optional native bundle and run:
 
 ```sh
 python3 dubbo-test/xds/istio/native-control-plane.py \
-  --kubectl /opt/homebrew/bin/kubectl \
-  --kubeconfig /Users/ken/.kube/dubbo-xds-test.yaml \
+  --kubectl kubectl \
+  --kubeconfig /path/to/kubeconfig \
   --bundle dubbo-test/xds/target \
-  --output /Users/ken/.local/share/dubbo-xds-tools/native-control-plane-report.json
+  --output /path/to/reports/native-control-plane-report.json
 ```
 
 `--case reconnect` or `--case deletion` selects a targeted follow-up; the default
@@ -750,36 +764,16 @@ Ordinary service discovery and Triple's existing Cluster-level translation keep
 their prior behavior. The local scope and real dual-protocol RPC regressions
 cover this boundary.
 
-The final 2026-10-11 run (`m6-native-control-plane-binary-fixed-report.json`)
-passed all 22 baseline/action/cleanup records with `cleaned_up=true`. The relay
-closed one actual upstream connection, rejected seven attempts, then established
-a second connection after unblocking. Cached v1 calls continued during BACKOFF;
-fresh v2 sync/async/server-streaming calls succeeded after recovery. Service
-deletion produced LDS/CDS ABSENT and zero instances; new Triple/binary calls both
-reported UNAVAILABLE without values. Service recreation restored the same live
-references to one Triple/two binary instances, with successful calls and unchanged
-JVM/Pod/relay identities, zero restarts and one shared runtime. Owned resources
-were removed; original echo policies/Pods and ADS/business checks passed.
-
-The first run failed because the verifier checked the outer status instead of
-the fixture's RPC_ERROR/errors envelope. The corrected second run exposed a
-real empty-binary Directory misclassification as PERMISSION_DENIED. Both failed
-reports and successful cleanups are retained. The final run used the repaired
-core jar, whose SHA-256 matched the reactor artifact; three local scope checks
-and four dual-protocol real RPC checks passed before repackaging. These failures
-and follow-ups are recorded separately from the final passing run.
-
-
 ### Pilot-agent container restart
 
 Use the current native bundle with the isolated restart verifier:
 
 ```sh
 python3 dubbo-test/xds/istio/native-agent-restart.py \
-  --kubectl /opt/homebrew/bin/kubectl \
-  --kubeconfig /Users/ken/.kube/dubbo-xds-test.yaml \
+  --kubectl kubectl \
+  --kubeconfig /path/to/kubeconfig \
   --bundle dubbo-test/xds/target \
-  --output /Users/ken/.local/share/dubbo-xds-tools/native-agent-restart-report.json
+  --output /path/to/reports/native-agent-restart-report.json
 ```
 
 It creates one owned Service/DR/VS and consumer Pod selecting the retained echo
@@ -808,25 +802,6 @@ policy/Pod and business verification. This is a light consumer-agent restart
 check; provider-agent restart, in-flight security changes, root rotation and
 mixed-load acceptance retain separate scope.
 
-The 2026-10-12 run `m6-native-agent-restart-fixed-report.json` passed all 19
-baseline/action/cleanup records (`cleaned_up=true`). Only the agent restarted once;
-the app restarted zero times, kept its container ID and JVM start time, and used
-one runtime. Original v1 calls resumed, the new v2 RDS was accepted and actual
-sync/async/server-streaming calls used v2, with binary calls also successful. Four
-owned resources were removed; original echo policies/Pods and ADS/business passed.
-
-The first run failed at diagnostic convergence and completed cleanup. Comparison
-in the passing run found 25 changed paths only under Node metadata annotations
-and labels added by the cloud platform; Node ID, server configuration and
-certificate-provider configuration were unchanged. The old diagnostic re-read
-the new file and hit the pool's bootstrap conflict guard. The passing run retains
-the first diagnostic configuration; runtime conflict checks remain enforced.
-This original run verifies existing References. A subsequent implementation pins
-the process's first successfully loaded default bootstrap in production, matching
-grpc-java's default accessor. Normal Registry initialization and test diagnostics
-now use that same accessor; explicit bootstrap overrides still read/validate their
-own source and conflicting endpoint configurations still fail.
-
 Add `--new-registry` to exercise creation of a second FrameworkModel, ApplicationModel,
 normal Registry and Triple/Binary References **after** the actual agent restart.
 The new References wait for their own metadata discovery, execute real calls,
@@ -834,8 +809,7 @@ and then their model is destroyed. The verifier requires one shared runtime both
 during and after that model and checks original sync/async/server-stream References
 still work. The process default remains fixed until JVM exit, even after all leases
 close; certificate-file contents continue to refresh independently. Bootstrap
-configuration changes require an SDK process restart. Final run results are recorded
-in the implementation plan.
+configuration changes require an SDK process restart.
 
 ### In-flight requests during endpoint withdrawal
 
@@ -843,9 +817,9 @@ Build the optional application bundle, then run:
 
 ```sh
 python3 dubbo-test/xds/istio/native-inflight.py \
-  --kubeconfig /Users/ken/.kube/dubbo-xds-test.yaml \
+  --kubeconfig /path/to/kubeconfig \
   --bundle dubbo-test/xds/target \
-  --output /Users/ken/.local/share/dubbo-xds-tools/m6-native-inflight-report.json
+  --output /path/to/reports/native-inflight-report.json
 ```
 
 The verifier creates an isolated Service, provider/consumer Pods and four
@@ -861,29 +835,15 @@ restarting the consumer or its Pods. Run labels and UIDs guard cleanup; retained
 echo policy/Pod identities and business are checked afterward. This does not cover
 client streams, bidi, CA rotation, agent restarts or mixed load.
 
-The first two native runs failed and removed all owned resources. The detailed
-second observation showed unary UNAVAILABLE after about 77 seconds and stream
-CANCELLED after about 87 seconds while their providers were still ACTIVE; the
-180-second fixture bound had not elapsed. The connection hold fix adds one
-reference per native Triple call until completion/cancellation/allocation failure.
-Ordinary Triple connection ownership keeps its existing behavior. Seven core
-lifecycle checks and two all-address-withdrawal real-RPC checks passed together;
-the rebuilt native run (`m6-native-inflight-lease-report.json`) passed all 26
-baseline/action/cleanup records with `cleaned_up=true`. Both new protocols failed
-UNAVAILABLE while the original async unary and server stream remained ACTIVE.
-Release then yielded one unary response and three ordered stream responses,
-exactly one successful terminal per call and zero remaining admissions. Selector
-restoration recovered both protocols on the same JVM/Pods with zero restarts.
-
 ### Actual client-streaming and bidirectional in-flight calls
 
 Add `--all-streams` to the owned in-flight fixture:
 
 ```sh
 python3 dubbo-test/xds/istio/native-inflight.py \
-  --kubeconfig /Users/ken/.kube/dubbo-xds-test.yaml \
+  --kubeconfig /path/to/kubeconfig \
   --bundle dubbo-test/xds/target --case withdrawal --all-streams \
-  --output /Users/ken/.local/share/dubbo-xds-tools/m6-native-input-stream-withdrawal-report.json
+  --output /path/to/reports/native-input-stream-withdrawal-report.json
 ```
 
 The flag enables the separate `native_streams.proto` service in both owned Pods.
@@ -898,22 +858,7 @@ must remain held until response completion. New input streams must fail exactly
 once and cannot create provider dispatch files. Completion, ordered responses,
 zero admissions, post-restoration calls, unchanged JVM/Pod identities and owned
 cleanup are checked. `--case rbac`, `provider-agent` and `root` accept the same
-flag; only runs with terminal evidence are marked verified in the plan.
-
-The first `--case withdrawal --all-streams` native run
-(`m6-native-input-stream-withdrawal-report.json`) passed 47
-baseline/action/recovery/cleanup records with `cleaned_up=true`. The consumer
-accepted empty EDS for Triple and empty discovery for both protocols; new input
-streams failed UNAVAILABLE once without provider dispatch. Original client and
-bidi writers sent their second message and half-close after withdrawal; their
-providers remained active. Client-streaming returned one collected response,
-bidi returned two ordered responses, and all four calls ended successfully once
-with one provider dispatch each and no cancellation. Admissions remained four
-through half-close, then returned to zero. Both input types recovered alongside
-ordinary Triple/binary calls on the same JVM/Pods, with one shared runtime and
-zero container restarts. Seven owned resources were removed and the retained
-echo Pod/policy/ADS/business baseline passed. The 47 records include the previous
-withdrawal baseline and are not added to it as distinct checks.
+flag. Each run must reach a successful terminal state and complete cleanup.
 
 For subsequent `--all-streams` runs the verifier publishes all four release files
 in one exec before observing completions sequentially. This avoids delaying the
@@ -922,72 +867,12 @@ budget and terminal/admission conditions are unchanged. The default two-call
 fixture retains its release order. RBAC/provider-agent/root combinations require
 their own terminal evidence.
 
-The `--case rbac --all-streams` run
-(`m6-native-input-stream-rbac-context-report.json`) passed 54 records with
-`cleaned_up=true`. New business calls and both input stream types were denied
-before dispatch; all four existing calls remained active. The same input writers
-sent a second message and half-closed after DENY, admissions stayed at four,
-then each call completed successfully once with one provider dispatch and no
-cancellation. Admissions returned to zero; removing DENY restored ordinary and
-input-stream calls. The same JVM/Pods and one runtime were retained, with zero
-container restarts. Eight owned resources were removed and the retained echo
-baseline passed. These records include the earlier two-call RBAC baseline;
-they are not added to it as distinct checks.
-
-The first four-call RBAC run failed: denial of a new input stream cancelled the
-previous POJO async unary. A local real-RPC regression reproduced the shared
-cancellation context. HTTP/2 server listeners now own a context per request,
-shared by that request's unary/streaming response observers. Both POJO and IDL
-isolation regressions, existing wire/security/deadline checks (14 total), and the
-rebuilt native run passed. The failed report remains separate. Client snapshot
-elapsed time reflects observation time; provider release records establish that
-all four calls completed within the unchanged 180-second fixture budget.
-The four-call full root-rollover result is recorded below; Istiod signing-CA rotation remains separate.
-
-The `--case provider-agent --all-streams` run
-(`m6-native-input-stream-provider-agent-report.json`) passed 58 records with
-`cleaned_up=true`. Guarded SIGTERM restarted only the owned provider's
-pilot-agent container once. Its application container identity, JVM and Pod
-remained unchanged. All four dispatched calls stayed active; both input writers
-continued a second message and half-close, four admissions remained held, then
-all calls completed once on the original provider without cancellation and
-released admissions. The restarted agent accepted a fresh business DENY: new
-ordinary and actual IDL input-stream calls failed PERMISSION_DENIED without input
-provider dispatch. Removing DENY restored all forms, with one shared runtime
-and zero final admissions. Eight owned resources were removed and the retained
-echo baseline passed. The 58 records include the earlier two-call restart
-baseline; they are not added to it as 94 distinct checks. This run used app hash 746239c1...;
-the subsequent diagnostic-field build has its own hash and awaits native use.
-
 For SDK root rollover, run `--case root --all-streams --retired-peer` with the
 current app bundle. Four A-authorized requests remain held through overlapping
 A+B roots, migration of both SDK identities to B, and B-only trust. After final
 trust is accepted, the same input writers send their second message and
 half-close; only then are all four providers released. The default two-call
 root fixture keeps its earlier overlap-then-release sequence.
-
-`m6-native-all-streams-complete-root-report.json` passed 54 records with
-`cleaned_up=true`. Both epochs advanced 0→1→2→3, roots were 1→2→2→1, and each
-phase had a new matching READY TLSv1.3/h2 session. The four original calls stayed
-active with four admissions under B-only trust, continued their input and
-half-close, and completed successfully once with one dispatch and no cancellation.
-Actual first-terminal durations were approximately 173/168/164/159 seconds,
-within the unchanged 180-second bound; admissions returned to zero. A pinned
-old-A TLS connection executed business and metadata under A+B, then both new
-calls were PERMISSION_DENIED on the same channel under B-only trust, without
-business dispatch. Its own transport closed to zero open channels, while the
-main B SDK and every ordinary/input-stream form recovered. JVM/Pods and all
-container restart counts stayed unchanged. Seven owned resources were removed
-and the retained echo baseline passed. These 54 records include the earlier
-38-record root baseline; they are not added as 92 distinct checks.
-
-This run used app hash d7a018b7... and verified the new accepted EDS locality
-summaries and actual terminal timing fields. Its case names retain the old
-`root-overlap` label, but the final-root/retired-peer records precede all
-still-active/input/completion records. Subsequent four-call runs use
-`root-rollover` labels; execution and assertions are unchanged. Root inputs
-remain isolated SDK test CAs with real Istio ADS; cluster signing-CA rotation
-has its own remaining acceptance scope.
 
 Generated Java sources are checked in beside the optional app, matching the
 existing xDS IDL fixture convention. Regenerate `native_streams.proto` with the
@@ -1000,9 +885,9 @@ Use the same optional bundle and isolated fixture with `--case rbac`:
 
 ```sh
 python3 dubbo-test/xds/istio/native-inflight.py \
-  --kubeconfig /Users/ken/.kube/dubbo-xds-test.yaml \
+  --kubeconfig /path/to/kubeconfig \
   --bundle dubbo-test/xds/target --case rbac \
-  --output /Users/ken/.local/share/dubbo-xds-tools/m6-native-inflight-rbac-report.json
+  --output /path/to/reports/native-inflight-rbac-report.json
 ```
 
 Both held calls must be active in the provider and the first server-stream frame
@@ -1017,18 +902,7 @@ only the owned DENY must restore new calls without restarting either Pod or the 
 Command results survive transient kubectl exec reset/EOF and are observed by the
 same UUID until fixture cleanup. The withdrawal case remains the default. This
 fixture covers initial-header authorization; it does not establish CA rotation,
-JWT/CUSTOM, client-stream/bidi or mixed-load behavior. Results are recorded in the
-implementation plan after the native process reaches its terminal state.
-
-The first RBAC run (`m6-native-inflight-rbac-report.json`) exited successfully:
-32 baseline/action/cleanup records, `status=passed`, `cleaned_up=true`. Both original
-calls remained ACTIVE after the real denial barrier and completed once with one
-unary response and three ordered stream frames. The newly denied held call had one
-PERMISSION_DENIED terminal and no provider hold file; both discovery targets stayed
-available and binary calls continued. Admissions went from two to zero, removal of
-DENY restored all three Triple forms, and eight owned resources were removed. Both
-fixture Pods had zero container restarts and the consumer JVM/runtime stayed the
-same. Retained echo policy specs/UIDs, Pod UIDs, ADS and business were verified.
+JWT/CUSTOM, client-stream/bidi or mixed-load behavior.
 
 ### Provider agent restart with in-flight requests
 
@@ -1036,9 +910,9 @@ Run the isolated in-flight fixture with `--case provider-agent`:
 
 ```sh
 python3 dubbo-test/xds/istio/native-inflight.py \
-  --kubeconfig /Users/ken/.kube/dubbo-xds-test.yaml \
+  --kubeconfig /path/to/kubeconfig \
   --bundle dubbo-test/xds/target --case provider-agent \
-  --output /Users/ken/.local/share/dubbo-xds-tools/m6-native-provider-agent-report.json
+  --output /path/to/reports/native-provider-agent-report.json
 ```
 
 Only the owned provider Pod uses `restartPolicy=Always`; the consumer and retained
@@ -1054,16 +928,6 @@ agent. Removing this policy must restore Triple sync/async/server-stream and bin
 calls with the same consumer JVM/runtime and both Pod UIDs. These are sequential
 restart/in-flight and post-restart-policy checks, each with a bounded RPC budget;
 they do not establish provider JVM restart, CA rotation or mixed-load behavior.
-The first provider run (`m6-native-provider-agent-report.json`) passed with 36
-baseline/action/cleanup records and `cleaned_up=true`. The provider agent changed
-container ID and restarted exactly once; its app container kept its ID with zero
-restarts. Held unary/server-stream calls stayed ACTIVE after restart, then each
-completed successfully once on its original provider (one response/three ordered
-frames) and admissions returned to zero. A new DENY rejected all three Triple
-forms and a newly held unary before dispatch; removal restored calls. Consumer
-JVM/runtime and both Pod UIDs stayed unchanged, eight owned resources were removed,
-and retained echo policies/Pods, ADS and business were verified. Detailed terminal
-results are recorded in the implementation plan.
 
 ### SDK root rollover with real Istio xDS
 
@@ -1071,9 +935,9 @@ Build the current optional bundle and run the isolated fixture with `--case root
 
 ```sh
 python3 dubbo-test/xds/istio/native-inflight.py \
-  --kubeconfig /Users/ken/.kube/dubbo-xds-test.yaml \
+  --kubeconfig /path/to/kubeconfig \
   --bundle dubbo-test/xds/target --case root \
-  --output /Users/ken/.local/share/dubbo-xds-tools/m6-native-root-rollover-report.json
+  --output /path/to/reports/native-root-rollover-report.json
 ```
 
 The test generates two independent CAs and provider/consumer identities locally.
@@ -1095,15 +959,7 @@ Root fingerprints are public certificate hashes; private contents and key hashes
 are never reported. Local real-mTLS/Triple checks cover retired-root rejection,
 including new business/metadata RPCs on an established A connection. This native
 fixture does not replace that negative proof or establish rotation of Istiod's
-own signing CA. The first native run (`m6-native-root-rollover-report.json`) passed
-with 33 baseline/action/cleanup records and `cleaned_up=true`. Both SDK epochs
-progressed 0→1→2→3, trust-bundle sizes were 1→2→2→1 and every phase used a newly
-observed ready h2 channel with the expected local/peer certificates. Held calls
-crossed the overlap update and completed once with zero remaining admissions.
-Triple forms and binary calls passed after migration and retirement; both JVMs
-and Pod UIDs stayed unchanged with zero container restarts. Seven owned resources
-and all locally generated signing keys were removed, and retained echo policies,
-Pods, ADS and business were verified. Detailed evidence is in the implementation plan.
+own signing CA.
 
 Add `--retired-peer` to the root command to exercise native rejection of a peer
 that retains the original A endpoint/credentials in a separate direct-call
@@ -1118,25 +974,8 @@ The pin barrier explicitly awaits TLS handshake/ALPN; Invoker availability alone
 does not establish an initialized TLS session. This uses test CAs with actual
 Istio xDS, while the cluster's signing CA stays unchanged.
 
-The first native attempt (`m6-native-retired-root-report.json`) failed its pre-call
-TLS baseline: calls succeeded, but the initial snapshot raced with handshake
-completion. It removed all seven owned resources. After adding an explicit TLS/h2
-pin barrier and rebuilding, `m6-native-retired-root-ready-report.json` passed 38
-baseline/action/cleanup records with `cleaned_up=true`. The pinned peer's Channel ID
-and original A certificate hashes remained unchanged and READY through both checks.
-Business and metadata succeeded with A+B, then both returned PERMISSION_DENIED with
-no values under B-only roots; the business token had neither claim nor hold files.
-Peer close reported one retired channel and zero remaining open channels. Normal
-B References still worked with one xDS runtime, unchanged JVMs/Pods and zero
-container restarts. Seven owned resources and generated signing keys were removed;
-retained echo policies, Pods, ADS and business were verified. This 38-record run
-repeats the base rollover scenario and must not be added to its previous 33 records
-as 71 distinct checks. Detailed evidence is in the implementation plan.
-Independent ownership inventory found no remaining temporary resources. The
-retained echo policies, Pod identities and business remained intact. Deliberate
-holds and kubectl observation time are not SDK latency measurements. Failed
-reports are retained.
-
+Deliberate holds and kubectl observation time are not SDK latency measurements.
+Keep failed reports separate from successful reruns.
 
 ### Cross-Service metadata and workload identity
 
@@ -1144,9 +983,9 @@ Build the optional application bundle, then run:
 
 ```sh
 python3 dubbo-test/xds/istio/native-cross-service.py \
-  --kubeconfig /Users/ken/.kube/dubbo-xds-test.yaml \
+  --kubeconfig /path/to/kubeconfig \
   --bundle dubbo-test/xds/target \
-  --output /Users/ken/.local/share/dubbo-xds-tools/m6-native-cross-service-report.json
+  --output /path/to/reports/native-cross-service-report.json
 ```
 
 The verifier creates 13 isolated resources: two Services with independent
@@ -1170,10 +1009,8 @@ checks that business cannot proceed with missing metadata, restores the port,
 and verifies recovery on the same JVM/Pods with zero restarts and one runtime.
 Run labels and recorded UIDs guard mutation/cleanup; retained echo policy specs,
 UIDs, Pods, ADS and business are checked afterward. The report records final
-success/failure and cleanup separately; the current run's result is recorded in
-the implementation plan after completion. This light scenario does not replace
-multi-target load, priority/member changes, CA/root rotation or the remaining
-stream/agent disruption acceptance.
+success/failure and cleanup separately. This scenario does not cover multi-target
+load, priority/member changes, CA/root rotation or other stream/agent disruptions.
 
 The optional fixture accepts `NATIVE_XDS_PROVIDER_APP`, `NATIVE_XDS_TRIPLE_PORT`,
 `NATIVE_XDS_BINARY_PORT`, `NATIVE_XDS_METADATA_PORT`,
@@ -1182,29 +1019,6 @@ Defaults preserve the original echo deployment. These are acceptance-application
 parameters; production applications configure the documented Registry/Reference
 parameters directly. Public diagnostics include instance application, workload
 port and actual cluster name, excluding bootstrap, credentials and metadata payloads.
-
-
-The final 2026-10-12 run (`m6-native-cross-service-caller-policy-report.json`)
-passed all 24 records with `cleaned_up=true`. The same Triple Reference switched
-from source application/workload port 17070 to destination application/18070,
-while binary stayed on source/20880. Destination sync/async/server streaming,
-metadata caller RBAC with cache expiry, source isolation, authorization recovery,
-metadata-only Service-port withdrawal with business EDS present, and restoration
-passed on the same JVM/three Pods, zero restarts and one runtime. All 13 owned
-resources were removed; independent owner inventory found none. Retained echo
-policies, Pods, ADS and business remained intact. No transport retries occurred
-in this final run.
-
-The first run was interrupted by a kubectl stdout connection reset; result
-files now remain readable until Pod cleanup, and only known transport errors
-retry observation of the same UUID without re-dispatch. The second run's custom
-DestinationRule metadata SAN never caused rejection: Istio 1.31.1 grpcgen uses
-ServiceAccounts rather than this field. A separate real observation recorded an
-incorrect custom SAN with an OK destination response, consistent with the
-[CDS generator](https://github.com/istio/istio/blob/1.31.1/pilot/pkg/networking/grpcgen/cds.go#L241).
-Both failed reports and successful cleanup are retained. The final caller-RBAC
-negative is distinct from wrong server SAN; cross-target SAN isolation retains
-local real-RPC evidence and its native negative remains pending.
 
 ### Shared workload and metadata diagnostics
 
@@ -1228,8 +1042,7 @@ accepted identity dates; roots-only and never-loaded providers have null identit
 dates. Same-byte recovery clears the error without a new generation; unchanged
 successful polls do not advance the accepted-material timestamp. This snapshot
 is not a peer-handshake result and excludes paths, material, SANs and fingerprints.
-It requires a rebuilt app/xDS bundle; retained original Pods and old reports
-remain tied to their original bundle's diagnostic scope.
+Rebuild and deploy the app/xDS bundle before checking these fields.
 
 `load_reporting` separately exposes native LRS status by bootstrap server index,
 without bootstrap contents or credentials. Accepted CDS `lrs_server: SELF` starts
@@ -1239,8 +1052,6 @@ current Istio captures. `PAUSED` means the server requested a zero interval;
 business RPCs continue independently. Removing the configuration stops counting
 new calls, while unsent retired windows can keep their reporter alive until they
 drain or the runtime closes. Cumulative `load_stats` does not reset on an LRS send.
-The protocol and real Triple fixtures are local evidence; the original echo Pods
-must receive a rebuilt bundle before these new inspect fields are available there.
 
 The optional application's `accepted_endpoints` keeps `endpoint_count` and adds
 `localities`: accepted region/zone/sub-zone, unsigned priority, optional locality
@@ -1248,8 +1059,7 @@ weight, endpoint count and health-status counts. An absent weight is reported
 as null rather than invented as zero. This is a control-plane snapshot, not a
 claim that a transport is ready or that failover has occurred. Use it to verify
 that a priority scenario actually received multiple priority groups before
-asserting provider selection. Original echo Pods need the rebuilt app for these
-new fields; older run reports retain their original bundle's scope.
+asserting provider selection.
 
 Held-call diagnostics retain `elapsed_ms` as time at observation and additionally
 record the first terminal's `completed_at_ms` and monotonic
@@ -1267,9 +1077,8 @@ The cause map contains at most eight exception class names per failed instance,
 outermost first, and stops on cycles. It never contains exception messages, stack
 traces or suppressed exceptions. This helps expose TLS/KeyStore errors hidden by
 an outer RuntimeException. A successful reread or removal clears the cause entry;
-an empty metadata response has no exception causes. These fields require a rebuilt
-bundle; historical reports and the retained original echo Pods retain their
-original diagnostic scope. See the SDK [operations guide](../../../dubbo-xds/OPERATIONS.md).
+an empty metadata response has no exception causes.
+See the SDK [operations guide](../../../dubbo-xds/OPERATIONS.md).
 
 ### Native priority transport and membership fixture
 
@@ -1303,16 +1112,7 @@ returns priority zero through its owned Service membership label. The consumer
 JVM/References/shared ADS runtime and every agent/Pod must remain. Binary checks
 prove discovery and calls only, without claiming Triple's priority semantics.
 All resources are guarded by owner and recorded UID; cleanup also checks the
-retained echo policies, Pod UIDs and business baseline. The native batch on
-2026-10-12 passed 42 baseline/action/recovery/cleanup records in
-`m6-native-priority-refused-report.json`, with all eight owned resources removed.
-Actual EDS and fresh metadata retained three members during P0/P1 listener
-faults, and sync/async/server-stream calls selected P1/P2. Restored listeners
-selected P0; P0 membership withdrawal/return selected P1/P0. The same consumer
-JVM/References/runtime and all agents/Pod UIDs remained, while P0/P1 each had
-exactly one intended application restart. Earlier startup/port-policy/closed-flag
-failed reports remain separate and are not counted as passes. Production defaults
-and real node labels are unchanged.
+retained echo policies, Pod UIDs and business baseline.
 
 ### Real Istiod signing-CA environment
 
@@ -1338,13 +1138,8 @@ Keys stay in a private temporary directory and the owned Kubernetes Secret;
 reports contain public certificate fingerprints and resource identities.
 The run must keep the Istiod/probe containers and Pod UIDs, clean owned
 cluster/namespace resources, and preserve the original Istiod, roots and echo
-baseline. The retry batch on 2026-10-12 passed all four phases and ten
-baseline/phase/process/scope/recovery records in
-`m6-native-real-istiod-ca-retry-report.json`, with its 21 owned resources removed.
-Independent cluster-resource and unique trust ConfigMap queries were empty.
-The earlier network-interrupted batch and its separate successful recovery
-report are retained. Passing this environment gate alone does not prove Dubbo
-RPC continuity across a real Istiod signing-CA rollover.
+baseline. Passing this environment gate alone does not prove Dubbo RPC
+continuity across an Istiod signing-CA rollover.
 
 To include normal Dubbo SDK provider/consumer verification, add
 `--bundle dubbo-test/xds/target`. `native-istiod-ca-sdk.py` creates an owned
@@ -1364,26 +1159,7 @@ test metadata TTL. The temporary point-to-point metadata Invoker is destroyed
 after each read, so this verifies the fresh authenticated metadata path without
 claiming a retained metadata channel snapshot. Sync/async/server-stream Triple
 and binary discovery business samples run at every phase. SDK JVMs, Pods and
-all container identities must remain. The corrected native batch on 2026-10-12
-passed 38 records across all four signing-CA phases, baseline/process/scope
-checks and cleanup, in `m6-native-real-istiod-ca-sdk-chain-report.json`.
-Both SDK epochs advanced 0→1→2→3, actual roots were 1→2→2→1, and new TLSv1.3/h2
-business channels consumed both verified current identities at every phase.
-Normal two-protocol discovery and authenticated metadata rereads remained
-available with zero recorded metadata failures. All 28 owned resources were
-removed and the retained echo/roots/Istiod baseline was checked. In-flight CA
-continuity and concentrated acceptance remain separate.
-
-The first SDK batch failed before initial business/metadata discovery could
-converge. Its actual Istiod chain contained a duplicated root, which the JDK
-PKCS12 KeyManager rejected; the report remains `failed` with `cleaned_up=true`
-and all 28 owned resources removed. `IdentityCertificateChain` now separates
-the identity issuer chain from appended roots while leaving the TrustManager's
-root bytes and SAN checks unchanged. Fifteen local security checks pass,
-including intermediate/duplicate/dual-root mTLS, unrelated workload rejection,
-and a retired root still present in an identity-file tail without restoring its
-trust. The rebuilt bundle passed the native batch above. The earlier failed
-SDK report and regression failures remain separate, with their cleanup evidence.
+all container identities must remain.
 
 ### Actual destination SAN mismatch and recovery
 
@@ -1412,20 +1188,9 @@ the original SAN checks. A handshake result includes public peer fingerprints,
 so the control must actually see the different ServiceAccount certificate.
 Actual CDS payload hashes must remain identical throughout all three phases.
 
-The native batch on 2026-10-12 passed 33 records in
-`m6-native-destination-san-report.json`. Both actual business/metadata policies
-required the provider SA through exact SPIFFE matchers. Both wrong-identity
-handshakes rejected the SAN while PKIX-only controls succeeded with TLSv1.2/h2.
-All three EDS clusters retained one endpoint; fresh authenticated metadata
-failures isolated both business targets to zero available instances. Sync/async/
-server-stream Triple and binary References returned UNAVAILABLE. Restoring
-the provider's current agent identity recovered metadata and all business
-samples, with the same JVMs, agents/containers, Pod UIDs and one shared runtime.
-All ten owned resources were removed and the original Istiod/roots/echo baseline
-was checked. Private keys stay in memory, mode-600 temporary verification files
-and the owned app's test identity files; they are never written to reports/logs.
-This is a single-Service two-port destination check; cross-Service composition,
-additional lifecycle combinations and concentrated acceptance remain separate.
+Private keys stay in memory, mode-600 temporary verification files and the owned
+app's test identity files; they must never be written to reports or logs.
+This is a single-Service two-port destination check.
 
 Add `--cross-service` to the destination-SAN command to make Entry A's Triple
 RDS select B while its binary Reference still discovers A. A/B use different
@@ -1435,19 +1200,6 @@ test also requires the destination FQDN to keep their contexts distinct.
 The former donor becomes the ordinary A provider. B's test-app identity is
 temporarily replaced with A's real agent credential, then restored from B's
 current agent files; actual CDS, selectors, SAs and normal SAN rules stay.
-
-The native cross-Service batch passed 33 records in
-`m6-native-cross-destination-san-report.json` on 2026-10-12. Triple instances
-used B's cluster/application/workload port, while binary instances used A's.
-A metadata retained its exact A-SA SAN constraint; B business and metadata
-retained B's different constraint. The wrong A identity at B rejected both
-actual TLS handshakes despite successful same-root PKIX controls. Healthy EDS
-remained; only Triple A→B discovery became unavailable, while A's binary
-metadata had zero failures and its business call continued successfully.
-Restoring B identity recovered the original Triple Reference and all samples.
-The same JVMs/containers/Pod UIDs and one runtime remained; all 15 owned
-resources were removed and the original mesh/echo baseline was verified.
-More lifecycle/load combinations remain; actual CA in-flight evidence is recorded below.
 
 ### Four admitted RPC forms across actual Istiod CA transitions
 
@@ -1471,20 +1223,3 @@ the exact ordered responses and one terminal, provider RELEASED without
 cancellation or redispatch, and elapsed time inside the original test budget.
 Admissions must return to zero. The same SDK processes/References/runtime,
 agents/Pod UIDs, control plane and retained baseline are still checked.
-
-The corrected native batch passed 77 records in
-`m6-native-real-istiod-ca-inflight-upload-report.json` on 2026-10-12 and removed
-all 28 owned resources. The same four A-admitted calls stayed ACTIVE without
-cancellation or early admission release through overlap, migration and B-only
-trust. Both original input writers sent the second message and half-closed
-under B-only; each call completed once on its original provider, with ordered
-responses and elapsed times 733395/727966/722461/717142 milliseconds, inside
-their initial fixed 1200000-ms budgets. Four admissions returned to zero.
-Normal new-identity TLS/business/metadata, unchanged SDK/agent/Pod/control-plane
-processes and root-distribution scope also passed. The first run failed
-during consumer bundle upload with an API-stream timeout, before any CA phase or
-held RPC, and cleaned all 28 resources. The retry checks the exact archive's
-remote SHA before extraction: a lost response with complete content continues;
-only a missing/partial owned file is retransferred. It never redispatches a
-business RPC or CA update. Reports keep the failed batch separate. Four fixed
-calls provide a lifecycle check, not concentrated load acceptance.

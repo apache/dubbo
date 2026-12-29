@@ -96,9 +96,8 @@ def main():
     chart = options.istio_dir / "manifests/charts/istio-control/istio-discovery"
     if not chart.is_dir():
         parser.error("Provide the official Istio release directory")
-    if options.bundle and (not (options.bundle / "dubbo-xds-native-test-app-3.3.7-SNAPSHOT.jar").is_file()
-                           or not (options.bundle / "lib").is_dir()):
-        parser.error("Build the current native application bundle first")
+    if options.bundle:
+        smoke.resolve_jar(options.bundle)
     kube = [options.kubectl, "--kubeconfig", options.kubeconfig, "--request-timeout=30s"]
     run = uuid.uuid4().hex
     suffix = run[:10]

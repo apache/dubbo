@@ -89,8 +89,7 @@ def main():
     options = parser.parse_args()
     if options.timeout < 1:
         parser.error("Timeout must be positive")
-    if not (options.bundle / "dubbo-xds-native-test-app-3.3.7-SNAPSHOT.jar").is_file():
-        parser.error("Build the current native application bundle first")
+    jar = smoke.resolve_jar(options.bundle)
     kube = [options.kubectl, "--kubeconfig", options.kubeconfig, "--request-timeout=30s"]
     run = uuid.uuid4().hex
     namespace = "xds-san-" + run[:12]
@@ -310,9 +309,9 @@ def main():
                 "JAVA_TOOL_OPTIONS": "-XX:ActiveProcessorCount=2", "NATIVE_XDS_PROVIDER_APP": entry_app,
                 "NATIVE_XDS_METADATA_PORT": "17072"}.items()],
                 "command": ["sh", "-c", "while [ ! -f /runtime/bundle-ready ]; do sleep 1; done; "
-                    "java -jar /runtime/dubbo-xds-native-test-app-3.3.7-SNAPSHOT.jar prepare-rotation unused /runtime && "
+                    "java -jar /runtime/" + jar.name + " prepare-rotation unused /runtime && "
                     "export GRPC_XDS_BOOTSTRAP=/runtime/rotation-bootstrap.json && exec java -jar "
-                    "/runtime/dubbo-xds-native-test-app-3.3.7-SNAPSHOT.jar rotation-provider entry-a /runtime"],
+                    "/runtime/" + jar.name + " rotation-provider entry-a /runtime"],
                 "volumeMounts": [{"name": "runtime", "mountPath": "/runtime"}],
                 "readinessProbe": {"exec": {"command": ["test", "-f", "/runtime/provider-ready"]}, "periodSeconds": 2}})
             donor_volumes = [{"name": "runtime", "emptyDir": {}}]
@@ -340,7 +339,7 @@ def main():
             with tempfile.TemporaryDirectory(prefix="dubbo-san-entry-bundle-") as temporary:
                 archive = pathlib.Path(temporary) / "bundle.tgz"
                 with tarfile.open(archive, "w:gz") as output:
-                    output.add(options.bundle / "dubbo-xds-native-test-app-3.3.7-SNAPSHOT.jar", arcname="dubbo-xds-native-test-app-3.3.7-SNAPSHOT.jar")
+                    output.add(jar, arcname=jar.name)
                     output.add(options.bundle / "lib", arcname="lib")
                 owned("Pod", namespace, donor)
                 smoke.run(kube, "-n", namespace, "cp", str(archive), donor + ":/runtime/bundle.tgz", "-c", "app", timeout=180)

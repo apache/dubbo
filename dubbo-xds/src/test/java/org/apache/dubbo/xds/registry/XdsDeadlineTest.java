@@ -30,6 +30,7 @@ import org.apache.dubbo.rpc.Protocol;
 import org.apache.dubbo.rpc.ProxyFactory;
 import org.apache.dubbo.rpc.RpcContext;
 import org.apache.dubbo.rpc.RpcException;
+import org.apache.dubbo.rpc.RpcStatus;
 import org.apache.dubbo.rpc.TimeoutCountDown;
 import org.apache.dubbo.rpc.TriRpcStatus;
 import org.apache.dubbo.rpc.cluster.Cluster;
@@ -49,6 +50,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BooleanSupplier;
 
 import com.google.protobuf.Duration;
@@ -166,6 +168,33 @@ class XdsDeadlineTest {
         }
     }
 
+    @Test
+    void expiredActiveWaitDoesNotReachTheProviderAfterTheFirstCallCompletes() throws Exception {
+        try (Fixture fixture = new Fixture(1)) {
+            fixture.routes(limit(1800));
+            assertEquals("ok", fixture.remote.slow(0));
+            URL url = fixture.directory.getAllInvokers().get(0).getUrl();
+            // InstanceAddressURL resolves the identity and method parameters from this context.
+            RpcContext.getServiceContext().setConsumerUrl(fixture.directory.getConsumerUrl());
+            assertEquals(1, url.getMethodParameter("slowAsync", "actives", 0));
+            RpcStatus active = RpcStatus.getStatus(url, "slowAsync");
+            RpcContext.removeServiceContext();
+            CompletableFuture<String> first = fixture.remote.slowAsync(500);
+            assertTrue(fixture.implementation.asyncStarted.await(1, TimeUnit.SECONDS));
+            assertEquals(1, active.getActive());
+            RpcContext.getClientAttachment()
+                    .setObjectAttachment(TIME_COUNTDOWN_KEY, TimeoutCountDown.newCountDown(100, TimeUnit.MILLISECONDS));
+            CompletableFuture<String> blocked = fixture.remote.slowAsync(0);
+            ExecutionException error = assertThrows(ExecutionException.class, () -> blocked.get(1, TimeUnit.SECONDS));
+            assertEquals(TriRpcStatus.Code.DEADLINE_EXCEEDED, TriRpcStatus.getStatus(error.getCause()).code);
+            assertEquals(1, active.getActive());
+            assertEquals("ok", first.get(2, TimeUnit.SECONDS));
+            await(() -> active.getActive() == 0);
+            assertEquals("ok", fixture.remote.slowAsync(0).get(1, TimeUnit.SECONDS));
+            assertEquals(2, fixture.implementation.asyncCalls.get());
+        }
+    }
+
     private static RouteAction.Builder limit(long millis) {
         return RouteAction.newBuilder()
                 .setCluster(CLUSTER)
@@ -196,6 +225,10 @@ class XdsDeadlineTest {
         final Implementation implementation = new Implementation();
 
         Fixture() throws Exception {
+            this(0);
+        }
+
+        Fixture(int actives) throws Exception {
             application.getApplicationConfigManager().setApplication(new ApplicationConfig("deadline-test"));
             provider.getApplicationConfigManager().setApplication(new ApplicationConfig("provider-app"));
             protocol = application.getExtensionLoader(Protocol.class).getExtension("tri");
@@ -237,6 +270,7 @@ class XdsDeadlineTest {
                                     + "?provided-by=echo&provider-port=7070&provider-namespace=test&protocol=tri&xds.metadata.application=provider-app&timeout=2000")
                     .setScopeModel(application.getInternalModule())
                     .addParameter("interface", Business.class.getName());
+            if (actives > 0) reference = reference.addParameter("actives", actives);
             ServiceDescriptor descriptor =
                     application.getInternalModule().getServiceRepository().registerService(Business.class);
             reference = reference.setServiceModel(
@@ -299,6 +333,7 @@ class XdsDeadlineTest {
     private static final class Implementation implements Business {
         volatile long streamTimeout;
         final CountDownLatch asyncStarted = new CountDownLatch(1);
+        final AtomicInteger asyncCalls = new AtomicInteger();
         final CountDownLatch cancelled = new CountDownLatch(1);
 
         public long observedTimeout() {
@@ -316,6 +351,7 @@ class XdsDeadlineTest {
         }
 
         public CompletableFuture<String> slowAsync(long millis) {
+            asyncCalls.incrementAndGet();
             CancellationContext cancellation = RpcContext.getCancellationContext();
             cancellation.addListener(ignored -> {
                 if (cancellation.getCancellationCause() != null) {

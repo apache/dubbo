@@ -42,17 +42,29 @@ public final class XdsTransport implements AutoCloseable {
     }
 
     public static XdsTransport connect(ServerInfo server) {
+        return connect(server.getUri(), server.getCredential());
+    }
+
+    /** The workload agent accepts declarations exclusively on its private Unix socket. */
+    public static XdsTransport localAgent(String socket) {
+        if (socket == null || !socket.startsWith("/") || socket.startsWith("//")) {
+            throw new IllegalArgumentException("Expected an absolute workload agent socket path");
+        }
+        return connect("unix:" + socket, "insecure");
+    }
+
+    private static XdsTransport connect(String address, String credential) {
         EventLoopGroup group = null;
         try {
             NettyChannelBuilder builder;
-            if (server.getUri().startsWith("unix:")) {
-                URI uri = URI.create(server.getUri());
+            if (address.startsWith("unix:")) {
+                URI uri = URI.create(address);
                 if (uri.getAuthority() != null
                         || uri.getPath() == null
                         || !uri.getPath().startsWith("/")) {
                     throw new IllegalArgumentException("Expected an absolute Unix socket path in the xDS server URI");
                 }
-                if (!"insecure".equals(server.getCredential())) {
+                if (!"insecure".equals(credential)) {
                     throw new IllegalArgumentException(
                             "The local Istio ADS socket requires insecure channel credentials");
                 }
@@ -66,11 +78,11 @@ public final class XdsTransport implements AutoCloseable {
                         .eventLoopGroup(group)
                         .channelType(EpollDomainSocketChannel.class);
             } else {
-                builder = NettyChannelBuilder.forTarget(server.getUri());
+                builder = NettyChannelBuilder.forTarget(address);
             }
-            if ("insecure".equals(server.getCredential())) {
+            if ("insecure".equals(credential)) {
                 builder.usePlaintext();
-            } else if ("tls".equals(server.getCredential())) {
+            } else if ("tls".equals(credential)) {
                 builder.useTransportSecurity();
             } else {
                 throw new IllegalArgumentException("Unsupported ADS channel credentials");
