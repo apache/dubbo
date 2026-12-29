@@ -86,9 +86,16 @@ public class ValidationFilter implements Filter {
      */
     @Override
     public Result invoke(Invoker<?> invoker, Invocation invocation) throws RpcException {
-        if (needValidate(invoker.getUrl(), invocation.getMethodName())) {
+        URL url = invoker.getUrl();
+        String validationValue = url.getMethodParameter(invocation.getMethodName(), VALIDATION_KEY);
+        if (needValidate(invocation.getMethodName(), validationValue)) {
             try {
-                Validator validator = validation.getValidator(invoker.getUrl());
+                // The adaptive Validation extension reads the service-level "validation" parameter,
+                // so pass a URL carrying the effective method-level value when it differs.
+                URL validatorUrl = validationValue.equals(url.getParameter(VALIDATION_KEY))
+                        ? url
+                        : url.addParameter(VALIDATION_KEY, validationValue);
+                Validator validator = validation.getValidator(validatorUrl);
                 if (validator != null) {
                     validator.validate(
                             invocation.getMethodName(), invocation.getParameterTypes(), invocation.getArguments());
@@ -102,10 +109,7 @@ public class ValidationFilter implements Filter {
         return invoker.invoke(invocation);
     }
 
-    private boolean needValidate(URL url, String methodName) {
-        return validation != null
-                && !methodName.startsWith("$")
-                && ConfigUtils.isNotEmpty(url.getMethodParameter(methodName, VALIDATION_KEY))
-                && !"false".equalsIgnoreCase(url.getParameter(VALIDATION_KEY));
+    private boolean needValidate(String methodName, String validationValue) {
+        return validation != null && !methodName.startsWith("$") && ConfigUtils.isNotEmpty(validationValue);
     }
 }
