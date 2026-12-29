@@ -195,7 +195,9 @@ public final class URLBuilder extends ServiceConfigURL {
         int i = address.lastIndexOf(':');
         String host;
         int port = this.port;
-        if (i >= 0) {
+        // Bracketed IPv6 host without a port, e.g. [::1]: no host:port separator.
+        boolean bracketedHostWithoutPort = address.startsWith("[") && address.endsWith("]");
+        if (!bracketedHostWithoutPort && i >= 0) {
             host = address.substring(0, i);
             port = Integer.parseInt(address.substring(i + 1));
         } else {
