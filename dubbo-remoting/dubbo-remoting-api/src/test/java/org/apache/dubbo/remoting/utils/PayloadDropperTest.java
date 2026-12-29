@@ -26,16 +26,22 @@ class PayloadDropperTest {
     @Test
     void test() {
         Request request = new Request(1);
-        request.setData(new Object());
+        Object data = new Object();
+        request.setData(data);
         Request requestWithoutData = (Request) PayloadDropper.getRequestWithoutData(request);
         Assertions.assertEquals(requestWithoutData.getId(), request.getId());
         Assertions.assertNull(requestWithoutData.getData());
+        // Formatting a message for an error must not destroy the original payload:
+        // the same Request may still be sent to other channels (e.g. readonly broadcast).
+        Assertions.assertSame(data, request.getData());
 
         Response response = new Response(1);
-        response.setResult(new Object());
+        Object result = new Object();
+        response.setResult(result);
         Response responseWithoutData = (Response) PayloadDropper.getRequestWithoutData(response);
         Assertions.assertEquals(responseWithoutData.getId(), response.getId());
         Assertions.assertNull(responseWithoutData.getResult());
+        Assertions.assertSame(result, response.getResult());
 
         Object object = new Object();
         Assertions.assertEquals(object, PayloadDropper.getRequestWithoutData(object));

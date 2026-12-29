@@ -35,13 +35,12 @@ public class PayloadDropper {
             return message;
         }
         if (message instanceof Request) {
-            Request request = (Request) message;
-            request.setData(null);
-            return request;
+            // Return a copy: the original may still be sent (e.g. the readonly
+            // event broadcast reuses one Request for every channel), so clearing
+            // its data here would silently corrupt the remaining sends.
+            return ((Request) message).copyWithoutData();
         } else if (message instanceof Response) {
-            Response response = (Response) message;
-            response.setResult(null);
-            return response;
+            return ((Response) message).copyWithoutResult();
         }
         return message;
     }
