@@ -80,7 +80,9 @@ public class LFUCache<K, V> {
             if (node != null) {
                 CacheNode.withdrawNode(node);
                 node.value = value;
-                freqTable[0].addLastNode(node);
+                // Keep the accumulated frequency: updating the value of a hot entry
+                // must not demote it to the least-frequently-used bucket.
+                node.owner.addLastNode(node);
                 map.put(key, node);
             } else {
                 curSize++;
