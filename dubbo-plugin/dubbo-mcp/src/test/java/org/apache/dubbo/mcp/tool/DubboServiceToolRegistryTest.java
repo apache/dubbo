@@ -123,6 +123,74 @@ class DubboServiceToolRegistryTest {
     }
 
     @Test
+    void testToolCall_SuccessResult_IsErrorFalse() {
+        setupValidProviderModel();
+        when(mcpServiceFilter.shouldExposeMethodAsMcpTool(any(), any())).thenReturn(true);
+        when(mcpServiceFilter.getMcpToolConfig(any(), any())).thenReturn(createMockToolConfig());
+        when(mcpServer.addTool(any())).thenReturn(Mono.empty());
+        when(genericCaller.execute(any(), any(), any(), any(), any(), any(), any()))
+                .thenReturn("hello");
+
+        registry.registerService(providerModel);
+
+        McpServerFeatures.AsyncToolSpecification spec = captureRegisteredToolSpec("testTool");
+        McpSchema.CallToolRequest request = new McpSchema.CallToolRequest("testTool", Map.of("param", "v"), null);
+        McpSchema.CallToolResult result =
+                spec.callHandler().apply(null, request).block();
+
+        assertNotNull(result);
+        assertFalse(result.isError());
+        assertTrue(((McpSchema.TextContent) result.content().get(0)).text().contains("hello"));
+    }
+
+    @Test
+    void testToolCall_FailureResult_IsErrorTrue() {
+        setupValidProviderModel();
+        when(mcpServiceFilter.shouldExposeMethodAsMcpTool(any(), any())).thenReturn(true);
+        when(mcpServiceFilter.getMcpToolConfig(any(), any())).thenReturn(createMockToolConfig());
+        when(mcpServer.addTool(any())).thenReturn(Mono.empty());
+        when(genericCaller.execute(any(), any(), any(), any(), any(), any(), any()))
+                .thenThrow(new RuntimeException("boom"));
+
+        registry.registerService(providerModel);
+
+        McpServerFeatures.AsyncToolSpecification spec = captureRegisteredToolSpec("testTool");
+        McpSchema.CallToolRequest request = new McpSchema.CallToolRequest("testTool", Map.of("param", "v"), null);
+        McpSchema.CallToolResult result =
+                spec.callHandler().apply(null, request).block();
+
+        assertNotNull(result);
+        assertTrue(result.isError());
+        String text = ((McpSchema.TextContent) result.content().get(0)).text();
+        assertTrue(text.contains("Tool execution failed"));
+        assertTrue(text.contains("boom"));
+    }
+
+    @Test
+    void testToolCall_FailureWithoutMessage_FallsBackToExceptionClassName() {
+        setupValidProviderModel();
+        when(mcpServiceFilter.shouldExposeMethodAsMcpTool(any(), any())).thenReturn(true);
+        when(mcpServiceFilter.getMcpToolConfig(any(), any())).thenReturn(createMockToolConfig());
+        when(mcpServer.addTool(any())).thenReturn(Mono.empty());
+        when(genericCaller.execute(any(), any(), any(), any(), any(), any(), any()))
+                .thenThrow(new RuntimeException());
+
+        registry.registerService(providerModel);
+
+        McpServerFeatures.AsyncToolSpecification spec = captureRegisteredToolSpec("testTool");
+        McpSchema.CallToolRequest request = new McpSchema.CallToolRequest("testTool", Map.of("param", "v"), null);
+        McpSchema.CallToolResult result =
+                spec.callHandler().apply(null, request).block();
+
+        assertNotNull(result);
+        assertTrue(result.isError());
+        String text = ((McpSchema.TextContent) result.content().get(0)).text();
+        assertTrue(text.contains("Tool execution failed"));
+        assertTrue(text.contains("RuntimeException"));
+        assertFalse(text.contains("null"));
+    }
+
+    @Test
     void testRegisterService_WithServiceLevelTools() {
         setupValidProviderModel();
         when(mcpServiceFilter.shouldExposeMethodAsMcpTool(any(), any())).thenReturn(false);
@@ -242,7 +310,9 @@ class DubboServiceToolRegistryTest {
 
         McpSchema.CallToolResult result = invokeTool(spec);
 
-        assertEquals("Tool execution completed, but the result could not be serialized.", firstContentText(result));
+        assertEquals(
+                "Tool 'testTool' execution completed, but the result could not be serialized.",
+                firstContentText(result));
         verify(genericCaller, times(1)).execute(any(), any(), any(), any(), any(), any(), any());
     }
 
@@ -253,7 +323,9 @@ class DubboServiceToolRegistryTest {
 
         McpSchema.CallToolResult result = invokeTool(spec);
 
-        assertEquals("Tool execution completed, but the result could not be serialized.", firstContentText(result));
+        assertEquals(
+                "Tool 'testTool' execution completed, but the result could not be serialized.",
+                firstContentText(result));
         verify(genericCaller, times(1)).execute(any(), any(), any(), any(), any(), any(), any());
     }
 
