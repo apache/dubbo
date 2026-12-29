@@ -22,6 +22,7 @@ import org.apache.dubbo.rpc.Invocation;
 import org.apache.dubbo.rpc.Invoker;
 import org.apache.dubbo.rpc.support.RpcUtils;
 
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.List;
 import java.util.Map;
@@ -94,14 +95,30 @@ public class RoundRobinLoadBalance extends AbstractLoadBalance {
         String key = invokers.get(0).getUrl().getServiceKey() + "." + RpcUtils.getMethodName(invocation);
         ConcurrentMap<String, WeightedRoundRobin> map =
                 ConcurrentHashMapUtils.computeIfAbsent(methodWeightMap, key, k -> new ConcurrentHashMap<>());
+        int[] weights = new int[invokers.size()];
         int totalWeight = 0;
+        for (int i = 0; i < invokers.size(); i++) {
+            weights[i] = getWeight(invokers.get(i), invocation);
+            totalWeight += weights[i];
+        }
+        if (totalWeight == 0) {
+            // Every weight is 0 (for example, all providers drained). With a
+            // total weight of 0 no current value ever moves, so the first
+            // invoker would win every selection and take all the traffic.
+            // Treat the invokers as equally weighted so selection still
+            // rotates evenly, matching how the random and least-active load
+            // balances spread calls when the total weight is 0.
+            Arrays.fill(weights, 1);
+            totalWeight = invokers.size();
+        }
         long maxCurrent = Long.MIN_VALUE;
         long now = System.currentTimeMillis();
         Invoker<T> selectedInvoker = null;
         WeightedRoundRobin selectedWRR = null;
-        for (Invoker<T> invoker : invokers) {
+        for (int i = 0; i < invokers.size(); i++) {
+            Invoker<T> invoker = invokers.get(i);
             String identifyString = invoker.getUrl().toIdentityString();
-            int weight = getWeight(invoker, invocation);
+            int weight = weights[i];
             WeightedRoundRobin weightedRoundRobin = ConcurrentHashMapUtils.computeIfAbsent(map, identifyString, k -> {
                 WeightedRoundRobin wrr = new WeightedRoundRobin();
                 wrr.setWeight(weight);
@@ -119,7 +136,6 @@ public class RoundRobinLoadBalance extends AbstractLoadBalance {
                 selectedInvoker = invoker;
                 selectedWRR = weightedRoundRobin;
             }
-            totalWeight += weight;
         }
         if (invokers.size() != map.size()) {
             map.entrySet().removeIf(item -> now - item.getValue().getLastUpdate() > RECYCLE_PERIOD);
