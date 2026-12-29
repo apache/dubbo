@@ -21,6 +21,7 @@ import org.apache.dubbo.rpc.model.FrameworkModel;
 import org.apache.dubbo.rpc.protocol.tri.rest.argument.GeneralTypeConverter;
 import org.apache.dubbo.rpc.protocol.tri.rest.util.TypeUtils;
 
+import java.util.Date;
 import java.util.List;
 
 import org.junit.jupiter.api.Assertions;
@@ -51,5 +52,17 @@ class GeneralTypeConverterTest {
         Class<?> type = TypeUtils.getActualType(
                 GeneralTypeConverterTest.class.getField("items").getGenericType());
         logger.info(String.valueOf(type));
+    }
+
+    @Test
+    void convertDateToIntAtThe2038Boundary() {
+        GeneralTypeConverter converter = new GeneralTypeConverter(FrameworkModel.defaultModel());
+        Date last = new Date(Integer.MAX_VALUE * 1000L);
+        Assertions.assertEquals(Integer.MAX_VALUE, converter.convert(last, Integer.class));
+        Assertions.assertEquals(Integer.MAX_VALUE, converter.convert(last, int.class));
+
+        Date next = new Date((Integer.MAX_VALUE + 1L) * 1000L);
+        Assertions.assertThrows(RuntimeException.class, () -> converter.convert(next, Integer.class));
+        Assertions.assertThrows(RuntimeException.class, () -> converter.convert(next, int.class));
     }
 }
