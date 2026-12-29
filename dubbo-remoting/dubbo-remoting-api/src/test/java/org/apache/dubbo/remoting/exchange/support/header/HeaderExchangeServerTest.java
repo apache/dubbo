@@ -23,9 +23,11 @@ import org.apache.dubbo.remoting.Constants;
 import org.apache.dubbo.remoting.RemotingException;
 import org.apache.dubbo.remoting.RemotingServer;
 
+import java.lang.reflect.Field;
 import java.net.InetSocketAddress;
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.concurrent.atomic.AtomicReference;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
@@ -88,5 +90,52 @@ class HeaderExchangeServerTest {
         Mockito.verify(server, Mockito.times(1)).close(1000);
         Assertions.assertThrows(RemotingException.class, () -> headerExchangeServer.send("test"));
         Assertions.assertThrows(RemotingException.class, () -> headerExchangeServer.send("test", true));
+    }
+
+    @Test
+    void testResetRestartsIdleCheckTaskWhenCloseTimeoutChanges() throws Exception {
+        RemotingServer server = Mockito.mock(RemotingServer.class);
+        AtomicReference<URL> currentUrl = new AtomicReference<>(new ServiceConfigURL("dubbo", "127.0.0.1", 20882)
+                .addParameter(Constants.HEARTBEAT_KEY, 1000)
+                .addParameter(Constants.CLOSE_TIMEOUT_KEY, 10000));
+        Mockito.when(server.getUrl()).thenAnswer(invocation -> currentUrl.get());
+        Mockito.when(server.canHandleIdle()).thenReturn(false);
+        // AbstractServer.reset merges the new parameters into the server URL.
+        Mockito.doAnswer(invocation -> {
+                    URL newUrl = invocation.getArgument(0);
+                    currentUrl.set(currentUrl.get().addParameters(newUrl.getParameters()));
+                    return null;
+                })
+                .when(server)
+                .reset(Mockito.any(URL.class));
+
+        HeaderExchangeServer headerExchangeServer = new HeaderExchangeServer(server);
+        Object initialCloseTimer = getCloseTimer(headerExchangeServer);
+        Assertions.assertEquals(10000, getCloseTimeout(initialCloseTimer));
+
+        URL resetUrl = currentUrl.get().addParameter(Constants.CLOSE_TIMEOUT_KEY, 20000);
+        headerExchangeServer.reset(resetUrl);
+
+        Object restartedCloseTimer = getCloseTimer(headerExchangeServer);
+        Assertions.assertNotSame(initialCloseTimer, restartedCloseTimer);
+        Assertions.assertEquals(20000, getCloseTimeout(restartedCloseTimer));
+
+        // Resetting with the same close timeout keeps the running task.
+        headerExchangeServer.reset(resetUrl);
+        Assertions.assertSame(restartedCloseTimer, getCloseTimer(headerExchangeServer));
+
+        headerExchangeServer.close();
+    }
+
+    private Object getCloseTimer(HeaderExchangeServer headerExchangeServer) throws Exception {
+        Field field = HeaderExchangeServer.class.getDeclaredField("closeTimer");
+        field.setAccessible(true);
+        return field.get(headerExchangeServer);
+    }
+
+    private int getCloseTimeout(Object closeTimer) throws Exception {
+        Field field = CloseTimerTask.class.getDeclaredField("closeTimeout");
+        field.setAccessible(true);
+        return field.getInt(closeTimer);
     }
 }

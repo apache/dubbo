@@ -214,13 +214,21 @@ public class HeaderExchangeServer implements ExchangeServer {
 
     @Override
     public void reset(URL url) {
+        // Capture the current timeout before resetting: the underlying server
+        // merges the new parameters into its URL, so reading it afterwards
+        // would compare the new timeout against itself.
+        int currCloseTimeout = -1;
+        try {
+            currCloseTimeout = getCloseTimeout(getUrl());
+        } catch (Throwable t) {
+            logger.error(INTERNAL_ERROR, "unknown error in remoting module", "", t.getMessage(), t);
+        }
         server.reset(url);
         try {
-            int currCloseTimeout = getCloseTimeout(getUrl());
-            int closeTimeout = getCloseTimeout(url);
+            int closeTimeout = getCloseTimeout(getUrl());
             if (closeTimeout != currCloseTimeout) {
                 cancelCloseTask();
-                startIdleCheckTask(url);
+                startIdleCheckTask(getUrl());
             }
         } catch (Throwable t) {
             logger.error(INTERNAL_ERROR, "unknown error in remoting module", "", t.getMessage(), t);
