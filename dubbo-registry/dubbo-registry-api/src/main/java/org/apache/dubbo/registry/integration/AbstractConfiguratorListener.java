@@ -46,7 +46,10 @@ public abstract class AbstractConfiguratorListener implements ConfigurationListe
     private static final ErrorTypeAwareLogger logger =
             LoggerFactory.getErrorTypeAwareLogger(AbstractConfiguratorListener.class);
 
-    protected List<Configurator> configurators = Collections.emptyList();
+    // Replaced (never mutated in place) on config-change notifications while
+    // other threads may be reading it to apply overrides, so it needs the
+    // same visibility guarantee DynamicDirectory gives its own list.
+    protected volatile List<Configurator> configurators = Collections.emptyList();
     protected GovernanceRuleRepository ruleRepository;
 
     protected Set<String> securityKey = new HashSet<>();
@@ -90,7 +93,9 @@ public abstract class AbstractConfiguratorListener implements ConfigurationListe
         }
 
         if (event.getChangeType().equals(ConfigChangeType.DELETED)) {
-            configurators.clear();
+            // Replace instead of clearing in place: other threads may still be
+            // iterating the previous list while applying overrides.
+            configurators = Collections.emptyList();
         } else {
             // ADDED or MODIFIED
             if (!genConfiguratorsFromRawRule(event.getContent())) {
@@ -122,7 +127,10 @@ public abstract class AbstractConfiguratorListener implements ConfigurationListe
                 .map(url -> url.removeParameters(securityKey))
                 .map(url -> url.setScopeModel(moduleModel))
                 .collect(Collectors.toList());
-        configurators = Configurator.toConfigurators(safeUrls).orElse(configurators);
+        // A rule that parses to no configurators (for example configs: []) means
+        // the overrides were removed, so clear them instead of keeping the
+        // previous ones in effect.
+        configurators = Configurator.toConfigurators(safeUrls).orElse(Collections.emptyList());
         return true;
     }
 
