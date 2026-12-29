@@ -314,10 +314,11 @@ public abstract class AbstractMetadataReport implements MetadataReport {
                         String data = JsonUtils.toJson(serviceDefinition);
                         doStoreProviderMetadata(providerMetadataIdentifier, data);
                         saveProperties(providerMetadataIdentifier, data, true, !syncReport);
+                        metadataReportRetry.reportStored(providerMetadataIdentifier);
                     } catch (Exception e) {
                         // retry again. If failed again, throw exception.
                         failedReports.put(providerMetadataIdentifier, serviceDefinition);
-                        metadataReportRetry.startRetryTask();
+                        metadataReportRetry.startRetryTask(providerMetadataIdentifier);
                         logger.error(
                                 PROXY_FAILED_EXPORT_SERVICE,
                                 "",
@@ -356,10 +357,11 @@ public abstract class AbstractMetadataReport implements MetadataReport {
             String data = JsonUtils.toJson(serviceParameterMap);
             doStoreConsumerMetadata(consumerMetadataIdentifier, data);
             saveProperties(consumerMetadataIdentifier, data, true, !syncReport);
+            metadataReportRetry.reportStored(consumerMetadataIdentifier);
         } catch (Exception e) {
             // retry again. If failed again, throw exception.
             failedReports.put(consumerMetadataIdentifier, serviceParameterMap);
-            metadataReportRetry.startRetryTask();
+            metadataReportRetry.startRetryTask(consumerMetadataIdentifier);
             logger.error(
                     PROXY_FAILED_EXPORT_SERVICE,
                     "",
@@ -497,6 +499,11 @@ public abstract class AbstractMetadataReport implements MetadataReport {
                 Executors.newScheduledThreadPool(0, new NamedThreadFactory("DubboMetadataReportRetryTimer", true));
         volatile ScheduledFuture retryScheduledFuture;
         final AtomicInteger retryCounter = new AtomicInteger(0);
+        private volatile boolean destroyed;
+        // Identifiers already queued when the current cycle started; guarded by retryCounter.
+        private final Set<MetadataIdentifier> cycleIdentifiers = ConcurrentHashMap.newKeySet();
+        // Failures first queued while a cycle was already running; guarded by retryCounter.
+        private final Set<MetadataIdentifier> queuedDuringCycle = ConcurrentHashMap.newKeySet();
         // retry task schedule period
         long retryPeriod;
         // if no failed report, wait how many times to run retry task.
@@ -509,48 +516,94 @@ public abstract class AbstractMetadataReport implements MetadataReport {
             this.retryLimit = retryTimes;
         }
 
-        void startRetryTask() {
-            if (retryScheduledFuture == null) {
-                synchronized (retryCounter) {
-                    if (retryScheduledFuture == null) {
-                        retryScheduledFuture = retryExecutor.scheduleWithFixedDelay(
-                                () -> {
-                                    // Check and connect to the metadata
-                                    try {
-                                        int times = retryCounter.incrementAndGet();
-                                        logger.info("start to retry task for metadata report. retry times:" + times);
-                                        if (retry() && times > retryTimesIfNonFail) {
-                                            cancelRetryTask();
-                                        }
-                                        if (times > retryLimit) {
-                                            cancelRetryTask();
-                                        }
-                                    } catch (Throwable t) { // Defensive fault tolerance
-                                        logger.error(
-                                                COMMON_UNEXPECTED_EXCEPTION,
-                                                "",
-                                                "",
-                                                "Unexpected error occur at failed retry, cause: " + t.getMessage(),
-                                                t);
-                                    }
-                                },
-                                500,
-                                retryPeriod,
-                                TimeUnit.MILLISECONDS);
-                    }
+        void startRetryTask(MetadataIdentifier identifier) {
+            synchronized (retryCounter) {
+                if (destroyed) {
+                    return;
+                }
+                if (retryScheduledFuture == null) {
+                    scheduleRetryTask();
+                } else if (!cycleIdentifiers.contains(identifier)) {
+                    // A failure first queued mid-cycle has not had a full cycle of
+                    // retries yet, so limit cancellation must not strand it.
+                    queuedDuringCycle.add(identifier);
                 }
             }
         }
 
-        void cancelRetryTask() {
-            if (retryScheduledFuture != null) {
-                retryScheduledFuture.cancel(false);
+        void reportStored(MetadataIdentifier identifier) {
+            synchronized (retryCounter) {
+                cycleIdentifiers.remove(identifier);
+                queuedDuringCycle.remove(identifier);
             }
-            retryExecutor.shutdown();
+        }
+
+        // Must be called while holding the retryCounter lock.
+        private void scheduleRetryTask() {
+            cycleIdentifiers.clear();
+            cycleIdentifiers.addAll(failedReports.keySet());
+            queuedDuringCycle.clear();
+            retryScheduledFuture = retryExecutor.scheduleWithFixedDelay(
+                    () -> {
+                        // Check and connect to the metadata
+                        try {
+                            int times = retryCounter.incrementAndGet();
+                            logger.info("start to retry task for metadata report. retry times:" + times);
+                            if (retry() && times > retryTimesIfNonFail) {
+                                cancelRetryTask(false);
+                            } else if (times > retryLimit) {
+                                cancelRetryTask(true);
+                            }
+                        } catch (Throwable t) { // Defensive fault tolerance
+                            logger.error(
+                                    COMMON_UNEXPECTED_EXCEPTION,
+                                    "",
+                                    "",
+                                    "Unexpected error occur at failed retry, cause: " + t.getMessage(),
+                                    t);
+                        }
+                    },
+                    500,
+                    retryPeriod,
+                    TimeUnit.MILLISECONDS);
+        }
+
+        /**
+         * Cancels the current retry cycle so that a later failed report can start a fresh
+         * one. The retry executor stays alive until {@link #destroy()}.
+         *
+         * @param limitReached whether the cycle ends because the retry limit was exhausted;
+         *                     a cycle that ends with failed reports queued during it (or an
+         *                     idle cycle with new failed reports already queued) restarts
+         *                     immediately instead of dropping them, while reports that have
+         *                     exhausted the limit are not retried again
+         */
+        void cancelRetryTask(boolean limitReached) {
+            synchronized (retryCounter) {
+                if (retryScheduledFuture != null) {
+                    retryScheduledFuture.cancel(false);
+                    retryScheduledFuture = null;
+                }
+                retryCounter.set(0);
+                boolean queuedWorkRemains = queuedDuringCycle.stream().anyMatch(failedReports::containsKey);
+                if (!destroyed && (queuedWorkRemains || (!limitReached && !failedReports.isEmpty()))) {
+                    scheduleRetryTask();
+                } else {
+                    cycleIdentifiers.clear();
+                    queuedDuringCycle.clear();
+                }
+            }
         }
 
         void destroy() {
-            cancelRetryTask();
+            synchronized (retryCounter) {
+                destroyed = true;
+                if (retryScheduledFuture != null) {
+                    retryScheduledFuture.cancel(false);
+                    retryScheduledFuture = null;
+                }
+                retryExecutor.shutdown();
+            }
         }
 
         /**
