@@ -18,9 +18,14 @@ package org.apache.dubbo.common.config.configcenter;
 
 import org.apache.dubbo.common.URL;
 
+import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -38,6 +43,7 @@ import static org.apache.dubbo.common.config.configcenter.DynamicConfiguration.D
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
  * {@link AbstractDynamicConfiguration} Test
@@ -196,5 +202,119 @@ class AbstractDynamicConfigurationTest {
         String group = null;
         assertEquals(configuration.removeConfig(key, group), configuration.doRemoveConfig(key, group));
         assertFalse(configuration.removeConfig(key, group));
+    }
+
+    /**
+     * A {@code getConfig} call that times out must not leave its task running on the
+     * (by default single-threaded) workers pool, otherwise every following config-center
+     * operation queues behind the timed-out one and times out as well.
+     */
+    @Test
+    void testGetConfigTimeoutCancelsRunningTask() throws Exception {
+        BlockingDynamicConfiguration blocking = new BlockingDynamicConfiguration();
+        try {
+            assertNull(blocking.getConfig(BlockingDynamicConfiguration.SLEEP_KEY, DEFAULT_GROUP, 200));
+            // The timed-out task must have been cancelled, so the worker is free again.
+            assertEquals("value-fast", blocking.getConfig("fast", DEFAULT_GROUP, 3000));
+        } finally {
+            blocking.close();
+        }
+    }
+
+    /**
+     * A task that is still queued when its caller times out must never run afterwards:
+     * the caller has already been told the operation failed, so executing it later
+     * (for example a queued publish) would be a surprise side effect.
+     */
+    @Test
+    void testGetConfigTimeoutCancelsQueuedTask() throws Exception {
+        BlockingDynamicConfiguration blocking = new BlockingDynamicConfiguration();
+        try {
+            AtomicReference<String> firstResult = new AtomicReference<>();
+            Thread first = new Thread(() ->
+                    firstResult.set(blocking.getConfig(BlockingDynamicConfiguration.LATCH_KEY, DEFAULT_GROUP, 30000)));
+            first.start();
+            assertTrue(blocking.started.await(5, TimeUnit.SECONDS));
+
+            // The single worker is busy, so this call stays queued and times out.
+            assertNull(blocking.getConfig("queued", DEFAULT_GROUP, 200));
+
+            blocking.release.countDown();
+            first.join(5000);
+            assertEquals("value-" + BlockingDynamicConfiguration.LATCH_KEY, firstResult.get());
+
+            // Flush the worker queue, then check the timed-out task never executed.
+            assertEquals("value-fast", blocking.getConfig("fast", DEFAULT_GROUP, 3000));
+            assertFalse(blocking.executedKeys.contains("queued"));
+        } finally {
+            blocking.release.countDown();
+            blocking.close();
+        }
+    }
+
+    /**
+     * Interrupting the calling thread must cancel the submitted task and restore the
+     * interrupt flag instead of silently swallowing it.
+     */
+    @Test
+    void testGetConfigInterruptCancelsTaskAndRestoresFlag() throws Exception {
+        BlockingDynamicConfiguration blocking = new BlockingDynamicConfiguration();
+        try {
+            AtomicBoolean interruptedAfterReturn = new AtomicBoolean();
+            AtomicReference<String> result = new AtomicReference<>();
+            Thread caller = new Thread(() -> {
+                result.set(blocking.getConfig(BlockingDynamicConfiguration.LATCH_KEY, DEFAULT_GROUP, 30000));
+                interruptedAfterReturn.set(Thread.currentThread().isInterrupted());
+            });
+            caller.start();
+            assertTrue(blocking.started.await(5, TimeUnit.SECONDS));
+
+            caller.interrupt();
+            caller.join(5000);
+
+            assertFalse(caller.isAlive());
+            assertNull(result.get());
+            assertTrue(interruptedAfterReturn.get());
+            // The interrupted call's task must have been cancelled, freeing the worker.
+            assertEquals("value-fast", blocking.getConfig("fast", DEFAULT_GROUP, 3000));
+        } finally {
+            blocking.release.countDown();
+            blocking.close();
+        }
+    }
+
+    private static class BlockingDynamicConfiguration extends AbstractDynamicConfiguration {
+
+        static final String SLEEP_KEY = "sleep";
+        static final String LATCH_KEY = "latch";
+
+        final CountDownLatch started = new CountDownLatch(1);
+        final CountDownLatch release = new CountDownLatch(1);
+        final List<String> executedKeys = new CopyOnWriteArrayList<>();
+
+        BlockingDynamicConfiguration() {
+            super(null);
+        }
+
+        @Override
+        protected String doGetConfig(String key, String group) throws Exception {
+            executedKeys.add(key);
+            if (SLEEP_KEY.equals(key)) {
+                started.countDown();
+                Thread.sleep(6000);
+            } else if (LATCH_KEY.equals(key)) {
+                started.countDown();
+                release.await(30, TimeUnit.SECONDS);
+            }
+            return "value-" + key;
+        }
+
+        @Override
+        protected void doClose() {}
+
+        @Override
+        protected boolean doRemoveConfig(String key, String group) {
+            return false;
+        }
     }
 }

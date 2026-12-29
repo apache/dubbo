@@ -205,15 +205,31 @@ public abstract class AbstractDynamicConfiguration implements DynamicConfigurati
      */
     protected final <V> V execute(Callable<V> task, long timeout) {
         V value = null;
+        Future<V> future = null;
         try {
-
             if (timeout < 1) { // less or equal 0
                 value = task.call();
             } else {
-                Future<V> future = workersThreadPool.submit(task);
+                future = workersThreadPool.submit(task);
                 value = future.get(timeout, TimeUnit.MILLISECONDS);
             }
+        } catch (InterruptedException e) {
+            // The caller gave up waiting: cancel the task so it neither keeps the
+            // (by default single) worker busy nor runs later as a stale operation,
+            // and restore the interrupt flag for the caller.
+            if (future != null) {
+                future.cancel(true);
+            }
+            Thread.currentThread().interrupt();
+            if (logger.isErrorEnabled()) {
+                logger.error(COMMON_UNEXPECTED_EXCEPTION, "", "", e.getMessage(), e);
+            }
         } catch (Exception e) {
+            // On timeout the caller is told the operation failed, so the task must be
+            // cancelled instead of being left running or queued on the workers pool.
+            if (future != null) {
+                future.cancel(true);
+            }
             if (logger.isErrorEnabled()) {
                 logger.error(COMMON_UNEXPECTED_EXCEPTION, "", "", e.getMessage(), e);
             }
