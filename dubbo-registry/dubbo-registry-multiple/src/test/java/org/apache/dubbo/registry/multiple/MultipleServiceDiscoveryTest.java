@@ -38,6 +38,7 @@ import java.util.Map;
 
 import com.google.common.collect.Sets;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 import org.mockito.Mockito;
 
 import static org.apache.dubbo.common.constants.CommonConstants.REVISION_KEY;
@@ -98,6 +99,51 @@ public class MultipleServiceDiscoveryTest {
         } catch (IllegalAccessException e) {
             throw new RuntimeException(e);
         }
+    }
+
+    @Test
+    public void testRemoveServiceInstancesChangedListener() throws Exception {
+        ApplicationModel applicationModel = ApplicationModel.defaultModel();
+        applicationModel.getApplicationConfigManager().setApplication(new ApplicationConfig("app2"));
+        String multipleUrl = String.format(
+                "multiple://mock-registry:2181?reference-registry=%s&child.a1=%s&child.a2=%s&check=false",
+                mockZkAddress, mockZkAddress, mockZkAddress);
+        URL url = URL.valueOf(multipleUrl);
+        url.setScopeModel(applicationModel);
+        MultipleServiceDiscovery multipleServiceDiscovery = new MultipleServiceDiscovery(url);
+        Field serviceDiscoveriesField = MultipleServiceDiscovery.class.getDeclaredField("serviceDiscoveries");
+        serviceDiscoveriesField.setAccessible(true);
+        ServiceDiscovery firstChild = Mockito.mock(ServiceDiscovery.class);
+        ServiceDiscovery secondChild = Mockito.mock(ServiceDiscovery.class);
+        Map<String, ServiceDiscovery> mockServiceDiscoveries = new HashMap<>();
+        mockServiceDiscoveries.put("child.a1", firstChild);
+        mockServiceDiscoveries.put("child.a2", secondChild);
+        serviceDiscoveriesField.set(multipleServiceDiscovery, mockServiceDiscoveries);
+
+        ServiceInstancesChangedListener listener = multipleServiceDiscovery.createListener(Sets.newHashSet("app1"));
+        multipleServiceDiscovery.addServiceInstancesChangedListener(listener);
+
+        ArgumentCaptor<ServiceInstancesChangedListener> firstCaptor =
+                ArgumentCaptor.forClass(ServiceInstancesChangedListener.class);
+        ArgumentCaptor<ServiceInstancesChangedListener> secondCaptor =
+                ArgumentCaptor.forClass(ServiceInstancesChangedListener.class);
+        Mockito.verify(firstChild).addServiceInstancesChangedListener(firstCaptor.capture());
+        Mockito.verify(secondChild).addServiceInstancesChangedListener(secondCaptor.capture());
+
+        multipleServiceDiscovery.removeServiceInstancesChangedListener(listener);
+
+        Mockito.verify(firstChild).removeServiceInstancesChangedListener(firstCaptor.getValue());
+        Mockito.verify(secondChild).removeServiceInstancesChangedListener(secondCaptor.getValue());
+
+        // Removing again must not remove the child listeners a second time.
+        multipleServiceDiscovery.removeServiceInstancesChangedListener(listener);
+        Mockito.verify(firstChild, Mockito.times(1)).removeServiceInstancesChangedListener(firstCaptor.getValue());
+        Mockito.verify(secondChild, Mockito.times(1)).removeServiceInstancesChangedListener(secondCaptor.getValue());
+
+        // The same listener can be registered again after removal.
+        multipleServiceDiscovery.addServiceInstancesChangedListener(listener);
+        Mockito.verify(firstChild, Mockito.times(2)).addServiceInstancesChangedListener(Mockito.any());
+        Mockito.verify(secondChild, Mockito.times(2)).addServiceInstancesChangedListener(Mockito.any());
     }
 
     static List<ServiceInstance> buildInstances(List<Object> rawURls) {

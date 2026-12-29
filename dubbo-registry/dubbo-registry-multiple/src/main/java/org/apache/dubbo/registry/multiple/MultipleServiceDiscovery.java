@@ -112,6 +112,21 @@ public class MultipleServiceDiscovery implements ServiceDiscovery {
     }
 
     @Override
+    public void removeServiceInstancesChangedListener(ServiceInstancesChangedListener listener)
+            throws IllegalArgumentException {
+        if (!(listener instanceof MultiServiceInstancesChangedListener)) {
+            return;
+        }
+        MultiServiceInstancesChangedListener multiListener = (MultiServiceInstancesChangedListener) listener;
+        for (String registryKey : serviceDiscoveries.keySet()) {
+            SingleServiceInstancesChangedListener singleListener = multiListener.removeSingleListener(registryKey);
+            if (singleListener != null) {
+                serviceDiscoveries.get(registryKey).removeServiceInstancesChangedListener(singleListener);
+            }
+        }
+    }
+
+    @Override
     public ServiceInstancesChangedListener createListener(Set<String> serviceNames) {
         return new MultiServiceInstancesChangedListener(serviceNames, this);
     }
@@ -233,6 +248,10 @@ public class MultipleServiceDiscovery implements ServiceDiscovery {
         public SingleServiceInstancesChangedListener getAndComputeIfAbsent(
                 String registryKey, Function<String, SingleServiceInstancesChangedListener> func) {
             return ConcurrentHashMapUtils.computeIfAbsent(singleListenerMap, registryKey, func);
+        }
+
+        public SingleServiceInstancesChangedListener removeSingleListener(String registryKey) {
+            return singleListenerMap.remove(registryKey);
         }
     }
 
