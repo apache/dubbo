@@ -31,6 +31,7 @@ import org.apache.dubbo.rpc.model.ApplicationModel;
 import org.apache.dubbo.rpc.model.FrameworkModel;
 
 import java.util.Collection;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.FutureTask;
@@ -379,6 +380,23 @@ class ConfigManagerTest {
         }
     }
 
+    // In the Turkish locale "override".toUpperCase() is "OVERRİDE", which is not a ConfigMode constant.
+    @Test
+    void testConfigModeUnderTurkishLocale() {
+        Locale defaultLocale = Locale.getDefault();
+        Locale.setDefault(Locale.forLanguageTag("tr-TR"));
+        try {
+            System.setProperty(DUBBO_CONFIG_MODE, "override");
+            ApplicationModel.reset();
+            ConfigManager configManager = ApplicationModel.defaultModel().getApplicationConfigManager();
+            Assertions.assertEquals(ConfigMode.OVERRIDE, configManager.getConfigMode());
+        } finally {
+            Locale.setDefault(defaultLocale);
+            System.clearProperty(DUBBO_CONFIG_MODE);
+            ApplicationModel.reset();
+        }
+    }
+
     @Test
     void testGetConfigByIdOrName() {
         RegistryConfig registryConfig = new RegistryConfig();
@@ -472,6 +490,24 @@ class ConfigManagerTest {
             System.clearProperty("dubbo.protocols.rest2.port");
             System.clearProperty("dubbo.applications.app1.name");
             System.clearProperty("dubbo.applications.app2.name");
+        }
+    }
+
+    @Test
+    void testLoadConfigsOfTypeFromOsStyleEnvKeys() {
+        try {
+            System.setProperty("DUBBO_REGISTRIES_REGISTRY1_ADDRESS", "zookeeper://127.0.0.1:2181");
+            System.setProperty("DUBBO_REGISTRIES_REGISTRY2_ADDRESS", "nacos://127.0.0.1:8848");
+            configManager.loadConfigsOfTypeFromProps(RegistryConfig.class);
+            Collection<RegistryConfig> registries = configManager.getRegistries();
+            Assertions.assertEquals(2, registries.size());
+            Assertions.assertTrue(
+                    registries.stream().anyMatch(config -> "zookeeper://127.0.0.1:2181".equals(config.getAddress())));
+            Assertions.assertTrue(
+                    registries.stream().anyMatch(config -> "nacos://127.0.0.1:8848".equals(config.getAddress())));
+        } finally {
+            System.clearProperty("DUBBO_REGISTRIES_REGISTRY1_ADDRESS");
+            System.clearProperty("DUBBO_REGISTRIES_REGISTRY2_ADDRESS");
         }
     }
 
