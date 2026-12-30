@@ -53,4 +53,26 @@ class TracingConfigTest {
             ApplicationModel.reset();
         }
     }
+
+    @Test
+    void testKebabCaseWinsOverCamelCaseForSameNestedProperty() {
+        try {
+            System.setProperty(
+                    "dubbo.tracing.tracing-exporter.zipkin-config.endpoint", "http://localhost:9411/api/v2/spans");
+            System.setProperty("dubbo.tracing.tracingExporter.zipkinConfig.endpoint", "http://localhost:9999/camel");
+            ApplicationModel.reset();
+
+            TracingConfig tracingConfig = new TracingConfig();
+            tracingConfig.refresh();
+
+            assertNotNull(tracingConfig.getTracingExporter().getZipkinConfig());
+            assertEquals(
+                    "http://localhost:9411/api/v2/spans",
+                    tracingConfig.getTracingExporter().getZipkinConfig().getEndpoint());
+        } finally {
+            System.clearProperty("dubbo.tracing.tracing-exporter.zipkin-config.endpoint");
+            System.clearProperty("dubbo.tracing.tracingExporter.zipkinConfig.endpoint");
+            ApplicationModel.reset();
+        }
+    }
 }
