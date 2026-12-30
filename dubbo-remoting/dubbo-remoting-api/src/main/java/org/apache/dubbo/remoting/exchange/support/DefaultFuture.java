@@ -520,6 +520,10 @@ public class DefaultFuture extends CompletableFuture<Object> {
                 try {
                     executor.execute(() -> notifyTimeout(future, timerFiredNanos));
                 } catch (RejectedExecutionException e) {
+                    if (executor instanceof ThreadlessExecutor && executor.isShutdown()) {
+                        notifyTimeout(future, timerFiredNanos);
+                        return;
+                    }
                     notifyExecutionError(future, e);
                     throw e;
                 }
