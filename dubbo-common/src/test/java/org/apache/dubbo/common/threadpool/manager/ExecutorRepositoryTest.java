@@ -17,6 +17,7 @@
 package org.apache.dubbo.common.threadpool.manager;
 
 import org.apache.dubbo.common.URL;
+import org.apache.dubbo.config.ApplicationConfig;
 import org.apache.dubbo.rpc.model.ApplicationModel;
 import org.apache.dubbo.rpc.model.FrameworkModel;
 
@@ -29,6 +30,7 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
+import static org.apache.dubbo.common.constants.CommonConstants.EXECUTOR_MANAGEMENT_MODE_DEFAULT;
 import static org.awaitility.Awaitility.await;
 
 class ExecutorRepositoryTest {
@@ -66,6 +68,27 @@ class ExecutorRepositoryTest {
         Assertions.assertEquals(executorService, executorRepository.getExecutor(url));
         executorService.shutdown();
         Assertions.assertNotEquals(executorService, executorRepository.getExecutor(url));
+    }
+
+    @Test
+    void testGetExecutorSupportResolvesExecutorForItsOwnUrl() {
+        ApplicationConfig applicationConfig = new ApplicationConfig("executor-support-test");
+        applicationConfig.setExecutorManagementMode(EXECUTOR_MANAGEMENT_MODE_DEFAULT);
+        applicationModel.getApplicationConfigManager().setApplication(applicationConfig);
+        executorRepository = ExecutorRepository.getInstance(applicationModel);
+
+        URL firstUrl = URL.valueOf("dubbo://127.0.0.1:23456/TestService", applicationModel);
+        URL secondUrl = URL.valueOf("dubbo://127.0.0.1:23457/TestService", applicationModel);
+        ExecutorService firstExecutor = executorRepository.createExecutorIfAbsent(firstUrl);
+        ExecutorService secondExecutor = executorRepository.createExecutorIfAbsent(secondUrl);
+        Assertions.assertNotSame(firstExecutor, secondExecutor);
+
+        Assertions.assertSame(
+                firstExecutor, executorRepository.getExecutorSupport(firstUrl).getExecutor(null));
+        // The support for the second port must dispatch to the second port's pool,
+        // not to the pool of whichever URL was asked for first.
+        Assertions.assertSame(
+                secondExecutor, executorRepository.getExecutorSupport(secondUrl).getExecutor(null));
     }
 
     @Test
