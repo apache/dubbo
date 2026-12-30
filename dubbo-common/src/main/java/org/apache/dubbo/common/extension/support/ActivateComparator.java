@@ -117,10 +117,24 @@ public class ActivateComparator implements Comparator<Class<?>> {
         if (a1.order > a2.order) {
             return 1;
         } else if (a1.order == a2.order) {
-            return o1.getSimpleName().compareTo(o2.getSimpleName()) > 0 ? 1 : -1;
+            return compareByName(o1, o2);
         } else {
             return -1;
         }
+    }
+
+    /**
+     * Deterministic tie-break for classes with the same order. The simple name is compared first
+     * to keep the established filter ordering, and the fully qualified name breaks the remaining
+     * tie between classes that share a simple name, so the comparison stays antisymmetric instead
+     * of returning the same sign in both directions.
+     */
+    private static int compareByName(Class<?> o1, Class<?> o2) {
+        int bySimpleName = o1.getSimpleName().compareTo(o2.getSimpleName());
+        if (bySimpleName != 0) {
+            return bySimpleName;
+        }
+        return o1.getName().compareTo(o2.getName());
     }
 
     private Class<?> findSpi(Class<?> clazz) {

@@ -55,8 +55,15 @@ public class WrapperComparator implements Comparator<Object> {
 
         int n1 = a1.order;
         int n2 = a2.order;
-        // never return 0 even if n1 equals n2, otherwise, o1 and o2 will override each other in collection like HashSet
-        return n1 > n2 ? 1 : -1;
+        if (n1 != n2) {
+            return n1 > n2 ? 1 : -1;
+        }
+        // When the order is the same, compare the class name so that the result is deterministic
+        // regardless of the input order and the comparison stays antisymmetric. Returning a
+        // constant here would make compare(a, b) and compare(b, a) agree, which violates the
+        // Comparator contract and leaves the wrapping order up to the iteration order of the
+        // wrapper class set.
+        return clazz1.getName().compareTo(clazz2.getName());
     }
 
     @SuppressWarnings("deprecation")
