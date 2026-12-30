@@ -387,7 +387,8 @@ public abstract class AbstractTripleClientStream extends AbstractStream implemen
 
     @Override
     public boolean isReady() {
-        Channel channel = streamChannelFuture.getNow();
+        TripleStreamChannelFuture future = streamChannelFuture;
+        Channel channel = future == null ? null : future.getNow();
         if (channel == null) {
             return false;
         }

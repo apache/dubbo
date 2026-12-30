@@ -16,6 +16,7 @@
  */
 package org.apache.dubbo.rpc;
 
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
@@ -69,6 +70,50 @@ class AsyncRpcResultTest {
             assertFalse(future.cancel(false));
             assertFalse(source.isCancelled());
             assertEquals("done", future.get(1, TimeUnit.SECONDS));
+        } finally {
+            RpcContext.removeContext();
+        }
+    }
+
+    @Test
+    void recoverWithContextReplacesFutureAndCompatibleFuture() throws Exception {
+        try {
+            RpcInvocation invocation = new RpcInvocation();
+            invocation.setInvokeMode(InvokeMode.ASYNC);
+            CompletableFuture<AppResponse> source = new CompletableFuture<>();
+            FutureContext.getContext().setCompatibleFuture(source);
+            AsyncRpcResult result = new AsyncRpcResult(source, invocation);
+            result.recoverWithContext((response, error) -> error == null ? response : new AppResponse("recovered"));
+            source.completeExceptionally(new IllegalStateException("failed"));
+            assertEquals(
+                    "recovered",
+                    result.getResponseFuture().get(1, TimeUnit.SECONDS).getValue());
+            assertSame(result.getResponseFuture(), FutureContext.getContext().getCompatibleCompletableFuture());
+            assertFalse(
+                    FutureContext.getContext().getCompatibleCompletableFuture().isCompletedExceptionally());
+        } finally {
+            RpcContext.removeContext();
+        }
+    }
+
+    @Test
+    void recoverWithContextPreservesCancellation() {
+        try {
+            RpcInvocation invocation = new RpcInvocation();
+            invocation.setInvokeMode(InvokeMode.ASYNC);
+            CompletableFuture<AppResponse> source = new CompletableFuture<>();
+            AsyncRpcResult result = new AsyncRpcResult(source, invocation);
+            result.recoverWithContext((response, error) -> {
+                if (error instanceof CancellationException) {
+                    throw (CancellationException) error;
+                }
+                return response;
+            });
+            assertTrue(result.getResponseFuture().cancel(true));
+            assertTrue(result.getResponseFuture().isCancelled());
+            assertTrue(source.isCancelled());
+            assertThrows(CancellationException.class, () -> result.getResponseFuture()
+                    .join());
         } finally {
             RpcContext.removeContext();
         }
