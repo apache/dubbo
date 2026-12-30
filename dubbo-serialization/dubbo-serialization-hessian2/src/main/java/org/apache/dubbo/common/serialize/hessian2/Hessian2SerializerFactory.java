@@ -21,10 +21,12 @@ import org.apache.dubbo.common.utils.DefaultSerializeClassChecker;
 import java.io.InputStream;
 import java.io.Serializable;
 
+import com.alibaba.com.caucho.hessian.io.CalendarHandle;
 import com.alibaba.com.caucho.hessian.io.Deserializer;
 import com.alibaba.com.caucho.hessian.io.InputStreamDeserializer;
 import com.alibaba.com.caucho.hessian.io.JavaDeserializer;
 import com.alibaba.com.caucho.hessian.io.JavaSerializer;
+import com.alibaba.com.caucho.hessian.io.LocaleHandle;
 import com.alibaba.com.caucho.hessian.io.RecordDeserializer;
 import com.alibaba.com.caucho.hessian.io.RecordUtil;
 import com.alibaba.com.caucho.hessian.io.Serializer;
@@ -44,7 +46,16 @@ public class Hessian2SerializerFactory extends SerializerFactory {
 
     @Override
     public Class<?> loadSerializedClass(String className) throws ClassNotFoundException {
-        return defaultSerializeClassChecker.loadClass(getClassLoader(), className);
+        try {
+            return defaultSerializeClassChecker.loadClass(getClassLoader(), className);
+        } catch (ClassNotFoundException e) {
+            // These JDK value types use Hessian handles that an isolated application may not see.
+            if (LocaleHandle.class.getName().equals(className)
+                    || CalendarHandle.class.getName().equals(className)) {
+                return defaultSerializeClassChecker.loadClass(SerializerFactory.class.getClassLoader(), className);
+            }
+            throw e;
+        }
     }
 
     @Override

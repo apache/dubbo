@@ -21,14 +21,15 @@ import org.apache.dubbo.common.io.Bytes;
 import org.apache.dubbo.common.logger.ErrorTypeAwareLogger;
 import org.apache.dubbo.common.logger.LoggerFactory;
 import org.apache.dubbo.common.ssl.AuthPolicy;
-import org.apache.dubbo.common.ssl.CertManager;
 import org.apache.dubbo.common.ssl.ProviderCert;
 import org.apache.dubbo.remoting.ChannelHandler;
 import org.apache.dubbo.remoting.Constants;
 import org.apache.dubbo.remoting.api.ProtocolDetector;
+import org.apache.dubbo.remoting.api.ServerProtocolGuard;
 import org.apache.dubbo.remoting.api.WireProtocol;
 import org.apache.dubbo.remoting.buffer.ChannelBuffer;
 import org.apache.dubbo.remoting.transport.netty4.ssl.SslContexts;
+import org.apache.dubbo.remoting.transport.netty4.ssl.TlsHandshakeFailureLogger;
 
 import javax.net.ssl.SSLSession;
 
@@ -46,6 +47,7 @@ import io.netty.handler.ssl.ApplicationProtocolNegotiationHandler;
 import io.netty.handler.ssl.SslContext;
 import io.netty.handler.ssl.SslHandler;
 import io.netty.handler.ssl.SslHandshakeCompletionEvent;
+import io.netty.handler.timeout.IdleStateEvent;
 import io.netty.util.AttributeKey;
 
 import static org.apache.dubbo.common.constants.LoggerCodeConstants.CONFIG_SSL_CONNECT_INSECURE;
@@ -55,6 +57,7 @@ public class NettyPortUnificationServerHandler extends ByteToMessageDecoder {
 
     private static final ErrorTypeAwareLogger LOGGER =
             LoggerFactory.getErrorTypeAwareLogger(NettyPortUnificationServerHandler.class);
+    private static final TlsHandshakeFailureLogger TLS_FAILURES = new TlsHandshakeFailureLogger(LOGGER);
     private final URL url;
     private final ChannelHandler handler;
     private final boolean detectSsl;
@@ -86,10 +89,18 @@ public class NettyPortUnificationServerHandler extends ByteToMessageDecoder {
                 "",
                 "Unexpected exception from downstream before protocol detected.",
                 cause);
+        ctx.close();
     }
 
     @Override
     public void userEventTriggered(ChannelHandlerContext ctx, Object evt) throws Exception {
+        // This handler removes itself once the protocol is detected, so it only sees idle events of connections
+        // that have not sent enough bytes to pick a protocol. After detection the protocol's handlers decide.
+        if (evt instanceof IdleStateEvent) {
+            LOGGER.info("IdleStateEvent triggered before protocol detected, close channel {}", ctx.channel());
+            ctx.close();
+            return;
+        }
         if (evt instanceof SslHandshakeCompletionEvent) {
             SslHandshakeCompletionEvent handshakeEvent = (SslHandshakeCompletionEvent) evt;
             if (handshakeEvent.isSuccess()) {
@@ -98,12 +109,7 @@ public class NettyPortUnificationServerHandler extends ByteToMessageDecoder {
                 LOGGER.info("TLS negotiation succeed with session: " + session);
                 ctx.channel().attr(SSL_SESSION_KEY).set(session);
             } else {
-                LOGGER.error(
-                        INTERNAL_ERROR,
-                        "",
-                        "",
-                        "TLS negotiation failed when trying to accept new connection.",
-                        handshakeEvent.cause());
+                TLS_FAILURES.log(INTERNAL_ERROR, "Port unification TLS handshake failed", handshakeEvent.cause());
                 ctx.close();
             }
         }
@@ -119,12 +125,19 @@ public class NettyPortUnificationServerHandler extends ByteToMessageDecoder {
             return;
         }
 
-        CertManager certManager =
-                url.getOrDefaultFrameworkModel().getBeanFactory().getBean(CertManager.class);
         ProviderCert providerConnectionConfig =
-                certManager.getProviderConnectionConfig(url, ctx.channel().remoteAddress());
+                SslContexts.getServerCertificate(url, ctx.channel().remoteAddress());
 
         if (providerConnectionConfig != null && canDetectSsl(in)) {
+            if (!providerConnectionConfig.isTlsEnabled()) {
+                if (isSsl(in)) {
+                    in.clear();
+                    ctx.close();
+                    return;
+                }
+                detectProtocol(ctx, url, channel, in);
+                return;
+            }
             if (isSsl(in)) {
                 enableSsl(ctx, providerConnectionConfig);
                 return;
@@ -154,8 +167,8 @@ public class NettyPortUnificationServerHandler extends ByteToMessageDecoder {
 
     private void enableSsl(ChannelHandlerContext ctx, ProviderCert providerConnectionConfig) {
         ChannelPipeline p = ctx.pipeline();
-        SslContext sslContext = SslContexts.buildServerSslContext(providerConnectionConfig);
-        p.addLast("ssl", sslContext.newHandler(ctx.alloc()));
+        SslContext sslContext = SslContexts.buildServerSslContext(url, providerConnectionConfig);
+        p.addLast("ssl", SslContexts.newServerSslHandler(url, sslContext, ctx.alloc()));
         p.addLast(
                 "unificationA",
                 new NettyPortUnificationServerHandler(url, false, protocols, handler, urlMapper, handlerMapper));
@@ -200,6 +213,11 @@ public class NettyPortUnificationServerHandler extends ByteToMessageDecoder {
                 case UNRECOGNIZED:
                     continue;
                 case RECOGNIZED:
+                    for (ServerProtocolGuard guard : url.getOrDefaultFrameworkModel()
+                            .getExtensionLoader(ServerProtocolGuard.class)
+                            .getActivateExtensions()) {
+                        guard.check(url, result);
+                    }
                     ChannelHandler localHandler = this.handlerMapper.getOrDefault(name, handler);
                     URL localURL = this.urlMapper.getOrDefault(name, url);
                     channel.setUrl(localURL);

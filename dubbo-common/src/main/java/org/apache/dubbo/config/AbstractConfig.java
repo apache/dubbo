@@ -59,6 +59,7 @@ import java.util.Arrays;
 import java.util.Collection;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
@@ -272,26 +273,27 @@ public abstract class AbstractConfig implements Serializable {
 
     protected static String extractPropertyName(String setter) {
         String propertyName = setter.substring("set".length());
-        propertyName = propertyName.substring(0, 1).toLowerCase() + propertyName.substring(1);
+        propertyName = propertyName.substring(0, 1).toLowerCase(Locale.ROOT) + propertyName.substring(1);
         return propertyName;
     }
 
     private static String calculatePropertyToGetter(String name) {
-        return "get" + name.substring(0, 1).toUpperCase() + name.substring(1);
+        return "get" + name.substring(0, 1).toUpperCase(Locale.ROOT) + name.substring(1);
     }
 
     private static String calculatePropertyToSetter(String name) {
-        return "set" + name.substring(0, 1).toUpperCase() + name.substring(1);
+        return "set" + name.substring(0, 1).toUpperCase(Locale.ROOT) + name.substring(1);
     }
 
     private static String calculatePropertyFromGetter(String name) {
         int i = name.startsWith("get") ? 3 : 2;
-        return StringUtils.camelToSplitName(name.substring(i, i + 1).toLowerCase() + name.substring(i + 1), ".");
+        return StringUtils.camelToSplitName(
+                name.substring(i, i + 1).toLowerCase(Locale.ROOT) + name.substring(i + 1), ".");
     }
 
     private static String calculateAttributeFromGetter(String getter) {
         int i = getter.startsWith("get") ? 3 : 2;
-        return getter.substring(i, i + 1).toLowerCase() + getter.substring(i + 1);
+        return getter.substring(i, i + 1).toLowerCase(Locale.ROOT) + getter.substring(i + 1);
     }
 
     private static void invokeSetParameters(Class c, Object o, Map map) {
@@ -524,7 +526,8 @@ public abstract class AbstractConfig implements Serializable {
                     }
                     String setter = calculatePropertyToSetter(property);
                     Object value = method.invoke(annotation);
-                    if (value != null && !value.equals(method.getDefaultValue())) {
+                    // Annotation array members are returned as defensive copies, including empty defaults.
+                    if (value != null && !Objects.deepEquals(value, method.getDefaultValue())) {
                         Class<?> parameterType = ReflectUtils.getBoxedClass(method.getReturnType());
                         if ("filter".equals(property) || "listener".equals(property)) {
                             parameterType = String.class;
@@ -805,7 +808,7 @@ public abstract class AbstractConfig implements Serializable {
                 String propertyName = extractPropertyName(method.getName());
 
                 // if config mode is OVERRIDE_IF_ABSENT and property has set, skip
-                if (overrideIfAbsent && isPropertySet(methods, propertyName)) {
+                if (overrideIfAbsent && isPropertySet(obj, methods, propertyName)) {
                     continue;
                 }
 
@@ -922,8 +925,13 @@ public abstract class AbstractConfig implements Serializable {
             } else if (isNestedSetter(obj, method)) {
                 try {
                     Class<?> clazz = method.getParameterTypes()[0];
-                    Object inner = clazz.getDeclaredConstructor().newInstance();
                     String fieldName = MethodUtils.extractFieldName(method);
+                    // Preserve programmatic settings (including array allowlists) absent from the flat properties.
+                    Method getter = findGetMethod(methods, calculatePropertyToGetter(fieldName));
+                    Object inner = getter == null ? null : getter.invoke(obj);
+                    if (inner == null) {
+                        inner = clazz.getDeclaredConstructor().newInstance();
+                    }
                     Map<String, String> subProperties = ConfigurationUtils.getSubProperties(properties, fieldName);
                     InmemoryConfiguration subPropsConfiguration = new InmemoryConfiguration(subProperties);
                     assignProperties(inner, environment, subProperties, subPropsConfiguration, configMode);
@@ -938,14 +946,14 @@ public abstract class AbstractConfig implements Serializable {
         }
     }
 
-    private boolean isPropertySet(List<Method> methods, String propertyName) {
+    private boolean isPropertySet(Object target, List<Method> methods, String propertyName) {
         try {
             String getterName = calculatePropertyToGetter(propertyName);
             Method getterMethod = findGetMethod(methods, getterName);
             if (getterMethod == null) {
                 return false;
             }
-            Object oldOne = getterMethod.invoke(this);
+            Object oldOne = getterMethod.invoke(target);
             if (oldOne != null) {
                 return true;
             }
@@ -979,7 +987,8 @@ public abstract class AbstractConfig implements Serializable {
 
     private boolean isIgnoredAttribute(Class<?> clazz, String propertyName) {
         Method getter = null;
-        String capitalizePropertyName = propertyName.substring(0, 1).toUpperCase() + propertyName.substring(1);
+        String capitalizePropertyName =
+                propertyName.substring(0, 1).toUpperCase(Locale.ROOT) + propertyName.substring(1);
         try {
             getter = clazz.getMethod("get" + capitalizePropertyName);
         } catch (NoSuchMethodException e) {

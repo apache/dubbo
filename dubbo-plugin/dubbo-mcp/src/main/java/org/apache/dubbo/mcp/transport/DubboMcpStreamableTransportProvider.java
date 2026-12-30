@@ -24,6 +24,7 @@ import org.apache.dubbo.common.utils.CollectionUtils;
 import org.apache.dubbo.common.utils.IOUtils;
 import org.apache.dubbo.common.utils.StringUtils;
 import org.apache.dubbo.mcp.McpConstant;
+import org.apache.dubbo.remoting.http12.HttpHeaderNames;
 import org.apache.dubbo.remoting.http12.HttpMethods;
 import org.apache.dubbo.remoting.http12.HttpRequest;
 import org.apache.dubbo.remoting.http12.HttpResponse;
@@ -38,6 +39,7 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -49,6 +51,7 @@ import io.modelcontextprotocol.spec.McpStreamableServerTransport;
 import io.modelcontextprotocol.spec.McpStreamableServerTransportProvider;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
+import reactor.util.concurrent.Queues;
 
 import static org.apache.dubbo.common.constants.LoggerCodeConstants.COMMON_UNEXPECTED_EXCEPTION;
 
@@ -117,9 +120,12 @@ public class DubboMcpStreamableTransportProvider implements McpStreamableServerT
 
     @Override
     public Mono<Void> closeGracefully() {
-        return Flux.fromIterable(sessions.values())
-                .flatMap(McpStreamableServerSession::closeGracefully)
-                .then();
+        return Mono.using(
+                () -> sessions,
+                active -> Flux.fromIterable(active.values())
+                        .flatMapDelayError(session -> Mono.defer(session::closeGracefully), Queues.SMALL_BUFFER_SIZE, 1)
+                        .then(),
+                ExpiringMap::clear);
     }
 
     public void handleRequest(StreamObserver<ServerSentEvent<byte[]>> responseObserver) {
@@ -272,9 +278,20 @@ public class DubboMcpStreamableTransportProvider implements McpStreamableServerT
                     responseObserver.onCompleted();
                 }
             }
-        } else {
-            // Send initial notification for new connection
-            session.sendNotification("tools").subscribe();
+        } else if (responseObserver != null) {
+            // Let Triple write the SSE headers. Setting them on HttpResponse would make
+            // HttpContextCallbackFilter return an HttpResult and complete the GET.
+            var stream = session.listeningStream(new DubboMcpSessionTransport(responseObserver, objectMapper));
+            try {
+                // Flush the SSE headers without inventing a JSON-RPC notification.
+                responseObserver.onNext(
+                        ServerSentEvent.<byte[]>builder().comment("connected").build());
+                // A late cancellation must only close the GET that registered this listener.
+                RpcContext.getCancellationContext().addListener(context -> stream.close());
+            } catch (RuntimeException e) {
+                stream.close();
+                throw e;
+            }
         }
     }
 
@@ -329,7 +346,7 @@ public class DubboMcpStreamableTransportProvider implements McpStreamableServerT
                 try {
                     McpSchema.InitializeResult initResult = init.initResult().block();
 
-                    response.setHeader("Content-Type", MediaType.APPLICATION_JSON.getName());
+                    response.setHeader(HttpHeaderNames.CONTENT_TYPE.getName(), MediaType.APPLICATION_JSON.getName());
                     response.setHeader(SESSION_ID_HEADER, session.getId());
                     response.setStatus(HttpStatus.OK.getCode());
 
@@ -421,10 +438,9 @@ public class DubboMcpStreamableTransportProvider implements McpStreamableServerT
                 }
             } else if (message instanceof McpSchema.JSONRPCRequest) {
                 // For streaming responses, we need to return SSE
-                response.setHeader("Content-Type", MediaType.TEXT_EVENT_STREAM.getName());
-                response.setHeader("Cache-Control", "no-cache");
-                response.setHeader("Connection", "keep-alive");
-                response.setHeader("Access-Control-Allow-Origin", "*");
+                response.setHeader(HttpHeaderNames.CONTENT_TYPE.getName(), MediaType.TEXT_EVENT_STREAM.getName());
+                response.setHeader(HttpHeaderNames.CACHE_CONTROL.getName(), "no-cache");
+                response.setHeader("access-control-allow-origin", "*");
 
                 // Handle request stream
                 DubboMcpSessionTransport sessionTransport =
@@ -530,6 +546,8 @@ public class DubboMcpStreamableTransportProvider implements McpStreamableServerT
 
         private final ObjectMapper JSON;
 
+        private final AtomicBoolean closed = new AtomicBoolean();
+
         private final StreamObserver<ServerSentEvent<byte[]>> responseObserver;
 
         public DubboMcpSessionTransport(
@@ -540,7 +558,8 @@ public class DubboMcpStreamableTransportProvider implements McpStreamableServerT
 
         @Override
         public void close() {
-            if (responseObserver != null) {
+            // Session shutdown and request cancellation can both close the same GET.
+            if (responseObserver != null && closed.compareAndSet(false, true)) {
                 responseObserver.onCompleted();
             }
         }

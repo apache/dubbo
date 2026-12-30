@@ -42,6 +42,18 @@ public abstract class AbstractReferenceConfig extends AbstractInterfaceConfig {
 
     private static final long serialVersionUID = -2786526984373031126L;
 
+    private String contentType;
+
+    /** Preferred Triple request media type. An unset value preserves legacy transport defaults. */
+    @Parameter(excluded = true)
+    public String getContentType() {
+        return contentType;
+    }
+
+    public void setContentType(String contentType) {
+        this.contentType = contentType;
+    }
+
     // ======== Reference config default values, will take effect if reference's attribute is not set  ========
 
     /**

@@ -22,9 +22,11 @@ import java.util.List;
 
 import io.netty.channel.ChannelHandler;
 import io.netty.channel.ChannelHandlerContext;
+import io.netty.channel.ChannelInboundHandlerAdapter;
 import io.netty.handler.codec.http.FullHttpRequest;
 import io.netty.handler.codec.http.HttpHeaders;
 import io.netty.handler.codec.http.HttpServerUpgradeHandler;
+import io.netty.handler.timeout.IdleStateEvent;
 
 public class WebSocketServerUpgradeCodec implements HttpServerUpgradeHandler.UpgradeCodec {
 
@@ -46,6 +48,9 @@ public class WebSocketServerUpgradeCodec implements HttpServerUpgradeHandler.Upg
     @Override
     public boolean prepareUpgradeResponse(
             ChannelHandlerContext ctx, FullHttpRequest upgradeRequest, HttpHeaders upgradeHeaders) {
+        // The handlers added below end up behind NettyServerHandler, which closes the connection on an idle event.
+        // Added first, while ctx (the HttpServerUpgradeHandler, itself an HttpObjectAggregator) is still there.
+        ctx.pipeline().addAfter(ctx.name(), null, new IdleEventFilter());
         if (shouldRemoveChannelHandlers != null) {
             for (Class<? extends ChannelHandler> shouldRemoveChannelHandler : shouldRemoveChannelHandlers) {
                 ctx.pipeline().remove(shouldRemoveChannelHandler);
@@ -61,4 +66,18 @@ public class WebSocketServerUpgradeCodec implements HttpServerUpgradeHandler.Upg
 
     @Override
     public void upgradeTo(ChannelHandlerContext ctx, FullHttpRequest upgradeRequest) {}
+
+    /**
+     * A WebSocket connection carries one call for its whole life, so it is kept open however long the call stays
+     * quiet instead of being closed as idle.
+     */
+    private static final class IdleEventFilter extends ChannelInboundHandlerAdapter {
+
+        @Override
+        public void userEventTriggered(ChannelHandlerContext ctx, Object evt) throws Exception {
+            if (!(evt instanceof IdleStateEvent)) {
+                super.userEventTriggered(ctx, evt);
+            }
+        }
+    }
 }

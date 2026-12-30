@@ -16,6 +16,7 @@
  */
 package org.apache.dubbo.config.spring.beans.factory.annotation;
 
+import org.apache.dubbo.common.utils.NetUtils;
 import org.apache.dubbo.config.bootstrap.DubboBootstrap;
 import org.apache.dubbo.config.spring.ServiceBean;
 import org.apache.dubbo.config.spring.api.HelloService;
@@ -33,6 +34,8 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.config.ConfigurableListableBeanFactory;
 import org.springframework.test.annotation.DirtiesContext;
 import org.springframework.test.context.ContextConfiguration;
+import org.springframework.test.context.DynamicPropertyRegistry;
+import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.test.context.TestPropertySource;
 import org.springframework.test.context.junit.jupiter.SpringExtension;
 
@@ -59,6 +62,12 @@ import static org.springframework.test.annotation.DirtiesContext.ClassMode.AFTER
         })
 @EnableDubbo(scanBasePackages = "${provider.package}")
 class ServiceAnnotationPostProcessorTest {
+
+    @DynamicPropertySource
+    static void protocolPort(DynamicPropertyRegistry properties) {
+        int port = NetUtils.getAvailablePort();
+        properties.add(ServiceAnnotationTestConfiguration.TEST_PORT_PROPERTY, () -> port);
+    }
 
     @BeforeAll
     public static void setUp() {

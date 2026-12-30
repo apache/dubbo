@@ -304,6 +304,18 @@ class NetUtilsTest {
     }
 
     @Test
+    void testMatchIpRangeMatchWhenIpv4LoopbackAndLinkLocal() throws UnknownHostException {
+        // Loopback and link-local hosts are still IPv4: patterns must match them
+        // instead of treating the host as IPv6 (which threw / never matched).
+        assertTrue(NetUtils.matchIpRange("127.0.0.*", "127.0.0.1", 90));
+        assertTrue(NetUtils.matchIpRange("127.0.0.1", "127.0.0.1", 90));
+        assertTrue(NetUtils.matchIpRange("127.0.0.1-10", "127.0.0.1", 90));
+        assertFalse(NetUtils.matchIpRange("127.0.0.2-10", "127.0.0.1", 90));
+        assertTrue(NetUtils.matchIpRange("169.254.*.*", "169.254.1.2", 90));
+        assertFalse(NetUtils.matchIpRange("169.254.2.*", "169.254.1.2", 90));
+    }
+
+    @Test
     void testMatchIpRangeMatchWhenIpv6() throws UnknownHostException {
         assertTrue(NetUtils.matchIpRange("*.*.*.*", "192.168.1.63", 90));
         assertTrue(NetUtils.matchIpRange("234e:0:4567:0:0:0:3d:*", "234e:0:4567::3d:ff", 90));

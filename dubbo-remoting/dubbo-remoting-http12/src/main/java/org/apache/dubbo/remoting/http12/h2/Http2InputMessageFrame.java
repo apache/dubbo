@@ -28,14 +28,44 @@ public final class Http2InputMessageFrame implements Http2InputMessage {
 
     private final boolean endStream;
 
+    private final int dataLength;
+
+    private final int flowControlledBytes;
+
     public Http2InputMessageFrame(InputStream body, boolean endStream) {
         this(-1L, body, endStream);
     }
 
     public Http2InputMessageFrame(long streamId, InputStream body, boolean endStream) {
+        this(streamId, body, endStream, -1, -1);
+    }
+
+    public Http2InputMessageFrame(InputStream body, boolean endStream, int dataLength, int flowControlledBytes) {
+        this(-1L, body, endStream, dataLength, flowControlledBytes);
+    }
+
+    public Http2InputMessageFrame(
+            long streamId, InputStream body, boolean endStream, int dataLength, int flowControlledBytes) {
+        if (dataLength < -1
+                || flowControlledBytes < -1
+                || (dataLength >= 0 && flowControlledBytes >= 0 && flowControlledBytes < dataLength)) {
+            throw new IllegalArgumentException("Invalid HTTP/2 DATA length evidence");
+        }
         this.streamId = streamId;
         this.body = body;
         this.endStream = endStream;
+        this.dataLength = dataLength;
+        this.flowControlledBytes = flowControlledBytes;
+    }
+
+    @Override
+    public int getDataLength() {
+        return dataLength;
+    }
+
+    @Override
+    public int getFlowControlledBytes() {
+        return flowControlledBytes;
     }
 
     @Override

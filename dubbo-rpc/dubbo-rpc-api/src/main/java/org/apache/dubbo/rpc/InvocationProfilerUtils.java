@@ -16,6 +16,7 @@
  */
 package org.apache.dubbo.rpc;
 
+import org.apache.dubbo.common.diagnostics.DiagnosticSpan;
 import org.apache.dubbo.common.profiler.Profiler;
 import org.apache.dubbo.common.profiler.ProfilerEntry;
 import org.apache.dubbo.common.profiler.ProfilerSwitch;
@@ -51,7 +52,9 @@ public class InvocationProfilerUtils {
     public static void enterProfiler(Invocation invocation, String message) {
         Object fromInvocation = invocation.get(Profiler.PROFILER_KEY);
         if (fromInvocation instanceof ProfilerEntry) {
-            invocation.put(Profiler.PROFILER_KEY, Profiler.enter((ProfilerEntry) fromInvocation, message));
+            invocation.put(
+                    Profiler.PROFILER_KEY,
+                    Profiler.enter((ProfilerEntry) fromInvocation, diagnosticMessage(invocation, message)));
         }
     }
 
@@ -64,8 +67,15 @@ public class InvocationProfilerUtils {
             } catch (Exception ignore) {
 
             }
-            invocation.put(Profiler.PROFILER_KEY, Profiler.enter((ProfilerEntry) fromInvocation, message));
+            invocation.put(
+                    Profiler.PROFILER_KEY,
+                    Profiler.enter((ProfilerEntry) fromInvocation, diagnosticMessage(invocation, message)));
         }
+    }
+
+    private static String diagnosticMessage(Invocation invocation, String message) {
+        DiagnosticSpan span = invocation.getDiagnosticSpan();
+        return span == null ? message : message + " [diagnosticId=" + span.getId() + "]";
     }
 
     public static void releaseProfiler(Invocation invocation) {

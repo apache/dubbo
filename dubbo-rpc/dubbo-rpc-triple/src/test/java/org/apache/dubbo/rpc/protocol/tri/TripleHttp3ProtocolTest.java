@@ -28,6 +28,7 @@ import org.apache.dubbo.rpc.Protocol;
 import org.apache.dubbo.rpc.ProxyFactory;
 import org.apache.dubbo.rpc.model.ApplicationModel;
 import org.apache.dubbo.rpc.model.ConsumerModel;
+import org.apache.dubbo.rpc.model.FrameworkModel;
 import org.apache.dubbo.rpc.model.ModuleServiceRepository;
 import org.apache.dubbo.rpc.model.ProviderModel;
 import org.apache.dubbo.rpc.model.ServiceDescriptor;
@@ -41,10 +42,22 @@ import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
 
+import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
 class TripleHttp3ProtocolTest {
+
+    /**
+     * This test enables HTTP/3 and installs an {@link SslConfig} on the shared default
+     * {@link ApplicationModel}. Other tests in the same JVM that reuse that model would otherwise inherit
+     * both settings (e.g. {@code TripleClientConnectionLossTest} would dial a plain-TCP server over QUIC/TLS
+     * and time out), so the result would depend on the class execution order.
+     */
+    @AfterAll
+    static void tearDownAll() {
+        FrameworkModel.destroyAll();
+    }
 
     @Test
     void testDemoProtocol() throws Exception {

@@ -42,6 +42,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.ConcurrentHashMap;
 
 import static java.util.Optional.ofNullable;
 import static org.apache.dubbo.config.AbstractConfig.getTagName;
@@ -57,6 +58,8 @@ public class ConfigManager extends AbstractConfigManager implements ApplicationE
     public static final String NAME = "config";
     public static final String BEAN_NAME = "dubboConfigManager";
     public static final String DUBBO_CONFIG_MODE = ConfigKeys.DUBBO_CONFIG_MODE;
+
+    private final ConcurrentHashMap<String, Object> protocolLocks = new ConcurrentHashMap<>();
 
     public ConfigManager(ApplicationModel applicationModel) {
         super(
@@ -213,22 +216,39 @@ public class ConfigManager extends AbstractConfigManager implements ApplicationE
             return protocol.get();
         }
 
-        // Avoiding default protocol configuration overriding custom protocol configuration
-        // due to `getOrAddProtocol` being called when they are not loaded
-        idOrName = idOrName + ".default";
-        protocol = getProtocol(idOrName);
-        if (protocol.isPresent()) {
-            return protocol.get();
-        }
+        synchronized (protocolLocks.computeIfAbsent(idOrName, key -> new Object())) {
+            // Recheck both names under the per-protocol lock; another thread may have
+            // registered an explicit or default protocol while this thread was waiting.
+            protocol = getProtocol(idOrName);
+            if (protocol.isPresent()) {
+                return protocol.get();
+            }
 
-        ProtocolConfig protocolConfig = addConfig(new ProtocolConfig(idOrName));
+            // Avoiding default protocol configuration overriding custom protocol configuration
+            // due to `getOrAddProtocol` being called when they are not loaded
+            String defaultName = idOrName + ".default";
+            protocol = getProtocol(defaultName);
+            if (protocol.isPresent()) {
+                return protocol.get();
+            }
 
-        // addProtocol triggers refresh when other protocols exist in the ConfigManager.
-        // so refresh is only done when ProtocolConfig is not refreshed.
-        if (!protocolConfig.isRefreshed()) {
+            // Initialize against the owning application and publish only after refresh succeeds,
+            // so concurrent callers never observe a partially initialized default.
+            ProtocolConfig protocolConfig = new ProtocolConfig(applicationModel, defaultName);
             protocolConfig.refresh();
+
+            // Recheck in case an explicit protocol config was registered during refresh.
+            protocol = getProtocol(idOrName);
+            if (protocol.isPresent()) {
+                return protocol.get();
+            }
+            protocol = getProtocol(defaultName);
+            if (protocol.isPresent()) {
+                return protocol.get();
+            }
+
+            return addConfig(protocolConfig);
         }
-        return protocolConfig;
     }
 
     public List<ProtocolConfig> getDefaultProtocols() {

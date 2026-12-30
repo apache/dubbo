@@ -17,10 +17,12 @@
 package org.apache.dubbo.registry;
 
 import org.apache.dubbo.common.URL;
+import org.apache.dubbo.common.diagnostics.RegistryPushTrace;
 import org.apache.dubbo.common.logger.ErrorTypeAwareLogger;
 import org.apache.dubbo.common.logger.LoggerFactory;
 import org.apache.dubbo.common.threadpool.manager.FrameworkExecutorRepository;
 
+import java.util.Collections;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -34,9 +36,9 @@ public abstract class RegistryNotifier {
 
     private static final ErrorTypeAwareLogger logger = LoggerFactory.getErrorTypeAwareLogger(RegistryNotifier.class);
     private volatile long lastExecuteTime;
-    private volatile long lastEventTime;
     private final URL url;
-    private Object rawAddresses;
+    private volatile PendingNotification pending;
+    private long notificationId;
     private long delayTime;
 
     // should delay notify or not
@@ -65,11 +67,8 @@ public abstract class RegistryNotifier {
     }
 
     public synchronized void notify(Object rawAddresses) {
-        this.rawAddresses = rawAddresses;
         long notifyTime = System.currentTimeMillis();
-        this.lastEventTime = notifyTime;
-
-        long delta = (System.currentTimeMillis() - lastExecuteTime) - delayTime;
+        long delta = (notifyTime - lastExecuteTime) - delayTime;
 
         // more than 10 calls && next execute time is in the future
         boolean delay = shouldDelay.get() && delta < 0;
@@ -83,22 +82,32 @@ public abstract class RegistryNotifier {
                         "Notification scheduler is off, no notifications are sent. Registry URL:  " + url);
             }
             return;
-        } else if (delay) {
-            scheduler.schedule(new NotificationTask(this, notifyTime), -delta, TimeUnit.MILLISECONDS);
-        } else {
-            // check if more than 10 calls
-            if (!shouldDelay.get() && executeTime.incrementAndGet() > DEFAULT_DELAY_EXECUTE_TIMES) {
-                shouldDelay.set(true);
-            }
-            scheduler.submit(new NotificationTask(this, notifyTime));
         }
+
+        long requestedDelay = delay ? -delta : 0;
+        PendingNotification current =
+                new PendingNotification(++notificationId, rawAddresses, System.nanoTime(), requestedDelay);
+        pending = current;
+        NotificationTask task = new NotificationTask(this, current.id);
         try {
-            while (this.lastEventTime == System.currentTimeMillis()) {
-                // wait to let event time refresh
-                Thread.sleep(1);
+            if (delay) {
+                scheduler.schedule(task, requestedDelay, TimeUnit.MILLISECONDS);
+            } else {
+                // check if more than 10 calls
+                if (!shouldDelay.get() && executeTime.incrementAndGet() > DEFAULT_DELAY_EXECUTE_TIMES) {
+                    shouldDelay.set(true);
+                }
+                scheduler.submit(task);
             }
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
+        } catch (RuntimeException e) {
+            clear(current);
+            throw e;
+        }
+    }
+
+    private synchronized void clear(PendingNotification notification) {
+        if (pending == notification) {
+            pending = null;
         }
     }
 
@@ -113,29 +122,77 @@ public abstract class RegistryNotifier {
      */
     protected abstract void doNotify(Object rawAddresses);
 
+    private static final class PendingNotification {
+        private final long id;
+        private final Object addresses;
+        private final long queuedAtNanos;
+        private final long requestedDelayMillis;
+        private final RegistryPushTrace trace;
+
+        private PendingNotification(long id, Object addresses, long queuedAtNanos, long requestedDelayMillis) {
+            this.id = id;
+            this.addresses = addresses;
+            this.queuedAtNanos = queuedAtNanos;
+            this.requestedDelayMillis = requestedDelayMillis;
+            this.trace = RegistryPushTrace.current();
+        }
+    }
+
     public static class NotificationTask implements Runnable {
         private final RegistryNotifier listener;
-        private final long time;
+        private final long notificationId;
 
-        public NotificationTask(RegistryNotifier listener, long time) {
+        public NotificationTask(RegistryNotifier listener, long notificationId) {
             this.listener = listener;
-            this.time = time;
+            this.notificationId = notificationId;
         }
 
         @Override
         public void run() {
-            try {
-                if (this.time == listener.lastEventTime) {
-                    listener.doNotify(listener.rawAddresses);
-                    listener.lastExecuteTime = System.currentTimeMillis();
-                    synchronized (listener) {
-                        if (this.time == listener.lastEventTime) {
-                            listener.rawAddresses = null;
-                        }
-                    }
+            PendingNotification notification = listener.pending;
+            if (notification == null || notification.id != notificationId) {
+                if (logger.isDebugEnabled()) {
+                    logger.debug("Registry notification {} was superseded", notificationId);
                 }
+                return;
+            }
+            long started = System.nanoTime();
+            boolean success = false;
+            try {
+                if (notification.trace != null) {
+                    notification.trace.record(
+                            "notification.dispatch",
+                            "pending",
+                            "",
+                            Collections.singletonMap(
+                                    "queueMicros",
+                                    TimeUnit.NANOSECONDS.toMicros(started - notification.queuedAtNanos)));
+                }
+                RegistryPushTrace.run(notification.trace, () -> listener.doNotify(notification.addresses));
+                listener.lastExecuteTime = System.currentTimeMillis();
+                success = true;
             } catch (Throwable t) {
                 logger.error(REGISTRY_FAILED_NOTIFY_EVENT, "", "", "Error occurred when notify directory. ", t);
+            } finally {
+                listener.clear(notification);
+                if (notification.trace != null) {
+                    notification.trace.record(
+                            "notification.complete",
+                            success ? "success" : "failure",
+                            success ? "" : "NOTIFICATION_FAILED",
+                            Collections.emptyMap());
+                }
+                if (logger.isDebugEnabled()) {
+                    logger.debug(
+                            "Registry notification {} at {} completed. Queue wait={} ms, scheduled delay={} ms, "
+                                    + "refresh={} ms, success={}",
+                            notificationId,
+                            listener.url.getAddress(),
+                            TimeUnit.NANOSECONDS.toMillis(started - notification.queuedAtNanos),
+                            notification.requestedDelayMillis,
+                            TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started),
+                            success);
+                }
             }
         }
     }

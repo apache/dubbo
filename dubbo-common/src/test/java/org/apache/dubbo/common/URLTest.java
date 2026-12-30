@@ -17,6 +17,7 @@
 package org.apache.dubbo.common;
 
 import org.apache.dubbo.common.url.component.ServiceConfigURL;
+import org.apache.dubbo.common.url.component.URLAddress;
 import org.apache.dubbo.common.utils.CollectionUtils;
 import org.apache.dubbo.common.utils.SystemPropertyConfigUtils;
 
@@ -1130,6 +1131,31 @@ class URLTest {
         assertEquals("[2408:4004:194:8896:3e8a:82ae:814a:398]", url.getHost());
         assertEquals(20881, url.getPort());
         assertEquals("apache", url.getParameter("name"));
+    }
+
+    @Test
+    void testIpV6BracketedWithoutPort() {
+        URL url = URL.valueOf("dubbo://[::1]/com.foo.Bar?name=apache");
+        assertEquals("[::1]", url.getHost());
+        assertEquals(0, url.getPort());
+        assertEquals("com.foo.Bar", url.getPath());
+        assertEquals("apache", url.getParameter("name"));
+
+        URL noPath = URL.valueOf("dubbo://[2001:db8::1]");
+        assertEquals("[2001:db8::1]", noPath.getHost());
+        assertEquals(0, noPath.getPort());
+
+        URLAddress address = URLAddress.parse("[::1]", "dubbo", false);
+        assertEquals("[::1]", address.getHost());
+        assertEquals(0, address.getPort());
+
+        URLAddress pathAddress = URLAddress.parse("dubbo://[::1]/com.foo.Bar", "dubbo", false);
+        assertEquals("[::1]", pathAddress.getHost());
+        assertEquals(0, pathAddress.getPort());
+
+        assertEquals("[::1]:2181", URL.appendDefaultPort("[::1]", 2181));
+        assertEquals("[::1]:2181", URL.appendDefaultPort("[::1]:0", 2181));
+        assertEquals("[::1]:20880", URL.appendDefaultPort("[::1]:20880", 2181));
     }
 
     @Test

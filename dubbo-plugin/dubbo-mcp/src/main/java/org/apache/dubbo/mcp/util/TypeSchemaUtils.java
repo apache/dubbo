@@ -72,11 +72,11 @@ public final class TypeSchemaUtils {
         }
 
         if (javaType.isEnum()) {
-            Object[] enumConstants = javaType.getEnumConstants();
+            Enum<?>[] enumConstants = (Enum<?>[]) javaType.getEnumConstants();
             List<String> enumValues = new ArrayList<>();
             if (enumConstants != null) {
-                for (Object enumConstant : enumConstants) {
-                    enumValues.add(enumConstant.toString());
+                for (Enum<?> enumConstant : enumConstants) {
+                    enumValues.add(enumConstant.name());
                 }
             }
             return builder.type(JsonSchemaType.STRING_SCHEMA.getJsonSchemaType())

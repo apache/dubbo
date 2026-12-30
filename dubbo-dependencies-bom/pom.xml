@@ -99,7 +99,7 @@
     <httpclient_version>4.5.14</httpclient_version>
     <httpcore_version>4.4.16</httpcore_version>
     <fastjson_version>1.2.83_noneautotype</fastjson_version>
-    <fastjson2_version>2.0.62</fastjson2_version>
+    <fastjson2_version>2.0.66</fastjson2_version>
     <zookeeper_version>3.7.2</zookeeper_version>
     <curator_version>5.9.0</curator_version>
     <curator_test_version>2.12.0</curator_test_version>
@@ -191,7 +191,7 @@
     <byte-buddy.version>1.15.1</byte-buddy.version>
     <prometheus-client.version>0.16.0</prometheus-client.version>
 
-    <revision>3.3.7-SNAPSHOT</revision>
+    <revision>3.3.8-SNAPSHOT</revision>
   </properties>
 
   <dependencyManagement>
@@ -873,6 +873,11 @@
         <version>${seata.version}</version>
       </dependency>
       <!-- grpc related dependencies -->
+      <dependency>
+        <groupId>io.grpc</groupId>
+        <artifactId>grpc-xds</artifactId>
+        <version>${grpc.version}</version>
+      </dependency>
       <dependency>
         <groupId>io.grpc</groupId>
         <artifactId>grpc-core</artifactId>

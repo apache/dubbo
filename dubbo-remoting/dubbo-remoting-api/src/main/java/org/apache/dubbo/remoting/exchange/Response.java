@@ -16,6 +16,8 @@
  */
 package org.apache.dubbo.remoting.exchange;
 
+import org.apache.dubbo.common.diagnostics.DiagnosticSpan;
+
 import static org.apache.dubbo.common.constants.CommonConstants.HEARTBEAT_EVENT;
 
 public class Response {
@@ -81,6 +83,15 @@ public class Response {
     public static final byte SERVER_THREADPOOL_EXHAUSTED_ERROR = 100;
 
     private long mId = 0;
+    private transient DiagnosticSpan diagnosticSpan;
+
+    public void setDiagnosticSpan(DiagnosticSpan span) {
+        diagnosticSpan = span;
+    }
+
+    public DiagnosticSpan getDiagnosticSpan() {
+        return diagnosticSpan;
+    }
 
     private String mVersion;
 

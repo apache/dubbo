@@ -531,6 +531,28 @@ public class MetadataInfo implements Serializable {
                     null);
             this.url = url;
             Map<String, String> params = extractServiceParams(url, filters);
+            if ("tri".equals(url.getProtocol())
+                    && url.getServiceModel() != null
+                    && url.getServiceModel().getServiceMetadata() != null) {
+                Object snapshot =
+                        url.getServiceModel().getServiceMetadata().getAttribute("tri.capabilities." + url.getPort());
+                if (snapshot instanceof Map) {
+                    // Raw scope settings are local policy. Publish only the effective wire capabilities.
+                    params.keySet()
+                            .removeIf(k -> k.equals("tri.provider.content-types")
+                                    || k.equals("tri.protocol.content-types")
+                                    || k.equals("tri.content-types")
+                                    || k.endsWith(".tri.content-types")
+                                    || k.equals("tri.content-types.h1")
+                                    || k.equals("tri.content-types.h2")
+                                    || k.endsWith(".tri.content-types.h1")
+                                    || k.endsWith(".tri.content-types.h2")
+                                    || k.equals("tri.serializations")
+                                    || k.endsWith(".tri.serializations")
+                                    || k.equals("tri.http1.port"));
+                    ((Map<?, ?>) snapshot).forEach((key, value) -> params.put((String) key, (String) value));
+                }
+            }
             // initialize method params caches.
             this.methodParams = URLParam.initMethodParameters(params);
             this.consumerMethodParams = URLParam.initMethodParameters(consumerParams);

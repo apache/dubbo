@@ -40,6 +40,7 @@ import io.netty.handler.codec.http3.Http3;
 import io.netty.handler.codec.http3.Http3ClientConnectionHandler;
 import io.netty.handler.codec.quic.QuicChannel;
 import io.netty.handler.codec.quic.QuicChannelBootstrap;
+import io.netty.handler.codec.quic.QuicSslContext;
 import io.netty.util.concurrent.Future;
 import io.netty.util.concurrent.GenericFutureListener;
 
@@ -66,8 +67,10 @@ public final class NettyHttp3ConnectionClient extends AbstractNettyConnectionCli
 
     @Override
     protected void initBootstrap() throws Exception {
+        URL url = getUrl();
+        QuicSslContext quicSslContext = Http3SslContexts.buildClientSslContext(url);
         io.netty.channel.ChannelHandler codec = Http3Helper.configCodec(Http3.newQuicClientCodecBuilder(), getUrl())
-                .sslContext(Http3SslContexts.buildClientSslContext(getUrl()))
+                .sslEngineProvider(q -> quicSslContext.newEngine(q.alloc(), url.getHost(), url.getPort()))
                 .build();
         io.netty.channel.Channel nettyDatagramChannel = new Bootstrap()
                 .option(ChannelOption.CONNECT_TIMEOUT_MILLIS, getConnectTimeout())
@@ -86,15 +89,16 @@ public final class NettyHttp3ConnectionClient extends AbstractNettyConnectionCli
         nettyDatagramChannel.closeFuture().addListener(channelFuture -> datagramChannel.set(null));
 
         NettyConnectionHandler connectionHandler = new NettyConnectionHandler(this);
+        Http3GoAwayHandler goAwayHandler = new Http3GoAwayHandler(connectionHandler);
         bootstrap = QuicChannel.newBootstrap(nettyDatagramChannel)
                 .handler(new ChannelInitializer<QuicChannel>() {
                     @Override
                     protected void initChannel(QuicChannel ch) {
                         ChannelPipeline pipeline = ch.pipeline();
-                        pipeline.addLast(new Http3ClientConnectionHandler());
+                        pipeline.addLast(new Http3ClientConnectionHandler(goAwayHandler, null, null, null, true));
                         pipeline.addLast(Constants.CONNECTION_HANDLER_NAME, connectionHandler);
                         pipelineConfigurator.accept(pipeline);
-                        ch.closeFuture().addListener(channelFuture -> clearNettyChannel());
+                        ch.closeFuture().addListener(channelFuture -> onDisconnected(ch));
                     }
                 })
                 .remoteAddress(getConnectAddress());

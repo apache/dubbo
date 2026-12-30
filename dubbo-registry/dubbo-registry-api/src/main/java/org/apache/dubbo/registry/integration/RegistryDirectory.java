@@ -202,6 +202,7 @@ public class RegistryDirectory<T> extends DynamicDirectory<T> {
         if (isDestroyed()) {
             return;
         }
+        diagnostics.received(urls, "interface");
 
         Map<String, List<URL>> categoryUrls = urls.stream()
                 .filter(Objects::nonNull)
@@ -300,6 +301,7 @@ public class RegistryDirectory<T> extends DynamicDirectory<T> {
                             "Service" + serviceKey
                                     + " received empty address list with no EMPTY protocol set, trigger empty protection.");
 
+                    diagnostics.rejected("EMPTY_PROTECTION_USING_CACHE", invokerUrls.size());
                     invokerUrls.addAll(localCachedInvokerUrls);
                 }
             } else {
@@ -308,6 +310,7 @@ public class RegistryDirectory<T> extends DynamicDirectory<T> {
                 this.cachedInvokerUrls = localCachedInvokerUrls;
             }
             if (invokerUrls.isEmpty()) {
+                diagnostics.rejected("EMPTY_WITHOUT_CACHE", 0);
                 return;
             }
 
@@ -334,8 +337,10 @@ public class RegistryDirectory<T> extends DynamicDirectory<T> {
                         new LinkedHashMap<>(Math.round(1 + localUrlInvokerMap.size() / DEFAULT_HASHMAP_LOAD_FACTOR));
                 localUrlInvokerMap.forEach(oldUrlInvokerMap::put);
             }
+            long conversionStarted = System.nanoTime();
             Map<URL, Invoker<T>> newUrlInvokerMap =
                     toInvokers(oldUrlInvokerMap, invokerUrls); // Translate url list to Invoker map
+            diagnostics.converted(invokerUrls.size(), newUrlInvokerMap.size(), conversionStarted);
 
             /*
              * If the calculation is wrong, it is not processed.
@@ -346,6 +351,7 @@ public class RegistryDirectory<T> extends DynamicDirectory<T> {
              *
              */
             if (CollectionUtils.isEmptyMap(newUrlInvokerMap)) {
+                diagnostics.rejected("NO_INVOKER_CREATED", invokerUrls.size());
 
                 // 3-1 - Failed to convert the URL address into Invokers.
 

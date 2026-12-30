@@ -17,12 +17,20 @@
 package org.apache.dubbo.registry.support;
 
 import org.apache.dubbo.common.URL;
+import org.apache.dubbo.common.diagnostics.DiagnosticRecorder;
 import org.apache.dubbo.common.logger.Logger;
 import org.apache.dubbo.common.logger.LoggerFactory;
+import org.apache.dubbo.common.timer.Timeout;
+import org.apache.dubbo.common.timer.Timer;
 import org.apache.dubbo.common.utils.CollectionUtils;
 import org.apache.dubbo.registry.NotifyListener;
+import org.apache.dubbo.registry.retry.FailedRegisteredTask;
+import org.apache.dubbo.rpc.model.ApplicationModel;
+import org.apache.dubbo.rpc.model.FrameworkModel;
 
 import java.util.Arrays;
+import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -33,6 +41,8 @@ import org.junit.jupiter.api.Test;
 import static org.apache.dubbo.registry.Constants.CONSUMER_PROTOCOL;
 import static org.apache.dubbo.registry.Constants.REGISTRY_RETRY_PERIOD_KEY;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 class FailbackRegistryTest {
     protected final Logger logger = LoggerFactory.getLogger(getClass());
@@ -160,6 +170,47 @@ class FailbackRegistryTest {
         FailbackRegistry.Holder h = new FailbackRegistry.Holder(registryUrl, listener);
         Assertions.assertNull(mockRegistry.getFailedSubscribed().get(h));
         Assertions.assertEquals(countDownLatch.getCount(), 0);
+    }
+
+    @Test
+    void diagnosticRegistrationStateAdvancesOnlyAfterRemoteReturnIncludingRetry() throws Exception {
+        FrameworkModel framework = new FrameworkModel();
+        MockRegistry remote = null;
+        try {
+            ApplicationModel application = framework.newApplication();
+            URL service = serviceUrl.setScopeModel(application.getDefaultModule());
+            URL address = registryUrl.addParameter(REGISTRY_RETRY_PERIOD_KEY, 60000);
+            remote = new MockRegistry(address, service, new CountDownLatch(1));
+            remote.setBad(true);
+            remote.register(service);
+            DiagnosticRecorder recorder = DiagnosticRecorder.get(application);
+            List<Map<String, Object>> states =
+                    (List<Map<String, Object>>) recorder.snapshot("", "", 0, 64).get("states");
+            Map<String, Object> rejected = states.stream()
+                    .filter(state -> state.get("stage").equals("registry.register"))
+                    .findFirst()
+                    .get();
+            assertEquals("failure", rejected.get("outcome"));
+            assertEquals("false", ((Map<?, ?>) rejected.get("details")).get("remoteAccepted"));
+            remote.setBad(false);
+            Timeout timeout = mock(Timeout.class);
+            Timer timer = mock(Timer.class);
+            when(timeout.timer()).thenReturn(timer);
+            new FailedRegisteredTask(service, remote).run(timeout);
+            states =
+                    (List<Map<String, Object>>) recorder.snapshot("", "", 0, 64).get("states");
+            Map<String, Object> accepted = states.stream()
+                    .filter(state -> state.get("stage").equals("registry.register"))
+                    .findFirst()
+                    .get();
+            assertEquals("success", accepted.get("outcome"));
+            assertEquals("true", ((Map<?, ?>) accepted.get("details")).get("remoteAccepted"));
+        } finally {
+            if (remote != null) {
+                remote.destroy();
+            }
+            framework.destroy();
+        }
     }
 
     private static class MockRegistry extends FailbackRegistry {

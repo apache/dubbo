@@ -459,6 +459,22 @@ public class ReferenceConfig<T> extends ReferenceConfigBase<T> {
         AbstractConfig.appendParameters(map, getModule());
         AbstractConfig.appendParameters(map, consumer);
         AbstractConfig.appendParameters(map, this);
+        if (StringUtils.isEmpty(getProtocol()) || TRIPLE.equals(getProtocol())) {
+            if (getContentType() != null) {
+                map.put("tri.content-type", getContentType());
+                map.put("tri.content-type-source", "reference");
+            } else if (!map.containsKey("tri.content-type") && consumer != null && consumer.getContentType() != null) {
+                map.put("tri.content-type", consumer.getContentType());
+                map.put("tri.content-type-source", "consumer");
+            } else if (!map.containsKey("tri.content-type") && TRIPLE.equals(getProtocol())) {
+                getScopeModel().getConfigManager().getProtocol(TRIPLE).ifPresent(protocol -> {
+                    if (protocol.getTriple() != null && protocol.getTriple().getContentType() != null) {
+                        map.put("tri.content-type", protocol.getTriple().getContentType());
+                        map.put("tri.content-type-source", "protocol");
+                    }
+                });
+            }
+        }
 
         String hostToRegistry = ConfigUtils.getSystemProperty(DUBBO_IP_TO_REGISTRY);
         if (StringUtils.isEmpty(hostToRegistry)) {
@@ -473,6 +489,10 @@ public class ReferenceConfig<T> extends ReferenceConfigBase<T> {
         if (CollectionUtils.isNotEmpty(getMethods())) {
             for (MethodConfig methodConfig : getMethods()) {
                 AbstractConfig.appendParameters(map, methodConfig, methodConfig.getName());
+                if (methodConfig.getContentType() != null
+                        && (StringUtils.isEmpty(getProtocol()) || TRIPLE.equals(getProtocol()))) {
+                    map.put(methodConfig.getName() + ".tri.content-type", methodConfig.getContentType());
+                }
                 String retryKey = methodConfig.getName() + ".retry";
                 if (map.containsKey(retryKey)) {
                     String retryValue = map.remove(retryKey);

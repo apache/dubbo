@@ -20,6 +20,9 @@ import java.io.IOException;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import static org.hamcrest.CoreMatchers.is;
 import static org.hamcrest.MatcherAssert.assertThat;
@@ -83,6 +86,51 @@ class UnsafeByteArrayInputStreamTest {
         });
     }
 
+    @ParameterizedTest
+    @CsvSource({"0, 0, 0", "3, 0, 0", "3, 0, 3", "3, 1, 1", "3, 3, 0"})
+    void testZeroLengthReadAtEndOfStream(int size, int offset, int length) throws IOException {
+        UnsafeByteArrayInputStream stream = new UnsafeByteArrayInputStream(new byte[size], offset, length);
+        stream.skip(length);
+        byte[] bytes = {1, 2, 3};
+        int position = stream.position();
+
+        assertThat(stream.read(bytes, 0, 1), is(-1));
+        assertThat(stream.read(bytes, 1, 0), is(0));
+        assertThat(stream.read(bytes, bytes.length, 0), is(0));
+        assertThat(stream.read(new byte[0]), is(0));
+        assertThat(stream.position(), is(position));
+        assertThat(stream.available(), is(0));
+        assertThat(bytes, is(new byte[] {1, 2, 3}));
+        assertThat(stream.read(), is(-1));
+    }
+
+    @Test
+    void testZeroLengthReadDoesNotConsumeInput() {
+        UnsafeByteArrayInputStream stream = new UnsafeByteArrayInputStream(new byte[] {1, 2, 3});
+        byte[] bytes = {4, 5, 6};
+
+        assertThat(stream.read(bytes, bytes.length, 0), is(0));
+        assertThat(stream.position(), is(0));
+        assertThat(stream.available(), is(3));
+        assertThat(bytes, is(new byte[] {4, 5, 6}));
+        assertThat(stream.read(), is(1));
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {-1, 4, Integer.MAX_VALUE})
+    void testZeroLengthReadValidatesOffsetAtEndOfStream(int offset) {
+        UnsafeByteArrayInputStream stream = new UnsafeByteArrayInputStream(new byte[0]);
+
+        Assertions.assertThrows(IndexOutOfBoundsException.class, () -> stream.read(new byte[3], offset, 0));
+    }
+
+    @Test
+    void testZeroLengthReadValidatesBufferAtEndOfStream() {
+        UnsafeByteArrayInputStream stream = new UnsafeByteArrayInputStream(new byte[0]);
+
+        Assertions.assertThrows(NullPointerException.class, () -> stream.read(null, 0, 0));
+    }
+
     @Test
     void testSkipZero() {
         UnsafeByteArrayInputStream stream = new UnsafeByteArrayInputStream("abc".getBytes());
@@ -90,5 +138,40 @@ class UnsafeByteArrayInputStreamTest {
 
         assertThat(skip, is(0L));
         assertThat(stream.position(), is(0));
+    }
+
+    @ParameterizedTest
+    @ValueSource(longs = {Long.MAX_VALUE, Long.MAX_VALUE - 1, Integer.MAX_VALUE})
+    void testSkipLargeCountFromNonzeroPosition(long requested) {
+        UnsafeByteArrayInputStream stream = new UnsafeByteArrayInputStream(new byte[] {10, 20, 30, 40}, 1, 2);
+        assertThat(stream.read(), is(20));
+        stream.mark(0);
+        assertThat(stream.skip(requested), is(1L));
+        assertThat(stream.position(), is(3));
+        assertThat(stream.available(), is(0));
+        assertThat(stream.read(), is(-1));
+        stream.reset();
+        assertThat(stream.read(), is(30));
+        assertThat(stream.read(), is(-1));
+    }
+
+    @Test
+    void testLargeSkipAtEndDoesNotRewind() {
+        UnsafeByteArrayInputStream stream = new UnsafeByteArrayInputStream(new byte[] {10, 20, 30});
+        assertThat(stream.skip(3), is(3L));
+        assertThat(stream.skip(Long.MAX_VALUE), is(0L));
+        assertThat(stream.position(), is(3));
+        assertThat(stream.available(), is(0));
+        assertThat(stream.read(), is(-1));
+    }
+
+    @ParameterizedTest
+    @ValueSource(longs = {0, -1, Long.MIN_VALUE})
+    void testNonPositiveSkipKeepsPosition(long requested) {
+        UnsafeByteArrayInputStream stream = new UnsafeByteArrayInputStream(new byte[] {10, 20});
+        stream.read();
+        assertThat(stream.skip(requested), is(0L));
+        assertThat(stream.position(), is(1));
+        assertThat(stream.read(), is(20));
     }
 }

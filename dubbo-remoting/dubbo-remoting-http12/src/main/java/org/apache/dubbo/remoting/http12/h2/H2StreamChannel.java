@@ -18,11 +18,28 @@ package org.apache.dubbo.remoting.http12.h2;
 
 import org.apache.dubbo.remoting.http12.HttpChannel;
 
+import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 
 public interface H2StreamChannel extends HttpChannel {
 
     CompletableFuture<Void> writeResetFrame(long errorCode);
+
+    /**
+     * Dispatch a task to this stream's event loop, never to the submitting thread as a fallback.
+     * The returned future completes after the task runs, or exceptionally if execution is
+     * unsupported, rejected, or the stream is inactive before the task starts.
+     * Implementations must not run the task after such a failure.
+     *
+     * @param task the task to run on the stream event loop
+     * @return the task's completion, not merely submission completion
+     */
+    default CompletableFuture<Void> execute(Runnable task) {
+        Objects.requireNonNull(task, "task");
+        CompletableFuture<Void> result = new CompletableFuture<>();
+        result.completeExceptionally(new UnsupportedOperationException("Stream event-loop execution is unsupported"));
+        return result;
+    }
 
     @Override
     default Http2OutputMessage newOutputMessage() {
