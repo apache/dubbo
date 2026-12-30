@@ -19,6 +19,8 @@ package org.apache.dubbo.common.utils;
 import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.text.SimpleDateFormat;
+import java.time.LocalDateTime;
+import java.time.LocalTime;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Date;
@@ -52,6 +54,18 @@ class CompatibleTypeUtilsTest {
         assertEquals(
                 new BigInteger(integer),
                 CompatibleTypeUtils.compatibleTypeConvert(new BigDecimal(decimal), BigInteger.class));
+    }
+
+    @Test
+    void testLocalTimeFromGeneralizedDateTimeWithoutSeconds() {
+        LocalDateTime value = LocalDateTime.of(2026, 1, 1, 12, 24);
+        assertEquals(value.toLocalTime(), PojoUtils.realize(PojoUtils.generalize(value), LocalTime.class));
+    }
+
+    @Test
+    void testLocalTimeWithNanoseconds() {
+        LocalTime value = LocalTime.of(12, 24, 12, 123456789);
+        assertEquals(value, PojoUtils.realize(PojoUtils.generalize(value), LocalTime.class));
     }
 
     @Test
