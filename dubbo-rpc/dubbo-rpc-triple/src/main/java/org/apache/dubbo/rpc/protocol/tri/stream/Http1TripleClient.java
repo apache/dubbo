@@ -33,7 +33,9 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Supplier;
 
 import io.netty.bootstrap.Bootstrap;
-import io.netty.buffer.Unpooled;
+import io.netty.buffer.ByteBuf;
+import io.netty.buffer.ByteBufAllocator;
+import io.netty.buffer.UnpooledByteBufAllocator;
 import io.netty.channel.Channel;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelOption;
@@ -58,6 +60,9 @@ import io.netty.util.concurrent.ImmediateEventExecutor;
 
 /** One bounded pool per HTTP/1.1 reference. A channel handles one exchange at a time. */
 public final class Http1TripleClient implements AutoCloseable {
+    // Heap and unpooled: a request that is cancelled before it is written never releases its body, so the GC must.
+    private static final ByteBufAllocator BODY_ALLOCATOR = new UnpooledByteBufAllocator(false, true);
+
     private final FixedChannelPool pool;
     private final InetSocketAddress peer;
 
@@ -111,7 +116,7 @@ public final class Http1TripleClient implements AutoCloseable {
         private final Map<String, Object> attachments = new HashMap<>();
         private volatile Channel channel;
         private Http2Headers headers;
-        private byte[] payload;
+        private ByteBuf payload;
         private boolean reusable;
 
         Exchange(Listener listener, Executor executor) {
@@ -150,8 +155,13 @@ public final class Http1TripleClient implements AutoCloseable {
         }
 
         @Override
-        public Future<?> sendMessage(byte[] message, int compressFlag) {
-            payload = message;
+        public ByteBufAllocator allocator() {
+            return BODY_ALLOCATOR;
+        }
+
+        @Override
+        public Future<?> sendMessage(ByteBuf frame) {
+            payload = frame;
             return ImmediateEventExecutor.INSTANCE.newSucceededFuture(null);
         }
 
@@ -178,7 +188,7 @@ public final class Http1TripleClient implements AutoCloseable {
             }
             ch.pipeline().addLast(this);
             DefaultFullHttpRequest request = new DefaultFullHttpRequest(
-                    HttpVersion.HTTP_1_1, HttpMethod.POST, headers.path().toString(), Unpooled.wrappedBuffer(payload));
+                    HttpVersion.HTTP_1_1, HttpMethod.POST, headers.path().toString(), payload);
             try {
                 for (Map.Entry<CharSequence, CharSequence> entry : headers) {
                     String name = entry.getKey().toString();
@@ -191,7 +201,7 @@ public final class Http1TripleClient implements AutoCloseable {
                     }
                 }
                 request.headers().set("host", headers.authority());
-                HttpUtil.setContentLength(request, payload.length);
+                HttpUtil.setContentLength(request, payload.readableBytes());
                 ch.writeAndFlush(request).addListener(f -> {
                     if (!f.isSuccess() && channel != null) fail(f.cause());
                 });

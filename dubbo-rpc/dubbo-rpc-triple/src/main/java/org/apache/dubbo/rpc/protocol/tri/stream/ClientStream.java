@@ -21,6 +21,8 @@ import org.apache.dubbo.rpc.protocol.tri.TripleContentType;
 
 import java.util.Map;
 
+import io.netty.buffer.ByteBuf;
+import io.netty.buffer.ByteBufAllocator;
 import io.netty.util.concurrent.Future;
 
 /**
@@ -83,12 +85,19 @@ public interface ClientStream extends Stream {
     void initStream();
 
     /**
+     * The allocator for the frames passed to {@link #sendMessage(ByteBuf)}. A frame is built on the calling thread
+     * and written by the event loop, so it should come from the allocator of the channel that writes it.
+     */
+    ByteBufAllocator allocator();
+
+    /**
      * Send message to remote peer.
      *
-     * @param message message to send to remote peer
+     * @param frame the finished message, with its gRPC header if the content type has one. This stream owns it
+     *              from the call on and releases it on every outcome, including a thrown exception.
      * @return future to callback when send message is done
      */
-    Future<?> sendMessage(byte[] message, int compressFlag);
+    Future<?> sendMessage(ByteBuf frame);
 
     /**
      * No more data will be sent, half close this stream to wait server response.

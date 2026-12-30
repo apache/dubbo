@@ -47,6 +47,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
 
+import io.netty.buffer.UnpooledByteBufAllocator;
 import io.netty.util.AsciiString;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
@@ -150,6 +151,7 @@ class TripleDiagnosticsTest {
         FrameworkModel streamFramework = mock(FrameworkModel.class);
         ClientStreamFactory factory = mock(ClientStreamFactory.class);
         ClientStream stream = mock(ClientStream.class);
+        when(stream.allocator()).thenReturn(UnpooledByteBufAllocator.DEFAULT);
         when(streamFramework.getActivateExtensions(ClientStreamFactory.class))
                 .thenReturn(Collections.singletonList(factory));
         when(factory.createClientStream(any(), any(), any(), any(), any())).thenReturn(stream);

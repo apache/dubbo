@@ -16,15 +16,13 @@
  */
 package org.apache.dubbo.rpc.protocol.tri;
 
-import org.apache.dubbo.rpc.model.Pack;
-
+import java.io.IOException;
 import java.io.OutputStream;
 
 import com.google.protobuf.Message;
+import io.netty.buffer.ByteBuf;
 
-public class PbArrayPacker implements Pack {
-
-    private static final Pack PB_PACK = o -> ((Message) o).toByteArray();
+public class PbArrayPacker implements DirectPack {
 
     private final boolean singleArgument;
 
@@ -33,18 +31,26 @@ public class PbArrayPacker implements Pack {
     }
 
     @Override
-    public byte[] pack(Object obj) throws Exception {
-        if (!singleArgument) {
-            obj = ((Object[]) obj)[0];
-        }
-        return PB_PACK.pack(obj);
+    public byte[] pack(Object obj) {
+        return message(obj).toByteArray();
     }
 
     @Override
-    public void pack(Object obj, OutputStream out) throws Exception {
-        if (!singleArgument) {
-            obj = ((Object[]) obj)[0];
-        }
-        ((Message) obj).writeTo(out);
+    public void pack(Object obj, OutputStream out) throws IOException {
+        message(obj).writeTo(out);
+    }
+
+    @Override
+    public int sizeHint(Object obj) {
+        return message(obj).getSerializedSize();
+    }
+
+    @Override
+    public void packTo(Object obj, ByteBuf out) throws IOException {
+        ProtobufWriter.write(message(obj), out);
+    }
+
+    private Message message(Object obj) {
+        return (Message) (singleArgument ? obj : ((Object[]) obj)[0]);
     }
 }

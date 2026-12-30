@@ -61,6 +61,7 @@ import com.google.rpc.DebugInfo;
 import com.google.rpc.ErrorInfo;
 import com.google.rpc.Status;
 import io.netty.buffer.ByteBuf;
+import io.netty.buffer.ByteBufAllocator;
 import io.netty.buffer.ByteBufInputStream;
 import io.netty.channel.Channel;
 import io.netty.channel.ChannelFuture;
@@ -253,27 +254,40 @@ public abstract class AbstractTripleClientStream extends AbstractStream implemen
     }
 
     @Override
-    public ChannelFuture sendMessage(byte[] message, int compressFlag) {
+    public ByteBufAllocator allocator() {
+        return parent.alloc();
+    }
+
+    @Override
+    public ChannelFuture sendMessage(ByteBuf frame) {
         ChannelFuture checkResult = preCheck();
         if (!checkResult.isSuccess()) {
+            frame.release();
             return checkResult;
         }
 
-        final int messageSize = message.length;
-        onSendingBytes(messageSize);
+        // Flow control counts the bytes that go on the wire, as grpc-java does.
+        final int wireSize = frame.readableBytes();
+        onSendingBytes(wireSize);
 
-        final DataQueueCommand cmd = isHttp()
-                ? DataQueueCommand.httpBody(streamChannelFuture, message)
-                : DataQueueCommand.create(streamChannelFuture, message, false, compressFlag);
-        return this.writeQueue.enqueueFuture(cmd, parent.eventLoop()).addListener(future -> {
+        final DataQueueCommand cmd = DataQueueCommand.create(streamChannelFuture, frame, false);
+        final ChannelFuture enqueued;
+        try {
+            enqueued = this.writeQueue.enqueueFuture(cmd, parent.eventLoop());
+        } catch (Throwable t) {
+            cmd.cancel(); // frees the frame and fails the command's promise
+            rollbackSendingBytes(wireSize);
+            return parent.newFailedFuture(t);
+        }
+        return enqueued.addListener(future -> {
             if (!future.isSuccess()) {
-                rollbackSendingBytes(messageSize);
+                rollbackSendingBytes(wireSize);
                 cancelByLocal(TriRpcStatus.INTERNAL
                         .withDescription("Client write message failed")
                         .withCause(future.cause()));
                 transportException(future.cause());
             } else {
-                onSentBytes(messageSize);
+                onSentBytes(wireSize);
             }
         });
     }
