@@ -90,7 +90,16 @@ public final class RestUtils {
                     state = state == State.DOLLAR ? State.BRACE_OPEN : State.START;
                     break;
                 case ':':
-                    state = state == State.NAME_START ? State.COLON : State.START;
+                    if (state == State.NAME_START) {
+                        state = State.COLON;
+                        valueStart = valueEnd = i + 1;
+                    } else if (state == State.COLON || state == State.VALUE_START) {
+                        // only the first colon is a separator, the others belong to the default value
+                        state = State.VALUE_START;
+                        valueEnd = i + 1;
+                    } else {
+                        state = State.START;
+                    }
                     break;
                 case '}':
                     switch (state) {
@@ -98,19 +107,16 @@ public final class RestUtils {
                         case State.BRACE_OPEN:
                             state = State.START;
                             break;
-                        case State.COLON:
-                            state = State.START;
-                            valueStart = i;
-                            break;
                         case State.DOLLAR_NAME_START:
                         case State.NAME_START:
+                        case State.COLON:
                         case State.VALUE_START:
                             value = resolver.apply(text.substring(nameStart, nameEnd));
                             if (buf == null) {
                                 buf = new StringBuilder(len);
                             }
                             if (value == null) {
-                                if (state == State.VALUE_START) {
+                                if (state == State.COLON || state == State.VALUE_START) {
                                     buf.append(text, valueStart, valueEnd);
                                 } else {
                                     buf.append(text, p, i + 1);
@@ -147,14 +153,17 @@ public final class RestUtils {
                         case State.DOLLAR:
                             state = State.DOLLAR_NAME_START;
                             nameStart = i;
+                            nameEnd = i + 1;
                             break;
                         case State.BRACE_OPEN:
                             state = State.NAME_START;
                             nameStart = i;
+                            nameEnd = i + 1;
                             break;
                         case State.COLON:
                             state = State.VALUE_START;
                             valueStart = i;
+                            valueEnd = i + 1;
                             break;
                         case State.DOLLAR_NAME_START:
                         case State.NAME_START:
