@@ -55,7 +55,19 @@ public class CallableSafeInitializer<T> {
 
         while ((result = reference.get()) == null) {
             if (factory.compareAndSet(null, this)) {
-                reference.set(initialize());
+                try {
+                    result = initialize();
+                } catch (RuntimeException | Error e) {
+                    // Release the guard so that a later get() can retry
+                    // initialization instead of spinning forever.
+                    factory.compareAndSet(this, null);
+                    throw e;
+                }
+                if (result == null) {
+                    factory.compareAndSet(this, null);
+                    throw new IllegalStateException("initialize() must not return null");
+                }
+                reference.set(result);
             }
         }
 
@@ -68,7 +80,8 @@ public class CallableSafeInitializer<T> {
      * the managed object is not available yet. An implementation can focus on
      * the creation of the object. No synchronization is needed, as this is
      * already handled by {@code get()}. This method is guaranteed to be called
-     * only once.
+     * only once per successful initialization; if it throws or returns
+     * {@code null}, a later {@code get()} call retries it.
      *
      * @return the managed data object
      */
