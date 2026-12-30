@@ -58,6 +58,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -932,7 +933,7 @@ public abstract class AbstractConfig implements Serializable {
                     if (inner == null) {
                         inner = clazz.getDeclaredConstructor().newInstance();
                     }
-                    Map<String, String> subProperties = ConfigurationUtils.getSubProperties(properties, fieldName);
+                    Map<String, String> subProperties = getNestedSubProperties(properties, fieldName);
                     InmemoryConfiguration subPropsConfiguration = new InmemoryConfiguration(subProperties);
                     assignProperties(inner, environment, subProperties, subPropsConfiguration, configMode);
                     method.invoke(obj, inner);
@@ -944,6 +945,30 @@ public abstract class AbstractConfig implements Serializable {
                 }
             }
         }
+    }
+
+    private static Map<String, String> getNestedSubProperties(Map<String, String> properties, String fieldName) {
+        Map<String, String> resultMap = new LinkedHashMap<>();
+        String kebabFieldName = StringUtils.convertToSplitName(fieldName, "-");
+        for (Map.Entry<String, String> entry : properties.entrySet()) {
+            String key = entry.getKey();
+            int dotIndex = key.indexOf('.');
+            if (dotIndex <= 0 || dotIndex >= key.length() - 1) {
+                continue;
+            }
+            String firstSegment = key.substring(0, dotIndex);
+            String normalizedSegment = StringUtils.convertToSplitName(firstSegment, "-");
+            if (fieldName.equalsIgnoreCase(firstSegment) || kebabFieldName.equalsIgnoreCase(normalizedSegment)) {
+                String val = entry.getValue();
+                String subKey = key.substring(dotIndex + 1);
+                String newK = StringUtils.convertToSplitName(subKey, "-");
+                resultMap.putIfAbsent(newK, val);
+                if (!Objects.equals(subKey, newK)) {
+                    resultMap.putIfAbsent(subKey, val);
+                }
+            }
+        }
+        return resultMap;
     }
 
     private boolean isPropertySet(Object target, List<Method> methods, String propertyName) {
