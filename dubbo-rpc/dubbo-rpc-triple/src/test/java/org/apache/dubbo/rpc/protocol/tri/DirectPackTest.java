@@ -83,6 +83,24 @@ class DirectPackTest {
         }
     }
 
+    @ParameterizedTest
+    @ValueSource(ints = {15, 16})
+    void stringFieldMatchesProtobufAcrossTagSizeBoundary(int field) throws Exception {
+        String value = "abc";
+        byte[] expected = new byte[CodedOutputStream.computeStringSize(field, value)];
+        CodedOutputStream encoder = CodedOutputStream.newInstance(expected);
+        encoder.writeString(field, value);
+        encoder.checkNoSpaceLeft();
+
+        ByteBuf buf = Unpooled.buffer();
+        try {
+            ProtobufWriter.writeString(buf, field, value);
+            assertArrayEquals(expected, readable(buf));
+        } finally {
+            buf.release();
+        }
+    }
+
     @Test
     void pbArrayPackerMatchesItsArrayForSingleAndWrappedArguments() throws Exception {
         StringValue message = text(1000);

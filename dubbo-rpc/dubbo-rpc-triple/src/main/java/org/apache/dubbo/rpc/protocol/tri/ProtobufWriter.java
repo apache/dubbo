@@ -43,7 +43,7 @@ public final class ProtobufWriter {
     /** Write a string field: tag, length, UTF-8 bytes. */
     public static void writeString(ByteBuf out, int field, String value) {
         byte[] bytes = value.getBytes(StandardCharsets.UTF_8);
-        out.writeByte(lengthDelimitedTag(field));
+        writeVarint(out, lengthDelimitedTag(field));
         writeVarint(out, bytes.length);
         out.writeBytes(bytes);
     }
