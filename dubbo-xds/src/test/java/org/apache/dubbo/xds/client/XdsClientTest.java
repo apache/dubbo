@@ -1567,8 +1567,13 @@ class XdsClientTest {
             f.server.send(XdsResourceType.LDS, "2", "new-rds-name", listenerResource(f.target.authority()));
             f.server.await(r -> XdsResourceType.RDS.getTypeUrl().equals(r.getTypeUrl())
                     && r.getResourceNamesList().contains("route"));
+            // The server can receive the subscription before the graph callback publishes its pending dependency.
+            Awaitility.await()
+                    .pollDelay(Duration.ZERO)
+                    .pollInterval(Duration.ofMillis(5))
+                    .atMost(Duration.ofSeconds(3))
+                    .untilAsserted(() -> assertEquals("RDS", f.graph.getWaitingFor()));
             assertSame(original, f.graph.getSnapshot(), "An unresolved RDS reference must not withdraw A");
-            assertEquals("RDS", f.graph.getWaitingFor());
             assertTrue(f.graph.getCandidateGeneration() > original.getRouteGeneration());
             RouteConfiguration route = RouteConfiguration.newBuilder()
                     .setName("route")
