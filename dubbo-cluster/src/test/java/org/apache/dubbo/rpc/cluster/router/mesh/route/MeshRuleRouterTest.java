@@ -458,6 +458,51 @@ class MeshRuleRouterTest {
     }
 
     @Test
+    void testRouteWeight() {
+        // even split, with and without explicit weights
+        assertEquals(5000, countSecondDestination("", ""), 500);
+        assertEquals(5000, countSecondDestination("weight: 1", "weight: 1"), 500);
+        assertEquals(1000, countSecondDestination("weight: 9", "weight: 1"), 300);
+        // a destination with weight 0 gets no traffic, in either position
+        assertEquals(0, countSecondDestination("weight: 100", "weight: 0"));
+        assertEquals(10000, countSecondDestination("weight: 0", "weight: 100"));
+    }
+
+    private int countSecondDestination(String firstWeight, String secondWeight) {
+        StandardMeshRuleRouter<Object> router = new StandardMeshRuleRouter<>(url);
+        Invoker<Object> first = createInvoker(Collections.singletonMap("env-sign", "yyy"));
+        Invoker<Object> second = createInvoker(Collections.singletonMap("env-sign", "zzz"));
+        BitList<Invoker<Object>> invokers = new BitList<>(Arrays.asList(first, second));
+        router.notify(invokers);
+
+        Yaml yaml = new Yaml(new SafeConstructor(new LoaderOptions()));
+        List<Map<String, Object>> rules = new LinkedList<>();
+        rules.add(yaml.load(rule1));
+        rules.add(yaml.load("kind: VirtualService\n"
+                + "spec:\n"
+                + "  dubbo:\n"
+                + "    - routedetail:\n"
+                + "        - route:\n"
+                + "            - destination: {host: demo, subset: testing-trunk}\n"
+                + "              " + firstWeight + "\n"
+                + "            - destination: {host: demo, subset: testing}\n"
+                + "              " + secondWeight + "\n"));
+        router.onRuleChange("app1", rules);
+
+        RpcInvocation invocation = new RpcInvocation();
+        invocation.setServiceName("ccc");
+        int count = 0;
+        for (int i = 0; i < 10000; i++) {
+            BitList<Invoker<Object>> result = router.route(invokers.clone(), null, invocation, false, null);
+            assertEquals(1, result.size());
+            if (result.get(0) == second) {
+                count++;
+            }
+        }
+        return count;
+    }
+
+    @Test
     void routeDetailShouldMatchWhenAnyRequestMatches() throws ReflectiveOperationException {
         StandardMeshRuleRouter<Object> router = new StandardMeshRuleRouter<>(url.addParameter("trafficLabel", "gray"));
 
