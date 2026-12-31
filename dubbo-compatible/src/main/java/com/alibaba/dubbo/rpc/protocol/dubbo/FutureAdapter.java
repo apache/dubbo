@@ -66,6 +66,9 @@ public class FutureAdapter<V> implements Future<V> {
                 try {
                     return future.get();
                 } catch (InterruptedException | ExecutionException e) {
+                    if (e instanceof InterruptedException) {
+                        Thread.currentThread().interrupt();
+                    }
                     throw new RemotingException(e);
                 }
             }
@@ -75,6 +78,9 @@ public class FutureAdapter<V> implements Future<V> {
                 try {
                     return future.get(timeoutInMillis, TimeUnit.MILLISECONDS);
                 } catch (InterruptedException | TimeoutException | ExecutionException e) {
+                    if (e instanceof InterruptedException) {
+                        Thread.currentThread().interrupt();
+                    }
                     throw new RemotingException(e);
                 }
             }

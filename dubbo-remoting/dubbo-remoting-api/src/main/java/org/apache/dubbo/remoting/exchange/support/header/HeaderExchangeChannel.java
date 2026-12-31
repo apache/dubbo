@@ -197,7 +197,9 @@ final class HeaderExchangeChannel implements ExchangeChannel {
                 try {
                     Thread.sleep(10);
                 } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
                     logger.warn(TRANSPORT_FAILED_CLOSE, "", "", e.getMessage(), e);
+                    break;
                 }
             }
         }
