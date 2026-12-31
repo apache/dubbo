@@ -17,14 +17,23 @@
 package org.apache.dubbo.common.utils;
 
 import java.lang.Thread.State;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantLock;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.RepeatedTest;
+import org.junit.jupiter.api.Test;
 
 import static org.awaitility.Awaitility.await;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 public class LockUtilsTest {
     @RepeatedTest(5)
@@ -160,5 +169,67 @@ public class LockUtilsTest {
         await().until(() -> thread.getState() == State.TERMINATED);
         Assertions.assertTrue(lockTime.get() >= startTime);
         Assertions.assertTrue(lockTime.get() - startTime < 10000);
+    }
+
+    @Test
+    void testInterruptStatusPreservedWhenRunnableThrows() throws InterruptedException {
+        Lock lock = mock(Lock.class);
+        when(lock.tryLock(anyLong(), any(TimeUnit.class))).thenThrow(new InterruptedException("interrupted"));
+
+        try {
+            Assertions.assertThrows(
+                    IllegalStateException.class,
+                    () -> LockUtils.safeLock(lock, 1000, () -> {
+                        throw new IllegalStateException("boom");
+                    }));
+            Assertions.assertTrue(Thread.currentThread().isInterrupted());
+            verify(lock, never()).unlock();
+        } finally {
+            Thread.interrupted();
+        }
+    }
+
+    @Test
+    void testNoUnlockWhenTryLockTimesOut() throws InterruptedException {
+        Lock lock = mock(Lock.class);
+        when(lock.tryLock(anyLong(), any(TimeUnit.class))).thenReturn(false);
+
+        AtomicBoolean executed = new AtomicBoolean(false);
+        LockUtils.safeLock(lock, 10, () -> executed.set(true));
+
+        Assertions.assertTrue(executed.get());
+        verify(lock, never()).unlock();
+    }
+
+    @Test
+    void testNoUnlockWhenTryLockInterruptedAndReentrantHoldPreserved() throws InterruptedException {
+        Lock lock = mock(Lock.class);
+        when(lock.tryLock(anyLong(), any(TimeUnit.class))).thenThrow(new InterruptedException("interrupted"));
+
+        AtomicBoolean executed = new AtomicBoolean(false);
+        try {
+            LockUtils.safeLock(lock, 1000, () -> executed.set(true));
+            Assertions.assertTrue(executed.get());
+            Assertions.assertTrue(Thread.currentThread().isInterrupted());
+            verify(lock, never()).unlock();
+        } finally {
+            Thread.interrupted();
+        }
+
+        ReentrantLock reentrantLock = new ReentrantLock();
+        reentrantLock.lock();
+        AtomicBoolean reentrantExecuted = new AtomicBoolean(false);
+        try {
+            Thread.currentThread().interrupt();
+            LockUtils.safeLock(reentrantLock, 1000, () -> reentrantExecuted.set(true));
+            Assertions.assertTrue(reentrantExecuted.get());
+            Assertions.assertEquals(1, reentrantLock.getHoldCount());
+            Assertions.assertTrue(Thread.currentThread().isInterrupted());
+        } finally {
+            Thread.interrupted();
+            if (reentrantLock.isHeldByCurrentThread()) {
+                reentrantLock.unlock();
+            }
+        }
     }
 }

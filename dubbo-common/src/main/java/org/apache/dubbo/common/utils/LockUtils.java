@@ -30,10 +30,12 @@ public class LockUtils {
     public static final int DEFAULT_TIMEOUT = 60_000;
 
     public static void safeLock(Lock lock, int timeout, Runnable runnable) {
+        boolean locked = false;
+        boolean interrupted = false;
         try {
-            boolean interrupted = false;
             try {
-                if (!lock.tryLock(timeout, TimeUnit.MILLISECONDS)) {
+                locked = lock.tryLock(timeout, TimeUnit.MILLISECONDS);
+                if (!locked) {
                     logger.error(
                             LoggerCodeConstants.INTERNAL_ERROR,
                             "",
@@ -46,14 +48,17 @@ public class LockUtils {
                 interrupted = true;
             }
             runnable.run();
-            if (interrupted) {
-                Thread.currentThread().interrupt();
-            }
         } finally {
             try {
-                lock.unlock();
+                if (locked) {
+                    lock.unlock();
+                }
             } catch (Exception e) {
                 // ignore
+            } finally {
+                if (interrupted) {
+                    Thread.currentThread().interrupt();
+                }
             }
         }
     }
