@@ -86,14 +86,24 @@ public class AtomicPositiveInteger extends Number {
         if (update < 0) {
             throw new IllegalArgumentException("update value " + update + " < 0");
         }
-        return INDEX_UPDATER.compareAndSet(this, expect, update);
+        // Arithmetic can leave the sign bit set. Match the value exposed by get(),
+        // but use the exact bits we read for the atomic update.
+        int current;
+        do {
+            current = INDEX_UPDATER.get(this);
+            if ((current & Integer.MAX_VALUE) != expect) {
+                return false;
+            }
+        } while (!INDEX_UPDATER.compareAndSet(this, current, update));
+        return true;
     }
 
     public final boolean weakCompareAndSet(int expect, int update) {
         if (update < 0) {
             throw new IllegalArgumentException("update value " + update + " < 0");
         }
-        return INDEX_UPDATER.weakCompareAndSet(this, expect, update);
+        int current = INDEX_UPDATER.get(this);
+        return (current & Integer.MAX_VALUE) == expect && INDEX_UPDATER.weakCompareAndSet(this, current, update);
     }
 
     @Override

@@ -171,6 +171,30 @@ class AtomicPositiveIntegerTest {
     }
 
     @Test
+    void testCompareAndSetAfterOverflow() {
+        assertEquals(0, i3.incrementAndGet());
+        assertThat(i3.compareAndSet(1, 2), is(false));
+        assertThat(i3.compareAndSet(i3.get(), 2), is(true));
+        assertEquals(2, i3.get());
+    }
+
+    @Test
+    void testCompareAndSetAfterUnderflow() {
+        assertEquals(Integer.MAX_VALUE, i1.decrementAndGet());
+        assertThat(i1.compareAndSet(-1, 2), is(false));
+        assertThat(i1.compareAndSet(Integer.MAX_VALUE, 2), is(true));
+        assertEquals(2, i1.get());
+    }
+
+    @Test
+    void testWeakCompareAndSetAfterWrap() {
+        assertEquals(2, i3.addAndGet(3));
+        assertThat(i3.weakCompareAndSet(3, 10), is(false));
+        assertThat(i3.weakCompareAndSet(i3.get(), 10), is(true));
+        assertEquals(10, i3.get());
+    }
+
+    @Test
     void testWeakCompareAndSet1() {
         Assertions.assertThrows(IllegalArgumentException.class, () -> {
             i1.weakCompareAndSet(i1.get(), -1);
