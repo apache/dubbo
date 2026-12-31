@@ -387,6 +387,28 @@ public abstract class AbstractClient extends AbstractEndpoint implements Client 
         return Math.max(leastReconnectDuration, tick);
     }
 
+    /** Timer entry point. Transports with asynchronous connect can avoid blocking the shared timer. */
+    public void reconnectOnTimer() throws RemotingException {
+        reconnect();
+    }
+
+    protected final boolean tryWithConnectLock(Runnable action) {
+        if (!connectLock.tryLock()) {
+            return false;
+        }
+        try {
+            action.run();
+            return true;
+        } finally {
+            connectLock.unlock();
+        }
+    }
+
+    protected final void recordTimerReconnect(long started, Throwable error) {
+        ConnectionDiagnostics.observe(
+                this, diagnosticId, error == null ? "connection.connected" : "connection.failed", error, started);
+    }
+
     @Override
     public void reconnect() throws RemotingException {
         connectLock.lock();

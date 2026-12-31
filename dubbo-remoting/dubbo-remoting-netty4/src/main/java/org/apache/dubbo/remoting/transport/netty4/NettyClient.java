@@ -26,6 +26,7 @@ import org.apache.dubbo.common.utils.StringUtils;
 import org.apache.dubbo.remoting.ChannelHandler;
 import org.apache.dubbo.remoting.Constants;
 import org.apache.dubbo.remoting.RemotingException;
+import org.apache.dubbo.remoting.exchange.support.header.HeartbeatHandler;
 import org.apache.dubbo.remoting.transport.AbstractClient;
 import org.apache.dubbo.remoting.transport.netty4.ssl.SslClientTlsHandler;
 import org.apache.dubbo.remoting.transport.netty4.ssl.SslContexts;
@@ -34,6 +35,8 @@ import org.apache.dubbo.remoting.utils.UrlUtils;
 import javax.net.ssl.SSLException;
 
 import java.net.InetSocketAddress;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 
 import io.netty.bootstrap.Bootstrap;
@@ -42,12 +45,14 @@ import io.netty.channel.Channel;
 import io.netty.channel.ChannelFuture;
 import io.netty.channel.ChannelInitializer;
 import io.netty.channel.ChannelOption;
+import io.netty.channel.ConnectTimeoutException;
 import io.netty.channel.EventLoopGroup;
 import io.netty.channel.socket.SocketChannel;
 import io.netty.handler.proxy.Socks5ProxyHandler;
 import io.netty.handler.ssl.SslContext;
 import io.netty.handler.timeout.IdleStateHandler;
 import io.netty.util.concurrent.EventExecutorGroup;
+import io.netty.util.concurrent.Future;
 
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
 import static java.util.concurrent.TimeUnit.NANOSECONDS;
@@ -84,6 +89,16 @@ public class NettyClient extends AbstractClient {
      * <b>volatile, please copy reference to use.</b>
      */
     private volatile Channel channel;
+
+    private final AtomicReference<ReconnectAttempt> pendingReconnect = new AtomicReference<>();
+
+    private static final class ReconnectAttempt {
+        final long started = System.nanoTime();
+        long deadline;
+        boolean ipv6;
+        ChannelFuture future;
+        volatile ScheduledFuture<?> timeout;
+    }
 
     /**
      * The constructor of NettyClient.
@@ -163,7 +178,169 @@ public class NettyClient extends AbstractClient {
     }
 
     @Override
+    public void reconnectOnTimer() {
+        startTimerReconnect(false);
+    }
+
+    private void startTimerReconnect(boolean fallback) {
+        if (pendingReconnect.get() != null) {
+            return;
+        }
+
+        ReconnectAttempt attempt = new ReconnectAttempt();
+        try {
+            tryWithConnectLock(() -> {
+                if (isClosing() || isClosed() || pendingReconnect.get() != null) {
+                    return;
+                }
+                // A send may have restored the connection since the timer checked it.
+                if (isConnected()) {
+                    Long lastRead = (Long) getAttribute(HeartbeatHandler.KEY_READ_TIMESTAMP);
+                    if (fallback
+                            || lastRead == null
+                            || System.currentTimeMillis() - lastRead <= UrlUtils.getIdleTimeout(getUrl())) {
+                        return;
+                    }
+                }
+
+                // The fallback belongs to the same reconnect as the failed IPv6 attempt.
+                if (!fallback) {
+                    disconnect();
+                    channel = null;
+                }
+                String ipv6 = getUrl().getParameter(CommonConstants.IPV6_KEY);
+                attempt.ipv6 = !fallback && ipv6 != null && NetUtils.getLocalHostV6() != null;
+                InetSocketAddress address =
+                        attempt.ipv6 ? new InetSocketAddress(ipv6, getUrl().getPort()) : getConnectAddress();
+                attempt.deadline = System.nanoTime() + MILLISECONDS.toNanos(getConnectTimeout());
+                attempt.future = bootstrap.connect(address);
+                pendingReconnect.set(attempt);
+            });
+            if (attempt.future == null) {
+                return;
+            }
+            if (isClosed()) {
+                discardAttempt(attempt);
+                return;
+            }
+
+            // As with doConnect, TCP and TLS share one timeout per address.
+            attempt.timeout = getEventLoopGroup()
+                    .next()
+                    .schedule(
+                            () -> failReconnect(attempt, new ConnectTimeoutException("Client-side connect timeout")),
+                            TlsConnectBudget.remaining(attempt.deadline),
+                            NANOSECONDS);
+            if (pendingReconnect.get() != attempt) {
+                attempt.timeout.cancel(false);
+                return;
+            }
+            // A completed future may notify its listener immediately. Register outside the lock.
+            attempt.future.addListener(tcp -> {
+                if (pendingReconnect.get() != attempt) {
+                    return;
+                }
+                Future<Channel> handshake =
+                        tcp.isSuccess() ? SslClientTlsHandler.handshakeFuture(attempt.future.channel()) : null;
+                if (handshake == null) {
+                    finishReconnect(attempt, tcp);
+                } else {
+                    handshake.addListener(tls -> finishReconnect(attempt, tls));
+                }
+            });
+        } catch (Exception error) {
+            failReconnect(attempt, error);
+        }
+    }
+
+    private void finishReconnect(ReconnectAttempt attempt, Future<?> result) {
+        if (pendingReconnect.get() != attempt) {
+            return;
+        }
+        if (!result.isSuccess()) {
+            Throwable cause = result == attempt.future
+                    ? result.cause()
+                    : new SSLException("TLS handshake failed", result.cause());
+            failReconnect(attempt, cause);
+            return;
+        }
+        if (TlsConnectBudget.remaining(attempt.deadline) == 0) {
+            failReconnect(attempt, new ConnectTimeoutException("Client-side connect timeout"));
+            return;
+        }
+        Channel newChannel = attempt.future.channel();
+        if (!newChannel.isActive()) {
+            failReconnect(attempt, new RemotingException(this, "Connection closed before becoming ready"));
+            return;
+        }
+
+        // A synchronous connect holding the lock may itself be waiting for this event loop.
+        boolean locked = tryWithConnectLock(() -> {
+            if (isClosed() || isConnected()) {
+                discardAttempt(attempt);
+                return;
+            }
+            if (pendingReconnect.compareAndSet(attempt, null)) {
+                attempt.timeout.cancel(false);
+                channel = newChannel;
+                // Async initial connect allows close() to proceed without the lock.
+                if (isClosed()) {
+                    channel = null;
+                    newChannel.close();
+                    return;
+                }
+                recordTimerReconnect(attempt.started, null);
+            }
+        });
+        if (!locked) {
+            discardAttempt(attempt);
+        }
+    }
+
+    private void failReconnect(ReconnectAttempt attempt, Throwable cause) {
+        if (attempt.future != null && !discardAttempt(attempt)) {
+            return;
+        }
+        if (attempt.ipv6) {
+            startTimerReconnect(true);
+            return;
+        }
+        recordTimerReconnect(attempt.started, cause);
+        logger.error(
+                cause instanceof ConnectTimeoutException
+                        ? TRANSPORT_CLIENT_CONNECT_TIMEOUT
+                        : TRANSPORT_FAILED_CONNECT_PROVIDER,
+                "",
+                "",
+                "Failed to reconnect to " + getUrl().getAddress(),
+                cause);
+    }
+
+    private boolean discardAttempt(ReconnectAttempt attempt) {
+        // Ignore late callbacks from a previous timeout, disconnect or synchronous connect.
+        if (!pendingReconnect.compareAndSet(attempt, null)) {
+            return false;
+        }
+        if (attempt.timeout != null) {
+            attempt.timeout.cancel(false);
+        }
+        // Once a socket connect has started, cancellation alone may be rejected.
+        attempt.future.cancel(false);
+        attempt.future.channel().close();
+        return true;
+    }
+
+    private void cancelPendingReconnect() {
+        // The superclass constructor can call doConnect before field initialization.
+        ReconnectAttempt attempt = pendingReconnect == null ? null : pendingReconnect.get();
+        if (attempt != null) {
+            discardAttempt(attempt);
+        }
+    }
+
+    @Override
     protected void doConnect() throws Throwable {
+        cancelPendingReconnect();
         try {
             String ipv6Address = NetUtils.getLocalHostV6();
             InetSocketAddress connectAddress;
@@ -291,6 +468,7 @@ public class NettyClient extends AbstractClient {
 
     @Override
     protected void doDisConnect() throws Throwable {
+        cancelPendingReconnect();
         try {
             NettyChannel.removeChannelIfDisconnected(channel);
         } catch (Throwable t) {

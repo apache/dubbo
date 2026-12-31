@@ -222,7 +222,7 @@ public class HeaderExchangeClient implements ExchangeClient {
         if (shouldReconnect(url)) {
             long heartbeatTimeoutTick = calculateLeastDuration(idleTimeout);
             reconnectTimerTask = new ReconnectTimerTask(
-                    () -> Collections.singleton(this),
+                    () -> isClosed() ? Collections.emptySet() : Collections.singleton(client),
                     IDLE_CHECK_TIMER.get(),
                     calculateReconnectDuration(url, heartbeatTimeoutTick),
                     idleTimeout);
