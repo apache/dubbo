@@ -81,4 +81,13 @@ class ActivateComparatorTest {
             Assertions.assertEquals(order0Filter2.getClass(), filters.get(1));
         }
     }
+
+    @Test
+    void testEqualOrderAndSimpleNameCompareAntisymmetrically() {
+        // java.util.Date and java.sql.Date share the simple name "Date" and neither declares an order.
+        int forward = activateComparator.compare(java.util.Date.class, java.sql.Date.class);
+        int backward = activateComparator.compare(java.sql.Date.class, java.util.Date.class);
+        Assertions.assertTrue(forward != 0);
+        Assertions.assertEquals(Integer.signum(forward), -Integer.signum(backward));
+    }
 }
