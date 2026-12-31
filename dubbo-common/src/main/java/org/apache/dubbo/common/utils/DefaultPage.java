@@ -47,7 +47,7 @@ public class DefaultPage<T> implements Page<T>, Serializable {
         this.totalSize = totalSize;
         int remain = totalSize % pageSize;
         this.totalPages = remain > 0 ? (totalSize / pageSize) + 1 : totalSize / pageSize;
-        this.hasNext = totalSize - requestOffset - pageSize > 0;
+        this.hasNext = (long) requestOffset + pageSize < totalSize;
     }
 
     @Override

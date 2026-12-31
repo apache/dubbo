@@ -31,6 +31,21 @@ import static java.util.Arrays.asList;
 class DefaultPageTest {
 
     @Test
+    void noNextPageForOffsetBeyondTotalSize() {
+        DefaultPage<Integer> page = new DefaultPage<>(Integer.MAX_VALUE, 10, asList(), 5);
+        Assertions.assertFalse(page.hasNext());
+    }
+
+    @Test
+    void nextPageNearIntegerLimit() {
+        int total = Integer.MAX_VALUE;
+        DefaultPage<Integer> page = new DefaultPage<>(total - 2, 1, asList(1), total);
+        Assertions.assertTrue(page.hasNext());
+        DefaultPage<Integer> last = new DefaultPage<>(total - 1, 1, asList(2), total);
+        Assertions.assertFalse(last.hasNext());
+    }
+
+    @Test
     void test() {
         List<Integer> data = asList(1, 2, 3, 4, 5);
         DefaultPage<Integer> page = new DefaultPage<>(0, 1, data.subList(0, 1), data.size());
