@@ -75,6 +75,8 @@ public class NacosServiceDiscovery extends AbstractServiceDiscovery {
 
     private static final String NACOS_SD_USE_DEFAULT_GROUP_KEY = "dubbo.nacos-service-discovery.use-default-group";
 
+    private static final String UP = "UP";
+
     private final ConcurrentHashMap<String, NacosEventListener> eventListeners = new ConcurrentHashMap<>();
 
     public NacosServiceDiscovery(ApplicationModel applicationModel, URL registryURL) {
@@ -158,27 +160,46 @@ public class NacosServiceDiscovery extends AbstractServiceDiscovery {
     }
 
     @Override
+    public boolean isAvailable() {
+        return !isDestroy() && namingService != null && UP.equals(namingService.getServerStatus());
+    }
+
+    @Override
     public void addServiceInstancesChangedListener(ServiceInstancesChangedListener listener)
             throws NullPointerException, IllegalArgumentException {
         // check if listener has already been added through another interface/service
         if (!instanceListeners.add(listener)) {
             return;
         }
-        for (String serviceName : listener.getServiceNames()) {
-            NacosEventListener nacosEventListener = eventListeners.get(serviceName);
-            if (nacosEventListener != null) {
-                nacosEventListener.addListener(listener);
-            } else {
-                try {
-                    nacosEventListener = new NacosEventListener();
+        try {
+            for (String serviceName : listener.getServiceNames()) {
+                eventListeners.compute(serviceName, (name, existing) -> {
+                    if (existing != null) {
+                        existing.addListener(listener);
+                        return existing;
+                    }
+                    NacosEventListener nacosEventListener = new NacosEventListener();
                     nacosEventListener.addListener(listener);
-                    namingService.subscribe(serviceName, group, nacosEventListener);
-                    eventListeners.put(serviceName, nacosEventListener);
-                } catch (NacosException e) {
-                    logger.error(
-                            REGISTRY_NACOS_EXCEPTION, "", "", "add nacos service instances changed listener fail ", e);
-                }
+                    try {
+                        namingService.subscribe(name, group, nacosEventListener);
+                    } catch (NacosException e) {
+                        logger.error(
+                                REGISTRY_NACOS_EXCEPTION,
+                                "",
+                                "",
+                                "add nacos service instances changed listener fail ",
+                                e);
+                        throw new RpcException(
+                                REGISTRY_EXCEPTION,
+                                "Failed to subscribe nacos service " + name + " for " + registryURL,
+                                e);
+                    }
+                    return nacosEventListener;
+                });
             }
+        } catch (RuntimeException | Error e) {
+            removeServiceInstancesChangedListener(listener);
+            throw e;
         }
     }
 
@@ -189,23 +210,23 @@ public class NacosServiceDiscovery extends AbstractServiceDiscovery {
             return;
         }
         for (String serviceName : listener.getServiceNames()) {
-            NacosEventListener nacosEventListener = eventListeners.get(serviceName);
-            if (nacosEventListener != null) {
+            eventListeners.computeIfPresent(serviceName, (name, nacosEventListener) -> {
                 nacosEventListener.removeListener(listener);
-                if (nacosEventListener.isEmpty()) {
-                    eventListeners.remove(serviceName);
-                    try {
-                        namingService.unsubscribe(serviceName, group, nacosEventListener);
-                    } catch (NacosException e) {
-                        logger.error(
-                                REGISTRY_NACOS_EXCEPTION,
-                                "",
-                                "",
-                                "remove nacos service instances changed listener fail ",
-                                e);
-                    }
+                if (!nacosEventListener.isEmpty()) {
+                    return nacosEventListener;
                 }
-            }
+                try {
+                    namingService.unsubscribe(name, group, nacosEventListener);
+                } catch (NacosException e) {
+                    logger.error(
+                            REGISTRY_NACOS_EXCEPTION,
+                            "",
+                            "",
+                            "remove nacos service instances changed listener fail ",
+                            e);
+                }
+                return null;
+            });
         }
     }
 
