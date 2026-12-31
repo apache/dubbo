@@ -68,11 +68,26 @@ public class DubboMethodArg {
         if (str_value != null) {
             return input instanceof String && str_value.isMatch((String) input);
         } else if (num_value != null) {
-            return num_value.isMatch(Double.valueOf(input.toString()));
+            Double value = toDouble(input);
+            return value != null && num_value.isMatch(value);
         } else if (bool_value != null) {
             return input instanceof Boolean && bool_value.isMatch((Boolean) input);
         }
         return false;
+    }
+
+    private static Double toDouble(Object input) {
+        if (input instanceof Number) {
+            return ((Number) input).doubleValue();
+        }
+        if (input == null) {
+            return null;
+        }
+        try {
+            return Double.valueOf(input.toString());
+        } catch (NumberFormatException e) {
+            return null;
+        }
     }
 
     @Override
