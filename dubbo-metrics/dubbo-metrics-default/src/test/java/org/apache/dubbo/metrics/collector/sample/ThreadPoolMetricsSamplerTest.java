@@ -183,6 +183,41 @@ public class ThreadPoolMetricsSamplerTest {
     }
 
     @Test
+    void testRegisteredGaugesFollowRecreatedExecutor() {
+        ThreadPoolExecutor original = (ThreadPoolExecutor) Executors.newFixedThreadPool(1);
+        ThreadPoolExecutor replacement = (ThreadPoolExecutor) Executors.newFixedThreadPool(3);
+        try {
+            sampler.onUpdate(EXECUTOR_SERVICE_COMPONENT_KEY, "20880", original);
+            List<MetricSample> registered = sampler.sample();
+            Assertions.assertEquals(6, registered.size());
+            Assertions.assertTrue(sampler.calSamplesChanged());
+            GaugeMetricSample<?> coreSize = (GaugeMetricSample<?>) registered.stream()
+                    .filter(sample -> "dubbo.thread.pool.core.size".equals(sample.getName()))
+                    .findFirst()
+                    .get();
+            Assertions.assertEquals(1, coreSize.applyAsLong());
+
+            original.shutdown();
+            sampler.onUpdate(EXECUTOR_SERVICE_COMPONENT_KEY, "20880", replacement);
+
+            Assertions.assertFalse(sampler.calSamplesChanged());
+            Assertions.assertEquals(3, coreSize.applyAsLong());
+            for (MetricSample sample : registered) {
+                ThreadPoolMetric metric = (ThreadPoolMetric) ((GaugeMetricSample<?>) sample).getValue();
+                Assertions.assertSame(replacement, metric.getThreadPoolExecutor());
+            }
+            List<MetricSample> current = sampler.sample();
+            Assertions.assertEquals(registered.size(), current.size());
+            for (MetricSample sample : current) {
+                Assertions.assertSame(coreSize.getValue(), ((GaugeMetricSample<?>) sample).getValue());
+            }
+        } finally {
+            original.shutdownNow();
+            replacement.shutdownNow();
+        }
+    }
+
+    @Test
     void testDataSourceNotify() throws Exception {
         ArgumentCaptor<DataStoreUpdateListener> captor = ArgumentCaptor.forClass(DataStoreUpdateListener.class);
         when(scopeBeanFactory.getBean(FrameworkExecutorRepository.class)).thenReturn(frameworkExecutorRepository);
