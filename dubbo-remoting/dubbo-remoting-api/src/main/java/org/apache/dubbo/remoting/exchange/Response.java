@@ -178,6 +178,14 @@ public class Response {
         mErrorMsg = msg;
     }
 
+    public Response copyWithoutResult() {
+        Response copy = new Response(mId, mVersion);
+        copy.mStatus = this.mStatus;
+        copy.mEvent = this.mEvent;
+        copy.mErrorMsg = this.mErrorMsg;
+        return copy;
+    }
+
     @Override
     public String toString() {
         return "Response [id=" + mId + ", version=" + mVersion + ", status=" + mStatus + ", event=" + mEvent
