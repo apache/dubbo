@@ -142,7 +142,15 @@ public abstract class AbstractServiceDiscovery implements ServiceDiscovery {
                 metadataInfoCacheExpireTime);
     }
 
-    private void startRefreshCache(long nextTime, int metadataInfoCacheSize, int metadataInfoCacheExpireTime) {
+    private synchronized void startRefreshCache(
+            long nextTime, int metadataInfoCacheSize, int metadataInfoCacheExpireTime) {
+        // A refresh task that is already running when destroy() cancels its future
+        // must not reschedule itself, otherwise it would keep running after destroy.
+        // Holding the same monitor as destroy() also makes sure the future assigned
+        // here is the one destroy() cancels.
+        if (isDestroy) {
+            return;
+        }
         this.refreshCacheFuture = applicationModel
                 .getFrameworkModel()
                 .getBeanFactory()
@@ -327,10 +335,22 @@ public abstract class AbstractServiceDiscovery implements ServiceDiscovery {
     }
 
     @Override
-    public final void destroy() throws Exception {
+    public final synchronized void destroy() throws Exception {
+        if (isDestroy) {
+            return;
+        }
+        // register(), update() and unregister() hold this monitor while they talk to
+        // the registry, so destroying under the same monitor guarantees that an
+        // in-flight registration either completes before teardown starts or sees
+        // isDestroy and does not register at all. Without it, destroy() could close
+        // the registry client while doRegister() was still running, the instance
+        // would then be registered after shutdown, and unregister() would refuse to
+        // clean it up because isDestroy is already set.
         isDestroy = true;
         metaCacheManager.destroy();
-        refreshCacheFuture.cancel(true);
+        if (refreshCacheFuture != null) {
+            refreshCacheFuture.cancel(true);
+        }
         doDestroy();
     }
 
