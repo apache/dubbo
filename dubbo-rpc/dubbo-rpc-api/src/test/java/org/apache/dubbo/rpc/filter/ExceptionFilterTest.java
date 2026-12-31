@@ -16,6 +16,7 @@
  */
 package org.apache.dubbo.rpc.filter;
 
+import org.apache.dubbo.common.logger.ErrorTypeAwareLogger;
 import org.apache.dubbo.common.logger.Logger;
 import org.apache.dubbo.common.logger.support.FailsafeErrorTypeAwareLogger;
 import org.apache.dubbo.rpc.AppResponse;
@@ -34,9 +35,13 @@ import org.junit.jupiter.api.Test;
 
 import static org.apache.dubbo.common.constants.LoggerCodeConstants.CONFIG_FILTER_VALIDATION_EXCEPTION;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.BDDMockito.given;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 class ExceptionFilterTest {
@@ -139,5 +144,48 @@ class ExceptionFilterTest {
         Assertions.assertFalse(appResponse.getException() instanceof HessianException);
 
         Assertions.assertEquals(appResponse.getException().getClass(), RuntimeException.class);
+    }
+
+    interface OrderService {
+        void placeOrder(String orderId) throws OrderException;
+    }
+
+    static class OrderException extends RuntimeException {
+        OrderException(String message) {
+            super(message);
+        }
+    }
+
+    static class OrderNotFoundException extends OrderException {
+        OrderNotFoundException(String message) {
+            super(message);
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    @Test
+    void testDeclaredExceptionSubclassIsNotTreatedAsUndeclared() {
+        ExceptionFilter exceptionFilter = new ExceptionFilter();
+        ErrorTypeAwareLogger logger = mock(ErrorTypeAwareLogger.class);
+        exceptionFilter.mockLogger(logger);
+        RpcContext.getServiceContext().setRemoteAddress("127.0.0.1", 1234);
+
+        OrderNotFoundException exception = new OrderNotFoundException("order not found");
+        AppResponse appResponse = new AppResponse();
+        appResponse.setException(exception);
+
+        RpcInvocation invocation = new RpcInvocation(
+                "placeOrder", OrderService.class.getName(), "", new Class<?>[] {String.class}, new Object[] {"1"});
+        Invoker<OrderService> invoker = mock(Invoker.class);
+        when(invoker.getInterface()).thenReturn(OrderService.class);
+
+        exceptionFilter.onResponse(appResponse, invoker, invocation);
+
+        // A subclass of an exception declared in the method signature is a declared
+        // exception, so it must be passed through untouched and must not be logged
+        // as an unchecked and undeclared exception.
+        Assertions.assertSame(exception, appResponse.getException());
+        verify(logger, never()).error(anyString(), anyString(), anyString(), anyString(), any(Throwable.class));
+        RpcContext.removeContext();
     }
 }

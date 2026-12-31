@@ -71,7 +71,10 @@ public class ExceptionFilter implements Filter, Filter.Listener {
                             .getMethod(RpcUtils.getMethodName(invocation), invocation.getParameterTypes());
                     Class<?>[] exceptionClasses = method.getExceptionTypes();
                     for (Class<?> exceptionClass : exceptionClasses) {
-                        if (exception.getClass().equals(exceptionClass)) {
+                        // A subclass of a declared exception is still a declared exception,
+                        // e.g. a method declaring a domain exception may throw a more
+                        // specific subclass of it.
+                        if (exceptionClass.isAssignableFrom(exception.getClass())) {
                             return;
                         }
                     }
