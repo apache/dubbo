@@ -337,7 +337,8 @@ public class TripleInvoker<T> extends AbstractInvoker<T> {
             ExecutorService callbackExecutor) {
 
         String timeoutSource = RpcUtils.timeoutSource(getUrl(), invocation, RpcUtils.getMethodName(invocation));
-        int timeout = RpcUtils.calculateTimeout(getUrl(), invocation, RpcUtils.getMethodName(invocation), 3000);
+        int timeout = RpcUtils.calculateTimeout(
+                getUrl(), invocation, RpcUtils.getMethodName(invocation), CommonConstants.DEFAULT_TIMEOUT);
         RpcDiagnostics.stage(
                 invocation,
                 "deadline.resolve",
