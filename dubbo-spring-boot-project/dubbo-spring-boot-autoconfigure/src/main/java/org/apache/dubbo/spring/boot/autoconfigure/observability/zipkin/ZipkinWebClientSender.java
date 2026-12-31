@@ -77,7 +77,7 @@ class ZipkinWebClientSender extends HttpSender {
         }
 
         private void addDefaultHeaders(HttpHeaders headers) {
-            headers.addAll(getDefaultHeaders());
+            getDefaultHeaders().forEach(headers::addAll);
         }
     }
 }

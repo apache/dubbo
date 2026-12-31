@@ -22,6 +22,10 @@ import org.springframework.boot.web.client.RestTemplateBuilder;
  * Callback interface that can be implemented by beans wishing to customize the
  * {@link RestTemplateBuilder} used to send spans to Zipkin.
  *
+ * <p>This callback depends on the Spring Boot 2/3 builder and is not invoked
+ * on Spring Boot 4, where the builder moved to a different package.
+ * Use {@link ZipkinRestTemplateCustomizer} to customize the template across versions.
+ *
  * @since 3.2.0
  */
 @FunctionalInterface

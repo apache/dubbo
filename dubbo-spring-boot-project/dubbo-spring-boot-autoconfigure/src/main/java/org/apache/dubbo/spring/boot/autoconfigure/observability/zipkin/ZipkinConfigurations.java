@@ -19,8 +19,10 @@ package org.apache.dubbo.spring.boot.autoconfigure.observability.zipkin;
 import org.apache.dubbo.config.nested.ExporterConfig;
 import org.apache.dubbo.spring.boot.autoconfigure.DubboConfigurationProperties;
 import org.apache.dubbo.spring.boot.autoconfigure.observability.zipkin.customizer.ZipkinRestTemplateBuilderCustomizer;
+import org.apache.dubbo.spring.boot.autoconfigure.observability.zipkin.customizer.ZipkinRestTemplateCustomizer;
 import org.apache.dubbo.spring.boot.autoconfigure.observability.zipkin.customizer.ZipkinWebClientBuilderCustomizer;
 
+import java.time.Duration;
 import java.util.concurrent.atomic.AtomicReference;
 
 import io.opentelemetry.exporter.zipkin.ZipkinSpanExporter;
@@ -28,12 +30,14 @@ import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnBean;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnClass;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingClass;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.boot.web.client.RestTemplateBuilder;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.Import;
+import org.springframework.http.client.SimpleClientHttpRequestFactory;
 import org.springframework.web.client.RestTemplate;
 import org.springframework.web.reactive.function.client.WebClient;
 import zipkin2.Span;
@@ -51,12 +55,23 @@ import static org.apache.dubbo.spring.boot.autoconfigure.observability.Observabi
  */
 class ZipkinConfigurations {
 
+    private static final Duration MAX_TIMEOUT = Duration.ofMillis(Integer.MAX_VALUE);
+
+    static int timeoutMillis(Duration timeout) {
+        if (timeout.isNegative()) {
+            throw new IllegalArgumentException("Zipkin timeout must not be negative");
+        }
+        // Compare before converting since even Duration.toMillis() can overflow.
+        return timeout.compareTo(MAX_TIMEOUT) > 0 ? Integer.MAX_VALUE : (int) timeout.toMillis();
+    }
+
     @Configuration(proxyBeanMethods = false)
     @ConditionalOnProperty(prefix = DUBBO_TRACING_ZIPKIN_CONFIG_PREFIX, name = "endpoint")
     @Import({
         UrlConnectionSenderConfiguration.class,
         WebClientSenderConfiguration.class,
-        RestTemplateSenderConfiguration.class
+        RestTemplateSenderConfiguration.class,
+        SimpleRestTemplateSenderConfiguration.class
     })
     static class SenderConfiguration {}
 
@@ -71,15 +86,15 @@ class ZipkinConfigurations {
             URLConnectionSender.Builder builder = URLConnectionSender.newBuilder();
             ExporterConfig.ZipkinConfig zipkinConfig =
                     properties.getTracing().getTracingExporter().getZipkinConfig();
-            builder.connectTimeout((int) zipkinConfig.getConnectTimeout().toMillis());
-            builder.readTimeout((int) zipkinConfig.getReadTimeout().toMillis());
+            builder.connectTimeout(timeoutMillis(zipkinConfig.getConnectTimeout()));
+            builder.readTimeout(timeoutMillis(zipkinConfig.getReadTimeout()));
             builder.endpoint(zipkinConfig.getEndpoint());
             return builder.build();
         }
     }
 
     @Configuration(proxyBeanMethods = false)
-    @ConditionalOnClass(RestTemplate.class)
+    @ConditionalOnClass({RestTemplate.class, RestTemplateBuilder.class})
     @EnableConfigurationProperties(DubboConfigurationProperties.class)
     static class RestTemplateSenderConfiguration {
 
@@ -87,14 +102,17 @@ class ZipkinConfigurations {
         @ConditionalOnMissingBean(Sender.class)
         ZipkinRestTemplateSender restTemplateSender(
                 DubboConfigurationProperties properties,
-                ObjectProvider<ZipkinRestTemplateBuilderCustomizer> customizers) {
+                ObjectProvider<ZipkinRestTemplateBuilderCustomizer> customizers,
+                ObjectProvider<ZipkinRestTemplateCustomizer> templateCustomizers) {
             ExporterConfig.ZipkinConfig zipkinConfig =
                     properties.getTracing().getTracingExporter().getZipkinConfig();
             RestTemplateBuilder restTemplateBuilder = new RestTemplateBuilder()
                     .setConnectTimeout(zipkinConfig.getConnectTimeout())
                     .setReadTimeout(zipkinConfig.getReadTimeout());
             restTemplateBuilder = applyCustomizers(restTemplateBuilder, customizers);
-            return new ZipkinRestTemplateSender(zipkinConfig.getEndpoint(), restTemplateBuilder.build());
+            RestTemplate template = restTemplateBuilder.build();
+            templateCustomizers.orderedStream().forEach(customizer -> customizer.customize(template));
+            return new ZipkinRestTemplateSender(zipkinConfig.getEndpoint(), template);
         }
 
         private RestTemplateBuilder applyCustomizers(
@@ -107,6 +125,29 @@ class ZipkinConfigurations {
                 currentBuilder = customizer.customize(currentBuilder);
             }
             return currentBuilder;
+        }
+    }
+
+    // Spring Boot 4 moved RestTemplateBuilder, but Spring Web still provides RestTemplate.
+    @Configuration(proxyBeanMethods = false)
+    @ConditionalOnClass(RestTemplate.class)
+    @ConditionalOnMissingClass("org.springframework.boot.web.client.RestTemplateBuilder")
+    @EnableConfigurationProperties(DubboConfigurationProperties.class)
+    static class SimpleRestTemplateSenderConfiguration {
+
+        @Bean
+        @ConditionalOnMissingBean(Sender.class)
+        ZipkinRestTemplateSender restTemplateSender(
+                DubboConfigurationProperties properties,
+                ObjectProvider<ZipkinRestTemplateCustomizer> templateCustomizers) {
+            ExporterConfig.ZipkinConfig zipkinConfig =
+                    properties.getTracing().getTracingExporter().getZipkinConfig();
+            SimpleClientHttpRequestFactory factory = new SimpleClientHttpRequestFactory();
+            factory.setConnectTimeout(timeoutMillis(zipkinConfig.getConnectTimeout()));
+            factory.setReadTimeout(timeoutMillis(zipkinConfig.getReadTimeout()));
+            RestTemplate template = new RestTemplate(factory);
+            templateCustomizers.orderedStream().forEach(customizer -> customizer.customize(template));
+            return new ZipkinRestTemplateSender(zipkinConfig.getEndpoint(), template);
         }
     }
 
