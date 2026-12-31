@@ -102,6 +102,13 @@ public class CollectionUtils {
         return map.entrySet().stream().collect(Collectors.toMap(Map.Entry::getValue, Map.Entry::getKey));
     }
 
+    /**
+     * Applies {@link #split(List, String)} to each list in the map.
+     *
+     * @param list the lists of entries grouped by key
+     * @param separator the non-empty string separating keys from values
+     * @return the split entries grouped by the original keys, or {@code null} if the input map is {@code null}
+     */
     public static Map<String, Map<String, String>> splitAll(Map<String, List<String>> list, String separator) {
         if (list == null) {
             return null;
@@ -124,6 +131,14 @@ public class CollectionUtils {
         return result;
     }
 
+    /**
+     * Splits each item at the first occurrence of the separator.
+     * Items without a separator are mapped to an empty string.
+     *
+     * @param list the entries to split
+     * @param separator the non-empty string separating keys from values
+     * @return the key-value pairs, or {@code null} if the list is {@code null}
+     */
     public static Map<String, String> split(List<String> list, String separator) {
         if (list == null) {
             return null;
@@ -137,7 +152,7 @@ public class CollectionUtils {
             if (index == -1) {
                 map.put(item, "");
             } else {
-                map.put(item.substring(0, index), item.substring(index + 1));
+                map.put(item.substring(0, index), item.substring(index + separator.length()));
             }
         }
         return map;

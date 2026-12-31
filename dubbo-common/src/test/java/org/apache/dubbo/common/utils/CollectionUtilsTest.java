@@ -112,6 +112,14 @@ class CollectionUtilsTest {
     }
 
     @Test
+    void testSplitWithMultiCharacterSeparator() {
+        List<String> entries = Arrays.asList("key::value::part", "empty::", "bare");
+        Map<String, String> expected = toStringMap("key", "value::part", "empty", "", "bare", "");
+
+        assertEquals(expected, CollectionUtils.split(entries, "::"));
+    }
+
+    @Test
     void testSplitAll() {
         assertNull(CollectionUtils.splitAll(null, null));
         assertNull(CollectionUtils.splitAll(null, "-"));
