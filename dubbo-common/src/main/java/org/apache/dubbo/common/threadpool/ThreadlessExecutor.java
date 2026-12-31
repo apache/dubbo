@@ -35,8 +35,8 @@ import java.util.concurrent.locks.LockSupport;
  * any thread.
  * <p>
  * Tasks submitted to this executor through {@link #execute(Runnable)} will not get scheduled to a specific thread, though normal executors always do the schedule.
- * Those tasks are stored in a blocking queue and will only be executed when a thread calls {@link #waitAndDrain()}, the thread executing the task
- * is exactly the same as the one calling waitAndDrain.
+ * Those tasks are stored in a non-blocking queue and are executed on the calling thread of
+ * {@link #waitAndDrain(long)} or {@link #shutdownNow()} (also invoked by {@link #shutdown()}).
  */
 public class ThreadlessExecutor extends AbstractExecutorService {
     private static final Logger logger = LoggerFactory.getLogger(ThreadlessExecutor.class.getName());
@@ -48,13 +48,24 @@ public class ThreadlessExecutor extends AbstractExecutorService {
     private volatile boolean shutdownHooksExecuted;
 
     /**
-     * Wait thread. It must be visible to other threads and does not need to be thread-safe
+     * Holds the single thread waiting in {@link #waitAndDrain(long)}, {@code null} when idle,
+     * or the {@code SHUTDOWN} sentinel once shutdown begins.
      */
     private final AtomicReference<Object> waiter = new AtomicReference<>();
 
     /**
-     * Waits until there is a task, executes the task and all queued tasks (if there're any). The task is either a normal
-     * response or a timeout response.
+     * Drains queued tasks on the calling thread, waiting until a task is available if the queue is empty.
+     * <p>
+     * Only one thread can wait at a time. If the queue is empty and another thread is already waiting,
+     * or if this executor has been shut down, this method does not wait; it drains any tasks currently
+     * in the queue and returns.
+     * <p>
+     * If the current thread becomes the waiter and no task arrives before {@code deadline} (compared
+     * against {@link System#nanoTime()}), this method returns without running a task. If shutdown begins
+     * while waiting, it stops waiting, drains any remaining queued tasks, and returns.
+     *
+     * @param deadline absolute deadline in nanoseconds (from {@link System#nanoTime()})
+     * @throws InterruptedException if the current thread is interrupted before entering or while waiting
      */
     public void waitAndDrain(long deadline) throws InterruptedException {
         throwIfInterrupted();
@@ -89,10 +100,11 @@ public class ThreadlessExecutor extends AbstractExecutorService {
     }
 
     /**
-     * If the calling thread is still waiting for a callback task, add the task into the blocking queue to wait for schedule.
-     * Otherwise, submit to shared callback executor directly.
+     * Adds the task to the non-blocking queue and unparks the current waiter (if any) if not shut down.
+     * If shutdown has already started, attempts to remove the task and throws {@link RejectedExecutionException}
+     * if removal succeeds.
      *
-     * @param runnable
+     * @param runnable the task to execute
      */
     @Override
     public void execute(Runnable runnable) {
@@ -122,9 +134,6 @@ public class ThreadlessExecutor extends AbstractExecutorService {
         }
     }
 
-    /**
-     * The following methods are still not supported
-     */
     @Override
     public void shutdown() {
         shutdownNow();
