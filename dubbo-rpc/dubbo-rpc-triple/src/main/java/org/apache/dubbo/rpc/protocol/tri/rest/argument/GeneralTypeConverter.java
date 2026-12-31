@@ -1270,7 +1270,7 @@ public class GeneralTypeConverter implements TypeConverter {
                 sb.append('0');
             }
         }
-        sb.append(offset).append(":00");
+        sb.append(Math.abs(offset)).append(":00");
         return TimeZone.getTimeZone(sb.toString());
     }
 

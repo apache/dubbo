@@ -22,6 +22,8 @@ import org.apache.dubbo.rpc.protocol.tri.rest.argument.GeneralTypeConverter;
 import org.apache.dubbo.rpc.protocol.tri.rest.util.TypeUtils;
 
 import java.util.List;
+import java.util.TimeZone;
+import java.util.concurrent.TimeUnit;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
@@ -51,5 +53,14 @@ class GeneralTypeConverterTest {
         Class<?> type = TypeUtils.getActualType(
                 GeneralTypeConverterTest.class.getField("items").getGenericType());
         logger.info(String.valueOf(type));
+    }
+
+    @Test
+    void convertsNumericTimeZoneOffsets() {
+        GeneralTypeConverter converter = new GeneralTypeConverter(FrameworkModel.defaultModel());
+        for (int offset = -12; offset <= 12; offset++) {
+            TimeZone zone = converter.convert(offset, TimeZone.class);
+            Assertions.assertEquals(TimeUnit.HOURS.toMillis(offset), zone.getRawOffset(), "offset " + offset);
+        }
     }
 }
