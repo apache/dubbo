@@ -49,10 +49,7 @@ public class AttachmentConditionMatcher extends AbstractConditionMatcher {
     @Override
     protected String getValue(Map<String, String> sample, URL url, Invocation invocation) {
         try {
-            // split the rule
-            String[] expressArray = key.split("\\.");
-            String argumentExpress = expressArray[0];
-            final Matcher matcher = ATTACHMENTS_PATTERN.matcher(argumentExpress);
+            final Matcher matcher = ATTACHMENTS_PATTERN.matcher(key);
             if (!matcher.find()) {
                 return DOES_NOT_FOUND_VALUE;
             }

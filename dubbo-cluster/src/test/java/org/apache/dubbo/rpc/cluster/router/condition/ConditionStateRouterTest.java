@@ -646,6 +646,49 @@ class ConditionStateRouterTest {
     }
 
     @Test
+    void testRoute_Attachments_Key_With_Dot() {
+        List<Invoker<String>> originInvokers = new ArrayList<>();
+        originInvokers.add(
+                new MockInvoker<>(URL.valueOf("dubbo://10.20.3.3:20880/com.foo.BarService?region=hangzhou")));
+        originInvokers.add(new MockInvoker<>(URL.valueOf("dubbo://" + LOCAL_HOST + ":20880/com.foo.BarService")));
+        BitList<Invoker<String>> invokers = new BitList<>(originInvokers);
+        URL consumerUrl = URL.valueOf("consumer://" + LOCAL_HOST + "/com.foo.BarService");
+
+        RpcInvocation gray = new RpcInvocation();
+        gray.setAttachment("dubbo.tag", "gray");
+        RpcInvocation stable = new RpcInvocation();
+        stable.setAttachment("dubbo.tag", "stable");
+
+        StateRouter<String> router = new ConditionStateRouterFactory()
+                .getRouter(
+                        String.class,
+                        getRouteUrl("attachments[dubbo.tag] = gray => region = hangzhou")
+                                .addParameter(FORCE_KEY, String.valueOf(true)));
+        Assertions.assertEquals(
+                1,
+                router.route(invokers.clone(), consumerUrl, gray, false, new Holder<>())
+                        .size());
+        Assertions.assertEquals(
+                2,
+                router.route(invokers.clone(), consumerUrl, stable, false, new Holder<>())
+                        .size());
+
+        router = new ConditionStateRouterFactory()
+                .getRouter(
+                        String.class,
+                        getRouteUrl("attachments[dubbo.tag] != gray => region = hangzhou")
+                                .addParameter(FORCE_KEY, String.valueOf(true)));
+        Assertions.assertEquals(
+                2,
+                router.route(invokers.clone(), consumerUrl, gray, false, new Holder<>())
+                        .size());
+        Assertions.assertEquals(
+                1,
+                router.route(invokers.clone(), consumerUrl, stable, false, new Holder<>())
+                        .size());
+    }
+
+    @Test
     void testRoute_Range_Pattern() {
         StateRouter router = new ConditionStateRouterFactory()
                 .getRouter(
