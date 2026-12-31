@@ -1311,7 +1311,7 @@ public final class StringUtils {
             return str;
         }
         int index = str.indexOf(separator);
-        return index == INDEX_NOT_FOUND ? EMPTY_STRING : str.substring(index + 1);
+        return index == INDEX_NOT_FOUND ? EMPTY_STRING : str.substring(index + Character.charCount(separator));
     }
 
     /**
@@ -1335,7 +1335,7 @@ public final class StringUtils {
             return str;
         }
         int index = str.lastIndexOf(separator);
-        return index == INDEX_NOT_FOUND || index == str.length() - 1 ? EMPTY_STRING : str.substring(index + 1);
+        return index == INDEX_NOT_FOUND ? EMPTY_STRING : str.substring(index + Character.charCount(separator));
     }
 
     /**

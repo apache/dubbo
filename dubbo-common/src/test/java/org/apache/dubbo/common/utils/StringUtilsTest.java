@@ -537,6 +537,17 @@ class StringUtilsTest {
     }
 
     @Test
+    void testSubstringAfterSupplementarySeparator() {
+        int separator = 0x1F600;
+        String delimiter = new String(Character.toChars(separator));
+        String text = "a" + delimiter + "b" + delimiter + "c";
+        assertEquals("b" + delimiter + "c", StringUtils.substringAfter(text, separator));
+        assertEquals("c", StringUtils.substringAfterLast(text, separator));
+        assertEquals("", StringUtils.substringAfter("a" + delimiter, separator));
+        assertEquals("", StringUtils.substringAfterLast(text + delimiter, separator));
+    }
+
+    @Test
     void testToBoolean() {
         // true representations
         assertEquals(Boolean.TRUE, toBoolean("true"));
