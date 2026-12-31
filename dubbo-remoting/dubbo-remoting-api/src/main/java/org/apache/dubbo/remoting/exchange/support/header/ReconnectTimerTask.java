@@ -21,6 +21,8 @@ import org.apache.dubbo.common.logger.LoggerFactory;
 import org.apache.dubbo.common.timer.HashedWheelTimer;
 import org.apache.dubbo.remoting.Channel;
 import org.apache.dubbo.remoting.Client;
+import org.apache.dubbo.remoting.RemotingException;
+import org.apache.dubbo.remoting.transport.AbstractClient;
 
 import static org.apache.dubbo.common.constants.LoggerCodeConstants.INTERNAL_ERROR;
 import static org.apache.dubbo.common.constants.LoggerCodeConstants.TRANSPORT_FAILED_RECONNECT;
@@ -41,6 +43,14 @@ public class ReconnectTimerTask extends AbstractTimerTask {
         start();
     }
 
+    private void reconnect(Channel channel) throws RemotingException {
+        if (channel instanceof AbstractClient) {
+            ((AbstractClient) channel).reconnectOnTimer();
+        } else {
+            ((Client) channel).reconnect();
+        }
+    }
+
     @Override
     protected void doTask(Channel channel) {
         try {
@@ -51,7 +61,7 @@ public class ReconnectTimerTask extends AbstractTimerTask {
             if (!channel.isConnected()) {
                 try {
                     logger.info("Initial connection to " + channel);
-                    ((Client) channel).reconnect();
+                    reconnect(channel);
                 } catch (Exception e) {
                     logger.error(TRANSPORT_FAILED_RECONNECT, "", "", "Fail to connect to" + channel, e);
                 }
@@ -64,7 +74,7 @@ public class ReconnectTimerTask extends AbstractTimerTask {
                         "Reconnect to channel " + channel + ", because heartbeat read idle time out: " + idleTimeout
                                 + "ms");
                 try {
-                    ((Client) channel).reconnect();
+                    reconnect(channel);
                 } catch (Exception e) {
                     logger.error(TRANSPORT_FAILED_RECONNECT, "", "", channel + "reconnect failed during idle time.", e);
                 }
