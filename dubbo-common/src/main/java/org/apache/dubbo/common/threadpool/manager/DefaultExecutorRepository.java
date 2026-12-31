@@ -79,7 +79,6 @@ public class DefaultExecutorRepository implements ExecutorRepository, ExtensionA
 
     private final ApplicationModel applicationModel;
     private final FrameworkExecutorRepository frameworkExecutorRepository;
-    private ExecutorSupport executorSupport;
 
     private final DataStore dataStore;
 
@@ -508,9 +507,9 @@ public class DefaultExecutorRepository implements ExecutorRepository, ExtensionA
 
     @Override
     public ExecutorSupport getExecutorSupport(URL url) {
-        if (executorSupport == null) {
-            executorSupport = new DefaultExecutorSupport(url);
-        }
-        return executorSupport;
+        // Each support is bound to the URL it was created for: provider executors are
+        // keyed by port, so caching the first support would dispatch every other
+        // protocol/port to the first port's thread pool.
+        return new DefaultExecutorSupport(url);
     }
 }
