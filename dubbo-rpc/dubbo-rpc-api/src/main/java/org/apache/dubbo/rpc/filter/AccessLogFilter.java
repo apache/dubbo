@@ -88,7 +88,7 @@ public class AccessLogFilter implements Filter {
     private final ConcurrentMap<String, Queue<AccessLogData>> logEntries = new ConcurrentHashMap<>();
 
     private final AtomicBoolean scheduled = new AtomicBoolean();
-    private ScheduledFuture<?> future;
+    private volatile ScheduledFuture<?> future;
 
     /**
      * Default constructor initialize demon thread for writing into access log file with names with access log key
@@ -115,23 +115,34 @@ public class AccessLogFilter implements Filter {
             // configuration is needed .
             if (future != null && !future.isCancelled()) {
                 future.cancel(true);
+                future = null;
+                // Allow the writer to be scheduled again by a later invocation of a
+                // service that does have accesslog enabled.
+                scheduled.set(false);
                 logger.info("Access log task cancelled ...");
             }
             return invoker.invoke(inv);
         }
 
         if (scheduled.compareAndSet(false, true)) {
-            future = inv.getModuleModel()
-                    .getApplicationModel()
-                    .getFrameworkModel()
-                    .getBeanFactory()
-                    .getBean(FrameworkExecutorRepository.class)
-                    .getSharedScheduledExecutor()
-                    .scheduleWithFixedDelay(
-                            new AccesslogRefreshTask(isFixedPath),
-                            LOG_OUTPUT_INTERVAL,
-                            LOG_OUTPUT_INTERVAL,
-                            TimeUnit.MILLISECONDS);
+            try {
+                future = inv.getModuleModel()
+                        .getApplicationModel()
+                        .getFrameworkModel()
+                        .getBeanFactory()
+                        .getBean(FrameworkExecutorRepository.class)
+                        .getSharedScheduledExecutor()
+                        .scheduleWithFixedDelay(
+                                new AccesslogRefreshTask(isFixedPath),
+                                LOG_OUTPUT_INTERVAL,
+                                LOG_OUTPUT_INTERVAL,
+                                TimeUnit.MILLISECONDS);
+            } catch (RuntimeException e) {
+                // Do not leave the flag set when scheduling failed, otherwise the
+                // writer could never be scheduled again.
+                scheduled.set(false);
+                throw e;
+            }
             logger.info("Access log task started ...");
         }
         Optional<AccessLogData> optionalAccessLogData = Optional.empty();
@@ -291,6 +302,10 @@ public class AccessLogFilter implements Filter {
 
     // test purpose only
     public void destroy() {
-        future.cancel(true);
+        if (future != null) {
+            future.cancel(true);
+            future = null;
+        }
+        scheduled.set(false);
     }
 }

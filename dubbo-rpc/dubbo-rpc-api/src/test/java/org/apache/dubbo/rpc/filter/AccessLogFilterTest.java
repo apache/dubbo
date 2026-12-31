@@ -108,6 +108,46 @@ class AccessLogFilterTest {
         }
     }
 
+    @Test
+    @SuppressWarnings("unchecked")
+    void testWriterRestartsAfterServiceWithoutAccessLog() throws Exception {
+        long originalInterval = AccessLogFilter.getInterval();
+        AccessLogFilter.setInterval(200);
+        AccessLogFilter filter = new AccessLogFilter();
+        try {
+            Invocation invocation = new MockInvocation();
+            Invoker<AccessLogFilterTest> enabledInvoker =
+                    new MyInvoker<>(URL.valueOf("test://test:11/test?accesslog=true"));
+            Invoker<AccessLogFilterTest> disabledInvoker =
+                    new MyInvoker<>(URL.valueOf("test://test:11/test?accesslog=false"));
+
+            // A service with accesslog enabled starts the shared writer and queues an entry.
+            filter.invoke(enabledInvoker, invocation);
+            // A service without accesslog cancels the shared writer.
+            filter.invoke(disabledInvoker, invocation);
+            // The enabled service is invoked again: its entry must still be flushed,
+            // so the writer has to be scheduled again.
+            filter.invoke(enabledInvoker, invocation);
+
+            Field field = AccessLogFilter.class.getDeclaredField("logEntries");
+            field.setAccessible(true);
+            Map<String, Queue<AccessLogData>> logs = (Map<String, Queue<AccessLogData>>) field.get(filter);
+            assertEquals(2, logs.get("true").size());
+
+            long deadline = System.currentTimeMillis() + 5000;
+            while (!logs.get("true").isEmpty() && System.currentTimeMillis() < deadline) {
+                Thread.sleep(50);
+            }
+            assertTrue(
+                    logs.get("true").isEmpty(),
+                    "access log entries of an enabled service were never flushed after another "
+                            + "service without accesslog cancelled the writer");
+        } finally {
+            filter.destroy();
+            AccessLogFilter.setInterval(originalInterval);
+        }
+    }
+
     private void sleep() {
         try {
             Thread.sleep(600);
