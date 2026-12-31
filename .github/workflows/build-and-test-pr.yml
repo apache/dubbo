@@ -184,6 +184,24 @@ jobs:
           echo "version=$REVISION" >> $GITHUB_OUTPUT
           echo "dubbo version: $REVISION"
 
+  boot4-triple-smoke:
+    name: "Packaged Boot 4 Triple smoke test"
+    needs: check-format
+    runs-on: ubuntu-22.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: zulu
+          java-version: 21
+          cache: maven
+      - name: "Package Boot 4 demo and invoke Triple over Tomcat"
+        run: |
+          demo=dubbo-demo/dubbo-demo-spring-boot/dubbo-demo-spring-boot4-triple
+          ./mvnw ${{ env.MAVEN_ARGS }} -P spring-boot-4 -pl "$demo" -am -Dmaven.test.skip=true package
+          python3 "$demo/verify_packaged_triple.py"
+
   unit-test-prepare:
     name: "Preparation for Unit Test"
     needs: check-format
