@@ -347,8 +347,17 @@ public class GeneralTypeConverter implements TypeConverter {
                 case "boolean":
                     return toBoolean(num);
                 case "java.math.BigInteger":
+                    if (num instanceof BigDecimal) {
+                        return ((BigDecimal) num).toBigInteger();
+                    }
                     return BigInteger.valueOf(num.longValue());
                 case "java.math.BigDecimal":
+                    if (num instanceof BigInteger) {
+                        return new BigDecimal((BigInteger) num);
+                    }
+                    if (num instanceof Long || num instanceof AtomicLong) {
+                        return BigDecimal.valueOf(num.longValue());
+                    }
                     return BigDecimal.valueOf(num.doubleValue());
                 case "java.util.Date":
                     return new Date(num.longValue());
