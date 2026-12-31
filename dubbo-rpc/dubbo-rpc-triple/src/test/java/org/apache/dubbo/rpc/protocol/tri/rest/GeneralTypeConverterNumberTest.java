@@ -40,6 +40,14 @@ class GeneralTypeConverterNumberTest {
     }
 
     @Test
+    void keepsLongValueSemanticsForOtherBigIntegerSources() {
+        GeneralTypeConverter converter = new GeneralTypeConverter(FrameworkModel.defaultModel());
+        Assertions.assertEquals(
+                BigInteger.valueOf(Long.MAX_VALUE), converter.convert(Long.MAX_VALUE, BigInteger.class));
+        Assertions.assertEquals(BigInteger.valueOf(-1), converter.convert(-1.75, BigInteger.class));
+    }
+
+    @Test
     void truncatesOnlyTheFractionWhenConvertingBigDecimalToBigInteger() {
         GeneralTypeConverter converter = new GeneralTypeConverter(FrameworkModel.defaultModel());
         BigDecimal value = new BigDecimal("18446744073709551617.75");
