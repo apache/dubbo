@@ -20,6 +20,8 @@ import org.apache.dubbo.remoting.Channel;
 import org.apache.dubbo.remoting.RemotingException;
 import org.apache.dubbo.remoting.telnet.TelnetHandler;
 
+import java.util.Locale;
+
 import org.junit.jupiter.api.Test;
 
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -41,6 +43,22 @@ class LogTelnetHandlerTest {
         assertTrue(result.contains("\r\nCURRENT LOG LEVEL:ERROR"));
         String result2 = log.telnet(mockChannel, "warn");
         assertTrue(result2.contains("\r\nCURRENT LOG LEVEL:WARN"));
+    }
+
+    @Test
+    void testChangeLogLevelUnderTurkishLocale() throws RemotingException {
+        mockChannel = mock(Channel.class);
+
+        // "info" is the one level name containing 'i'; under tr-TR the default-locale
+        // toUpperCase() yields "İNFO", which Level.valueOf() cannot parse.
+        Locale previous = Locale.getDefault();
+        try {
+            Locale.setDefault(new Locale("tr", "TR"));
+            String result = log.telnet(mockChannel, "info");
+            assertTrue(result.contains("\r\nCURRENT LOG LEVEL:INFO"), result);
+        } finally {
+            Locale.setDefault(previous);
+        }
     }
 
     @Test
