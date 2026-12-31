@@ -42,6 +42,21 @@ public class ReferenceCountExporter<T> implements Exporter<T> {
         count.incrementAndGet();
     }
 
+    /**
+     * Release one reference without unexporting the wrapped exporter. Used
+     * when a re-export has already replaced this exporter with a fresh one
+     * for the same service: unexporting the replaced exporter would destroy
+     * the origin invoker that the new exporter still delegates to, but the
+     * reference must still be dropped so that the cached exporter is removed
+     * once no registry holds it any more. Otherwise a later export of the
+     * same service would silently reuse this stale exporter.
+     */
+    public void releaseSupersededReference() {
+        if (count.decrementAndGet() == 0) {
+            exporterFactory.remove(providerKey, this);
+        }
+    }
+
     @Override
     public void unexport() {
         if (count.decrementAndGet() == 0) {

@@ -727,4 +727,86 @@ class RegistryProtocolTest {
         verify(localExporter, times(1)).unexport();
         moduleModel.getServiceRepository().unregisterProvider(providerModel);
     }
+
+    /**
+     * Re-exporting (e.g. after a configurator override) replaces the wrapper's
+     * reference-counted local exporter with a fresh one. The reference on the
+     * replaced exporter must be released, otherwise it stays cached forever:
+     * after unexport, exporting the same service again would silently reuse
+     * the stale exporter (with the pre-override url) instead of exporting
+     * afresh. The replaced exporter itself must not be unexported, as that
+     * would destroy the origin invoker the new exporter still delegates to.
+     */
+    @Test
+    void testReExportReleasesReplacedLocalExporterReference() throws Exception {
+        ApplicationModel applicationModel = ApplicationModel.defaultModel();
+        applicationModel.getApplicationConfigManager().setApplication(new ApplicationConfig("application1"));
+        applicationModel.setDeployer(mock(ApplicationDeployer.class));
+        ModuleModel moduleModel = applicationModel.getDefaultModule();
+
+        ProviderModel providerModel = mock(ProviderModel.class);
+        when(providerModel.getServiceKey()).thenReturn(DemoService.class.getName());
+        List<ProviderModel.RegisterStatedURL> statedUrls = new ArrayList<>();
+        when(providerModel.getStatedUrl()).thenReturn(statedUrls);
+        Mockito.doAnswer(invocation -> {
+                    statedUrls.add(invocation.getArgument(0));
+                    return null;
+                })
+                .when(providerModel)
+                .addStatedUrl(Mockito.any());
+        moduleModel.getServiceRepository().registerProvider(providerModel);
+
+        URL providerUrl = URL.valueOf("dubbo://127.0.0.1:20880/" + DemoService.class.getName() + "?interface="
+                        + DemoService.class.getName())
+                .setScopeModel(moduleModel)
+                .setServiceModel(providerModel);
+        URL registryUrl = URL.valueOf(
+                        "registry://127.0.0.1:2181/org.apache.dubbo.registry.RegistryService?registry=zookeeper")
+                .setScopeModel(moduleModel);
+
+        Registry registry = mock(Registry.class);
+        when(registry.getUrl()).thenReturn(registryUrl);
+
+        Protocol protocol = mock(Protocol.class);
+        Exporter<?> firstExporter = mock(Exporter.class);
+        Exporter<?> reExportedExporter = mock(Exporter.class);
+        Exporter<?> freshExporter = mock(Exporter.class);
+        Mockito.doReturn(firstExporter, reExportedExporter, freshExporter)
+                .when(protocol)
+                .export(Mockito.any());
+
+        RegistryProtocol registryProtocol = new RegistryProtocol() {
+            @Override
+            protected Registry getRegistry(URL url) {
+                return registry;
+            }
+        };
+        registryProtocol.setFrameworkModel(applicationModel.getFrameworkModel());
+        registryProtocol.setProtocol(protocol);
+
+        Invoker<?> invoker = mock(Invoker.class);
+        when(invoker.getUrl()).thenReturn(registryUrl.putAttribute(EXPORT_KEY, providerUrl));
+        when(invoker.getInterface()).thenReturn((Class) DemoService.class);
+
+        Exporter<?> exporter = registryProtocol.export(invoker);
+        registryProtocol.reExport(invoker, providerUrl.addParameter("weight", "200"));
+
+        // the replaced exporter is superseded, not unexported: unexporting it
+        // would destroy the origin invoker behind the new exporter
+        verify(firstExporter, Mockito.never()).unexport();
+        verify(reExportedExporter, Mockito.never()).unexport();
+
+        exporter.unexport();
+        verify(reExportedExporter, times(1)).unexport();
+        verify(firstExporter, Mockito.never()).unexport();
+
+        // exporting again must create a fresh local exporter, not reuse the
+        // stale one left in the cache by the re-export
+        Exporter<?> exporterAgain = registryProtocol.export(invoker);
+        verify(protocol, times(3)).export(Mockito.any());
+
+        exporterAgain.unexport();
+        verify(freshExporter, times(1)).unexport();
+        moduleModel.getServiceRepository().unregisterProvider(providerModel);
+    }
 }
