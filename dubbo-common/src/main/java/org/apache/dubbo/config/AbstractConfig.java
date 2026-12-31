@@ -932,7 +932,12 @@ public abstract class AbstractConfig implements Serializable {
                     if (inner == null) {
                         inner = clazz.getDeclaredConstructor().newInstance();
                     }
-                    Map<String, String> subProperties = ConfigurationUtils.getSubProperties(properties, fieldName);
+                    // Nested properties may be written in kebab-case (e.g. tracing-exporter.zipkin-config),
+                    // so look up both the kebab-case and the camelCase field name. Kebab-case is the
+                    // documented form, so it wins when both spellings of the same property are present.
+                    Map<String, String> subProperties = ConfigurationUtils.getSubProperties(
+                            properties, StringUtils.convertToSplitName(fieldName, "-"));
+                    ConfigurationUtils.getSubProperties(properties, fieldName).forEach(subProperties::putIfAbsent);
                     InmemoryConfiguration subPropsConfiguration = new InmemoryConfiguration(subProperties);
                     assignProperties(inner, environment, subProperties, subPropsConfiguration, configMode);
                     method.invoke(obj, inner);
