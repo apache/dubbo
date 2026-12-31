@@ -21,6 +21,7 @@ import org.apache.dubbo.rpc.model.FrameworkModel;
 import org.apache.dubbo.rpc.protocol.tri.rest.argument.GeneralTypeConverter;
 import org.apache.dubbo.rpc.protocol.tri.rest.util.TypeUtils;
 
+import java.math.BigInteger;
 import java.util.List;
 
 import org.junit.jupiter.api.Assertions;
@@ -32,6 +33,17 @@ class GeneralTypeConverterTest {
     private static final Logger logger = LoggerFactory.getLogger(GeneralTypeConverterTest.class);
 
     public List<? extends Number>[] items;
+
+    @Test
+    void convertsNonZeroIntegersWithoutTruncation() {
+        GeneralTypeConverter converter = new GeneralTypeConverter(FrameworkModel.defaultModel());
+        Assertions.assertTrue(converter.convert(1L << 32, Boolean.class));
+        Assertions.assertTrue(converter.convert(Long.MIN_VALUE, boolean.class));
+        Assertions.assertTrue(converter.convert(BigInteger.ONE.shiftLeft(64), Boolean.class));
+        Assertions.assertTrue(converter.convert(BigInteger.ONE.shiftLeft(64).negate(), boolean.class));
+        Assertions.assertFalse(converter.convert(BigInteger.ZERO, Boolean.class));
+        Assertions.assertFalse(converter.convert(0L, boolean.class));
+    }
 
     @Test
     void convert() throws NoSuchFieldException {
