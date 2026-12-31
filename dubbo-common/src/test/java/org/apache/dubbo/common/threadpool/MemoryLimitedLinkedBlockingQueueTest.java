@@ -17,6 +17,7 @@
 package org.apache.dubbo.common.threadpool;
 
 import java.lang.instrument.Instrumentation;
+import java.lang.reflect.Proxy;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -24,6 +25,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import net.bytebuddy.agent.ByteBuddyAgent;
 import org.junit.jupiter.api.Test;
@@ -130,6 +132,47 @@ class MemoryLimitedLinkedBlockingQueueTest {
     }
 
     @Test
+    void testTimedOfferAccountsForMemory() throws InterruptedException {
+        final Instrumentation instrumentation = instrumentation();
+        Object first = new Object();
+        long objectSize = instrumentation.getObjectSize(first);
+        MemoryLimitedLinkedBlockingQueue<Object> queue =
+                new MemoryLimitedLinkedBlockingQueue<>(objectSize + 1, instrumentation);
+
+        assertTrue(queue.offer(first, 1, TimeUnit.SECONDS));
+        assertEquals(objectSize, queue.getCurrentMemory());
+        assertFalse(queue.offer(new Object(), 10, TimeUnit.MILLISECONDS));
+        assertEquals(objectSize, queue.getCurrentMemory());
+        assertSame(first, queue.poll());
+        assertEquals(0, queue.getCurrentMemory());
+        assertTrue(queue.offer(new Object(), 1, TimeUnit.SECONDS));
+    }
+
+    @Test
+    void testPutReleasesMemoryWhenInterrupted() {
+        MemoryLimitedLinkedBlockingQueue<Object> queue =
+                new MemoryLimitedLinkedBlockingQueue<>(1024, interruptingInstrumentation());
+        try {
+            assertThrows(InterruptedException.class, () -> queue.put(new Object()));
+            assertEquals(0, queue.getCurrentMemory());
+        } finally {
+            Thread.interrupted();
+        }
+    }
+
+    @Test
+    void testTimedOfferReleasesMemoryWhenInterrupted() {
+        MemoryLimitedLinkedBlockingQueue<Object> queue =
+                new MemoryLimitedLinkedBlockingQueue<>(1024, interruptingInstrumentation());
+        try {
+            assertThrows(InterruptedException.class, () -> queue.offer(new Object(), 1, TimeUnit.SECONDS));
+            assertEquals(0, queue.getCurrentMemory());
+        } finally {
+            Thread.interrupted();
+        }
+    }
+
+    @Test
     void testCollectionConstructorAccountsForInitialElements() {
         final Instrumentation instrumentation = instrumentation();
         Object first = new Object();
@@ -152,5 +195,20 @@ class MemoryLimitedLinkedBlockingQueueTest {
     private static Instrumentation instrumentation() {
         ByteBuddyAgent.install();
         return ByteBuddyAgent.getInstrumentation();
+    }
+
+    private static Instrumentation interruptingInstrumentation() {
+        final Instrumentation delegate = instrumentation();
+        final AtomicBoolean shouldInterrupt = new AtomicBoolean(true);
+        return (Instrumentation) Proxy.newProxyInstance(
+                MemoryLimitedLinkedBlockingQueueTest.class.getClassLoader(),
+                new Class<?>[] {Instrumentation.class},
+                (proxy, method, args) -> {
+                    Object result = method.invoke(delegate, args);
+                    if ("getObjectSize".equals(method.getName()) && shouldInterrupt.compareAndSet(true, false)) {
+                        Thread.currentThread().interrupt();
+                    }
+                    return result;
+                });
     }
 }
