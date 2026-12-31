@@ -19,7 +19,9 @@ package org.apache.dubbo.remoting.transport.netty4;
 import org.apache.dubbo.common.BatchExecutorQueue;
 import org.apache.dubbo.remoting.exchange.support.MultiMessage;
 
+import java.util.ArrayList;
 import java.util.LinkedList;
+import java.util.List;
 import java.util.Queue;
 
 import io.netty.channel.Channel;
@@ -69,11 +71,15 @@ public class Netty4BatchWriteQueue extends BatchExecutorQueue<Netty4BatchWriteQu
         if (multiMessage.size() == 1) {
             finalMessage = multiMessage.get(0);
         }
+        // Snapshot the promises prepared for this flush. Later flushes can be issued
+        // while this write is still in flight, and their promises must be completed
+        // by their own write, not by this one.
+        List<ChannelPromise> batchPromises = new ArrayList<>(promises);
+        promises.clear();
         channel.writeAndFlush(finalMessage).addListener(new ChannelFutureListener() {
             @Override
             public void operationComplete(ChannelFuture future) throws Exception {
-                ChannelPromise cp;
-                while ((cp = promises.poll()) != null) {
+                for (ChannelPromise cp : batchPromises) {
                     if (future.isSuccess()) {
                         cp.setSuccess();
                     } else {
