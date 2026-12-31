@@ -331,7 +331,11 @@ public final class DubboBootstrap {
                         try {
                             condition.await();
                         } catch (InterruptedException e) {
+                            // Restore the interrupt status and stop waiting. Looping back into
+                            // condition.await() with the status set would throw again immediately,
+                            // busy-looping and flooding the log until the application stops.
                             Thread.currentThread().interrupt();
+                            break;
                         }
                     }
                 });
