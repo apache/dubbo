@@ -188,7 +188,7 @@ public class CollectionUtils {
             Object key = entry.getKey();
             Object value1 = entry.getValue();
             Object value2 = map2.get(key);
-            if (!objectEquals(value1, value2)) {
+            if (!objectEquals(value1, value2) || (value1 == null && !map2.containsKey(key))) {
                 return false;
             }
         }

@@ -185,6 +185,17 @@ class CollectionUtilsTest {
     }
 
     @Test
+    void testMapEqualsWithNullValues() {
+        Map<String, String> first = Collections.singletonMap("a", null);
+        Map<String, String> second = Collections.singletonMap("b", null);
+
+        assertFalse(CollectionUtils.mapEquals(first, second));
+        assertFalse(CollectionUtils.mapEquals(second, first));
+        assertTrue(CollectionUtils.mapEquals(first, Collections.singletonMap("a", null)));
+        assertFalse(CollectionUtils.mapEquals(first, Collections.singletonMap("a", "value")));
+    }
+
+    @Test
     void testStringMap1() {
         assertThat(toStringMap("key", "value"), equalTo(Collections.singletonMap("key", "value")));
     }
