@@ -157,6 +157,10 @@ public final class DateUtils {
                     isIso = false;
                     break;
                 case '-':
+                    // A leading minus may be the sign of an epoch millisecond value.
+                    if (i == 0 && len > 1) {
+                        continue;
+                    }
                     hasDate = true;
                     break;
                 case 'T':

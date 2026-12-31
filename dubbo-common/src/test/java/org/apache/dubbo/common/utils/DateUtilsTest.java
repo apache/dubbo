@@ -65,6 +65,18 @@ class DateUtilsTest {
     }
 
     @ParameterizedTest
+    @CsvSource({"-1", "-1000000000", "-315619200000", "0", "1736426096000"})
+    void parseAcceptsEpochMillisOnEitherSideOfTheEpoch(long millis) {
+        assertEquals(new Date(millis), DateUtils.parse(Long.toString(millis)));
+    }
+
+    @ParameterizedTest
+    @CsvSource({"-", "--1", "1-2"})
+    void parseRejectsMalformedEpochMillis(String input) {
+        assertThrows(IllegalArgumentException.class, () -> DateUtils.parse(input));
+    }
+
+    @ParameterizedTest
     @CsvSource({"2025-01-09T12:34:56.123Z", "2025-01-09T12:34:56.123000Z", "2025-01-09T12:34:56.123000000Z"})
     void parsePreservesIsoFractionalSeconds(String timestamp) {
         assertEquals(Instant.parse(timestamp), DateUtils.parse(timestamp).toInstant());
