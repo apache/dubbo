@@ -547,4 +547,27 @@ class AbstractRegistryTest {
         cacheUrl = abstractRegistry.getCacheUrls(nullUrl);
         Assertions.assertTrue(Objects.isNull(cacheUrl));
     }
+
+    @Test
+    void testUnsubscribeOneListenerKeepsNotifiedUrlsForRemainingListener() {
+        NotifyListener remainingListener = urls -> {};
+        abstractRegistry.subscribe(testUrl, listener);
+        abstractRegistry.subscribe(testUrl, remainingListener);
+        List<URL> urls = new ArrayList<>();
+        urls.add(testUrl);
+        abstractRegistry.notify(testUrl, remainingListener, urls);
+        Assertions.assertEquals(urls, abstractRegistry.lookup(testUrl));
+
+        abstractRegistry.unsubscribe(testUrl, listener);
+
+        // The remaining listener is still subscribed to the same url, so the
+        // last notified provider list must stay available to it.
+        Assertions.assertTrue(abstractRegistry.getSubscribed().get(testUrl).contains(remainingListener));
+        Assertions.assertEquals(urls, abstractRegistry.lookup(testUrl));
+        Assertions.assertEquals(1, abstractRegistry.getCacheUrls(testUrl).size());
+
+        // Once the last listener goes away the notified urls are cleared.
+        abstractRegistry.unsubscribe(testUrl, remainingListener);
+        Assertions.assertFalse(abstractRegistry.getNotified().containsKey(testUrl));
+    }
 }

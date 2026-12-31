@@ -474,8 +474,13 @@ public abstract class AbstractRegistry implements Registry {
             listeners.remove(listener);
         }
 
-        // do not forget remove notified
-        notified.remove(url);
+        // The notified urls are shared by every listener subscribed to this url,
+        // so only drop them once the last listener has gone away. Removing them
+        // while another listener remains would leave lookup()/getCacheUrls()
+        // empty for that listener until the next notification arrives.
+        if (listeners == null || listeners.isEmpty()) {
+            notified.remove(url);
+        }
     }
 
     protected void recover() throws Exception {
