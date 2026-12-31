@@ -27,9 +27,8 @@ import org.apache.dubbo.rpc.protocol.tri.rest.filter.RestFilter;
 import org.apache.dubbo.rpc.protocol.tri.rest.filter.RestFilter.Listener;
 import org.apache.dubbo.rpc.protocol.tri.rest.util.RestUtils;
 
-import javax.servlet.http.HttpServletRequest;
-import javax.servlet.http.HttpServletResponse;
-
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Method;
 import java.util.Arrays;
 
 import org.springframework.web.servlet.HandlerInterceptor;
@@ -49,7 +48,40 @@ public final class HandlerInterceptorAdapter implements RestExtensionAdapter<Han
 
     private static final class HandlerInterceptorRestFilter implements RestFilter, Listener {
 
+        private static final Method PRE_HANDLE;
+        private static final Method POST_HANDLE;
+        private static final Method AFTER_COMPLETION;
+
+        static {
+            try {
+                Class<?> request = ServletApi.REQUEST;
+                Class<?> response = ServletApi.RESPONSE;
+                PRE_HANDLE = HandlerInterceptor.class.getMethod("preHandle", request, response, Object.class);
+                POST_HANDLE = HandlerInterceptor.class.getMethod(
+                        "postHandle", request, response, Object.class, ModelAndView.class);
+                AFTER_COMPLETION = HandlerInterceptor.class.getMethod(
+                        "afterCompletion", request, response, Object.class, Exception.class);
+            } catch (NoSuchMethodException e) {
+                throw new IllegalStateException(e);
+            }
+        }
+
         private final HandlerInterceptor interceptor;
+
+        private Object invoke(Method method, Object... args) throws Exception {
+            try {
+                return method.invoke(interceptor, args);
+            } catch (InvocationTargetException e) {
+                Throwable cause = e.getCause();
+                if (cause instanceof Exception) {
+                    throw (Exception) cause;
+                }
+                if (cause instanceof Error) {
+                    throw (Error) cause;
+                }
+                throw new RpcException(cause);
+            }
+        }
 
         @Override
         public int getPriority() {
@@ -68,7 +100,7 @@ public final class HandlerInterceptorAdapter implements RestExtensionAdapter<Han
         @Override
         public void doFilter(HttpRequest request, HttpResponse response, FilterChain chain) throws Exception {
             Object handler = request.attribute(RestConstants.HANDLER_ATTRIBUTE);
-            if (interceptor.preHandle((HttpServletRequest) request, (HttpServletResponse) response, handler)) {
+            if ((boolean) invoke(PRE_HANDLE, request, response, handler)) {
                 chain.doFilter(request, response);
             }
         }
@@ -82,14 +114,14 @@ public final class HandlerInterceptorAdapter implements RestExtensionAdapter<Han
             Object handler = request.attribute(RestConstants.HANDLER_ATTRIBUTE);
             ModelAndView mv = new ModelAndView();
             mv.addObject("result", result);
-            interceptor.postHandle((HttpServletRequest) request, (HttpServletResponse) response, handler, mv);
+            invoke(POST_HANDLE, request, response, handler, mv);
         }
 
         @Override
         public void onError(Throwable t, HttpRequest request, HttpResponse response) throws Exception {
             Object handler = request.attribute(RestConstants.HANDLER_ATTRIBUTE);
             Exception ex = t instanceof Exception ? (Exception) t : new RpcException(t);
-            interceptor.afterCompletion((HttpServletRequest) request, (HttpServletResponse) response, handler, ex);
+            invoke(AFTER_COMPLETION, request, response, handler, ex);
         }
 
         @Override
