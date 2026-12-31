@@ -1225,7 +1225,19 @@ public class RegistryProtocol implements Protocol, ScopeModelAware {
         }
 
         public void setExporter(Exporter<T> exporter) {
+            Exporter<T> replaced = this.exporter;
             this.exporter = exporter;
+            if (replaced != exporter && replaced instanceof ReferenceCountExporter) {
+                // A re-export replaces the reference-counted local exporter
+                // with a fresh one. Release the reference this wrapper held
+                // on the replaced exporter, otherwise it stays in the
+                // ExporterFactory cache forever and a later export of the
+                // same service silently reuses the stale exporter (with the
+                // pre-override url) instead of exporting afresh. The
+                // replaced exporter itself is not unexported: that would
+                // destroy the origin invoker the new exporter delegates to.
+                ((ReferenceCountExporter<T>) replaced).releaseSupersededReference();
+            }
         }
 
         @Override
