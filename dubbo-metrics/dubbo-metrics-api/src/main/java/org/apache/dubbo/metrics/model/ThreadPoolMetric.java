@@ -37,7 +37,7 @@ public class ThreadPoolMetric implements Metric {
 
     private String threadPoolName;
 
-    private ThreadPoolExecutor threadPoolExecutor;
+    private volatile ThreadPoolExecutor threadPoolExecutor;
 
     public ThreadPoolMetric(String applicationName, String threadPoolName, ThreadPoolExecutor threadPoolExecutor) {
         this.applicationName = applicationName;

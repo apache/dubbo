@@ -22,7 +22,6 @@ import org.apache.dubbo.common.store.DataStore;
 import org.apache.dubbo.common.store.DataStoreUpdateListener;
 import org.apache.dubbo.common.threadpool.manager.FrameworkExecutorRepository;
 import org.apache.dubbo.common.threadpool.support.AbortPolicyWithReport;
-import org.apache.dubbo.common.utils.ConcurrentHashMapUtils;
 import org.apache.dubbo.metrics.collector.DefaultMetricsCollector;
 import org.apache.dubbo.metrics.model.ThreadPoolMetric;
 import org.apache.dubbo.metrics.model.key.MetricsKey;
@@ -33,8 +32,6 @@ import org.apache.dubbo.rpc.model.ApplicationModel;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
-import java.util.Objects;
-import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.ThreadPoolExecutor;
@@ -77,32 +74,41 @@ public class ThreadPoolMetricsSampler implements MetricsSampler, DataStoreUpdate
     }
 
     public void addExecutors(String name, ExecutorService executorService) {
-        Optional.ofNullable(executorService)
-                .filter(Objects::nonNull)
-                .filter(e -> e instanceof ThreadPoolExecutor)
-                .map(e -> (ThreadPoolExecutor) e)
-                .ifPresent(threadPoolExecutor -> {
-                    if (sampleThreadPoolExecutor.put(name, threadPoolExecutor) == null) {
-                        samplesChanged.set(true);
-                    }
-                });
+        if (!(executorService instanceof ThreadPoolExecutor)) {
+            return;
+        }
+        ThreadPoolExecutor executor = (ThreadPoolExecutor) executorService;
+        ThreadPoolExecutor previous = sampleThreadPoolExecutor.put(name, executor);
+        if (previous == null) {
+            samplesChanged.set(true);
+        } else if (previous != executor) {
+            // Registered gauges retain the same metric object when a pool is recreated.
+            threadPoolMetricMap.computeIfPresent(name, (key, metric) -> {
+                metric.setThreadPoolExecutor(sampleThreadPoolExecutor.get(key));
+                return metric;
+            });
+        }
     }
 
     @Override
     public List<MetricSample> sample() {
         List<MetricSample> metricSamples = new ArrayList<>();
 
-        sampleThreadPoolExecutor.forEach((name, executor) -> {
-            metricSamples.addAll(createMetricsSample(name, executor));
-        });
+        sampleThreadPoolExecutor.keySet().forEach(name -> metricSamples.addAll(createMetricsSample(name)));
 
         return metricSamples;
     }
 
-    private List<MetricSample> createMetricsSample(String name, ThreadPoolExecutor executor) {
+    private List<MetricSample> createMetricsSample(String name) {
         List<MetricSample> list = new ArrayList<>();
-        ThreadPoolMetric threadPoolMetric = ConcurrentHashMapUtils.computeIfAbsent(
-                threadPoolMetricMap, name, v -> new ThreadPoolMetric(collector.getApplicationName(), name, executor));
+        ThreadPoolMetric threadPoolMetric = threadPoolMetricMap.get(name);
+        if (threadPoolMetric == null) {
+            // Coordinate the first lookup with replacements without locking subsequent reads on Java 8.
+            threadPoolMetric = threadPoolMetricMap.computeIfAbsent(
+                    name,
+                    key -> new ThreadPoolMetric(
+                            collector.getApplicationName(), key, sampleThreadPoolExecutor.get(key)));
+        }
         list.add(new GaugeMetricSample<>(
                 MetricsKey.THREAD_POOL_CORE_SIZE,
                 threadPoolMetric.getTags(),
