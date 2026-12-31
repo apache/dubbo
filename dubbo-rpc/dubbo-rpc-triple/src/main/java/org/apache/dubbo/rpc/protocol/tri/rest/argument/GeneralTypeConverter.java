@@ -1170,7 +1170,10 @@ public class GeneralTypeConverter implements TypeConverter {
         if (type == BigDecimal.class) {
             return ((BigDecimal) n).compareTo(BigDecimal.ZERO) != 0;
         }
-        return n.intValue() != 0;
+        if (n instanceof BigInteger) {
+            return ((BigInteger) n).signum() != 0;
+        }
+        return n.longValue() != 0;
     }
 
     private static Boolean toBoolean(String str) {
