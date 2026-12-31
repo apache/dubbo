@@ -19,6 +19,7 @@ package org.apache.dubbo.rpc.filter.tps;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
@@ -76,6 +77,51 @@ class StatItemTest {
 
         Assertions.assertEquals(
                 taskList.stream().map(Task::getCount).reduce(Integer::sum).get(), 100);
+    }
+
+    @Test
+    void testWindowResetUnderConcurrency() throws Exception {
+        // At a window boundary every racing thread used to refill the token
+        // bucket on its own, so far more than `rate` calls could be allowed
+        // in a single window. Hammer across several boundaries and check the
+        // total stays within what the elapsed windows can legitimately allow.
+        final int rate = 10;
+        final long interval = 100L;
+        statItem = new StatItem("test", rate, interval);
+
+        int threadNum = 64;
+        AtomicInteger allowed = new AtomicInteger();
+        long stopAt = System.currentTimeMillis() + 350L;
+        CountDownLatch startLatch = new CountDownLatch(1);
+        CountDownLatch stopLatch = new CountDownLatch(threadNum);
+        for (int i = 0; i < threadNum; i++) {
+            new Thread(() -> {
+                        try {
+                            startLatch.await();
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                            return;
+                        }
+                        while (System.currentTimeMillis() < stopAt) {
+                            if (statItem.isAllowable()) {
+                                allowed.incrementAndGet();
+                            }
+                        }
+                        stopLatch.countDown();
+                    })
+                    .start();
+        }
+        long start = System.currentTimeMillis();
+        startLatch.countDown();
+        stopLatch.await();
+        long elapsed = System.currentTimeMillis() - start;
+
+        // Initial window plus one window per elapsed interval, with one
+        // window of slack for scheduling at the boundaries.
+        long maxAllowed = (elapsed / interval + 2) * rate;
+        assertTrue(
+                allowed.get() <= maxAllowed,
+                "allowed " + allowed.get() + " calls in " + elapsed + "ms, expected at most " + maxAllowed);
     }
 
     static class Task implements Runnable {
