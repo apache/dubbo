@@ -22,12 +22,14 @@ import org.apache.dubbo.rpc.model.person.PersonInfo;
 import org.apache.dubbo.rpc.model.person.PersonStatus;
 import org.apache.dubbo.rpc.model.person.Phone;
 
+import java.io.Serializable;
 import java.lang.reflect.Array;
 import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Date;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
@@ -341,7 +343,76 @@ class JavaBeanSerializeUtilTest {
         assertEqualsPrimitive(child.getAge(), childDescriptor.getProperty("age"));
     }
 
-    public static class Parent {
+    @Test
+    void testDeserialize_Circular_Reference() {
+        Parent parent = new Parent();
+        parent.setAge(Integer.MAX_VALUE);
+        parent.setEmail("a@b");
+        parent.setName("zhangsan");
+
+        Child child = new Child();
+        child.setAge(100);
+        child.setName("lisi");
+        child.setParent(parent);
+        parent.setChild(child);
+
+        JavaBeanDescriptor descriptor = JavaBeanSerializeUtil.serialize(parent, JavaBeanAccessor.METHOD);
+        Parent result = (Parent) JavaBeanSerializeUtil.deserialize(descriptor);
+
+        Assertions.assertEquals(parent.getName(), result.getName());
+        Assertions.assertEquals(parent.getAge(), result.getAge());
+        Assertions.assertNotNull(result.getChild());
+        Assertions.assertEquals(child.getName(), result.getChild().getName());
+        Assertions.assertEquals(child.getAge(), result.getChild().getAge());
+        Assertions.assertSame(result, result.getChild().getParent());
+    }
+
+    @Test
+    void testDeserialize_SelfReferencingCollection() {
+        List<Object> list = new ArrayList<>();
+        list.add(list);
+        list.add("dubbo");
+
+        JavaBeanDescriptor descriptor = JavaBeanSerializeUtil.serialize(list);
+        List<?> result = (List<?>) JavaBeanSerializeUtil.deserialize(descriptor);
+
+        Assertions.assertEquals(2, result.size());
+        Assertions.assertSame(result, result.get(0));
+        Assertions.assertEquals("dubbo", result.get(1));
+    }
+
+    @Test
+    void testDeserialize_SharedCollectionIsNotDuplicated() {
+        List<String> inner = new ArrayList<>();
+        inner.add("dubbo");
+        List<List<String>> outer = new ArrayList<>();
+        outer.add(inner);
+        outer.add(inner);
+
+        JavaBeanDescriptor descriptor = JavaBeanSerializeUtil.serialize(outer);
+        List<?> result = (List<?>) JavaBeanSerializeUtil.deserialize(descriptor);
+
+        Assertions.assertEquals(2, result.size());
+        Assertions.assertSame(result.get(0), result.get(1));
+        Assertions.assertEquals(1, ((List<?>) result.get(0)).size());
+        Assertions.assertEquals("dubbo", ((List<?>) result.get(0)).get(0));
+    }
+
+    @Test
+    void testDeserialize_SelfReferencingMap() {
+        Map<String, Object> map = new HashMap<>();
+        map.put("name", "dubbo");
+        map.put("self", map);
+
+        JavaBeanDescriptor descriptor = JavaBeanSerializeUtil.serialize(map);
+        Map<?, ?> result = (Map<?, ?>) JavaBeanSerializeUtil.deserialize(descriptor);
+
+        Assertions.assertEquals(2, result.size());
+        Assertions.assertEquals("dubbo", result.get("name"));
+        Assertions.assertSame(result, result.get("self"));
+    }
+
+    public static class Parent implements Serializable {
         public String gender;
         public String email;
         String name;
@@ -386,7 +457,7 @@ class JavaBeanSerializeUtilTest {
         }
     }
 
-    public static class Child {
+    public static class Child implements Serializable {
         public String gender;
         public int age;
         String toy;
