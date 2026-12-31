@@ -240,8 +240,9 @@ public final class DateUtils {
     }
 
     public static Date toDate(TemporalAccessor temporal) {
-        if (temporal instanceof Instant) {
-            return Date.from((Instant) temporal);
+        // A parsed zone name can resolve an instant without exposing OFFSET_SECONDS.
+        if (temporal.isSupported(ChronoField.INSTANT_SECONDS) && temporal.isSupported(ChronoField.NANO_OF_SECOND)) {
+            return Date.from(Instant.from(temporal));
         }
         long timestamp;
         if (temporal.isSupported(ChronoField.EPOCH_DAY)) {
