@@ -53,7 +53,6 @@ public class AdaptiveLoadBalance extends AbstractLoadBalance {
         long startTime = System.currentTimeMillis();
         invocation.getAttributes().put(Constants.ADAPTIVE_LOADBALANCE_START_TIME, startTime);
         invocation.getAttributes().put(LOADBALANCE_KEY, LoadbalanceRules.ADAPTIVE);
-        adaptiveMetrics.addConsumerReq(getServiceKey(invoker, invocation));
         adaptiveMetrics.setPickTime(getServiceKey(invoker, invocation), startTime);
 
         return invoker;

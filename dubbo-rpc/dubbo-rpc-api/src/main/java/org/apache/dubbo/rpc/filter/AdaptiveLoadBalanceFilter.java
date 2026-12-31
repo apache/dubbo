@@ -83,24 +83,28 @@ public class AdaptiveLoadBalanceFilter implements Filter, Filter.Listener {
 
     @Override
     public Result invoke(Invoker<?> invoker, Invocation invocation) throws RpcException {
+        // Counted here and not in the load balancer, because the cluster may discard a selected invoker and reselect
+        if (LoadbalanceRules.ADAPTIVE.equals(invocation.getAttributes().get(LOADBALANCE_KEY))) {
+            adaptiveMetrics.addConsumerReq(getServiceKey(invoker, invocation));
+        }
         return invoker.invoke(invocation);
     }
 
-    private String buildServiceKey(Invocation invocation) {
+    private String buildServiceKey(Invoker<?> invoker, Invocation invocation) {
         StringBuilder sb = new StringBuilder(128);
-        sb.append(invocation.getInvoker().getUrl().getAddress()).append(":").append(invocation.getProtocolServiceKey());
+        sb.append(invoker.getUrl().getAddress()).append(":").append(invocation.getProtocolServiceKey());
         return sb.toString();
     }
 
-    private String getServiceKey(Invocation invocation) {
+    private String getServiceKey(Invoker<?> invoker, Invocation invocation) {
 
-        String key = (String) invocation.getAttributes().get(invocation.getInvoker());
+        String key = (String) invocation.getAttributes().get(invoker);
         if (StringUtils.isNotEmpty(key)) {
             return key;
         }
 
-        key = buildServiceKey(invocation);
-        invocation.getAttributes().put(invocation.getInvoker(), key);
+        key = buildServiceKey(invoker, invocation);
+        invocation.getAttributes().put(invoker, key);
         return key;
     }
 
@@ -112,7 +116,7 @@ public class AdaptiveLoadBalanceFilter implements Filter, Filter.Listener {
             if (StringUtils.isEmpty(loadBalance) || !LoadbalanceRules.ADAPTIVE.equals(loadBalance)) {
                 return;
             }
-            adaptiveMetrics.addConsumerSuccess(getServiceKey(invocation));
+            adaptiveMetrics.addConsumerSuccess(getServiceKey(invoker, invocation));
             String attachment = appResponse.getAttachment(Constants.ADAPTIVE_LOADBALANCE_ATTACHMENT_KEY);
             if (StringUtils.isNotEmpty(attachment)) {
                 String[] parties = COMMA_SPLIT_PATTERN.split(attachment);
@@ -134,7 +138,7 @@ public class AdaptiveLoadBalanceFilter implements Filter, Filter.Listener {
                 }
 
                 getExecutor().execute(() -> {
-                    adaptiveMetrics.setProviderMetrics(getServiceKey(invocation), metricsMap);
+                    adaptiveMetrics.setProviderMetrics(getServiceKey(invoker, invocation), metricsMap);
                 });
             }
         } finally {
@@ -147,7 +151,7 @@ public class AdaptiveLoadBalanceFilter implements Filter, Filter.Listener {
         String loadBalance = (String) invocation.getAttributes().get(LOADBALANCE_KEY);
         if (StringUtils.isNotEmpty(loadBalance) && LoadbalanceRules.ADAPTIVE.equals(loadBalance)) {
             getExecutor().execute(() -> {
-                adaptiveMetrics.addErrorReq(getServiceKey(invocation));
+                adaptiveMetrics.addErrorReq(getServiceKey(invoker, invocation));
             });
         }
     }
