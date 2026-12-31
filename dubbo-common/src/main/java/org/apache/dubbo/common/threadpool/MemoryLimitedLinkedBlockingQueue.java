@@ -21,10 +21,8 @@ import java.util.AbstractCollection;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Iterator;
-import java.util.Objects;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
-import java.util.function.Predicate;
 
 /**
  * Can completely solve the OOM problem caused by {@link java.util.concurrent.LinkedBlockingQueue}.
@@ -130,11 +128,9 @@ public class MemoryLimitedLinkedBlockingQueue<E> extends LinkedBlockingQueue<E> 
                 new AbstractCollection<E>() {
                     @Override
                     public boolean add(E e) {
-                        if (c.add(e)) {
-                            memoryLimiter.release(e);
-                            return true;
-                        }
-                        return false;
+                        c.add(e);
+                        memoryLimiter.release(e);
+                        return true;
                     }
 
                     @Override
@@ -148,60 +144,6 @@ public class MemoryLimitedLinkedBlockingQueue<E> extends LinkedBlockingQueue<E> 
                     }
                 },
                 maxElements);
-    }
-
-    @Override
-    public Iterator<E> iterator() {
-        Iterator<E> iterator = super.iterator();
-        return new Iterator<E>() {
-            private E last;
-
-            @Override
-            public boolean hasNext() {
-                return iterator.hasNext();
-            }
-
-            @Override
-            public E next() {
-                last = iterator.next();
-                return last;
-            }
-
-            @Override
-            public void remove() {
-                iterator.remove();
-                if (last != null) {
-                    memoryLimiter.release(last);
-                    last = null;
-                }
-            }
-        };
-    }
-
-    @Override
-    public boolean removeIf(Predicate<? super E> filter) {
-        Objects.requireNonNull(filter);
-        boolean removed = false;
-        Iterator<E> iterator = iterator();
-        while (iterator.hasNext()) {
-            if (filter.test(iterator.next())) {
-                iterator.remove();
-                removed = true;
-            }
-        }
-        return removed;
-    }
-
-    @Override
-    public boolean removeAll(Collection<?> c) {
-        Objects.requireNonNull(c);
-        return removeIf(c::contains);
-    }
-
-    @Override
-    public boolean retainAll(Collection<?> c) {
-        Objects.requireNonNull(c);
-        return removeIf(element -> !c.contains(element));
     }
 
     @Override

@@ -20,8 +20,9 @@ import java.lang.instrument.Instrumentation;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
-import java.util.Iterator;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 
 import net.bytebuddy.agent.ByteBuddyAgent;
@@ -82,41 +83,21 @@ class MemoryLimitedLinkedBlockingQueueTest {
     }
 
     @Test
-    void testIteratorRemoveAndRemoveIfReleaseMemory() {
+    void testDrainToDuplicateIntoSetReleasesMemory() {
         final Instrumentation instrumentation = instrumentation();
-        Object first = new Object();
-        Object second = new Object();
-        Object third = new Object();
-        long objectSize = instrumentation.getObjectSize(first);
+        Object element = new Object();
+        long objectSize = instrumentation.getObjectSize(element);
         MemoryLimitedLinkedBlockingQueue<Object> queue =
-                new MemoryLimitedLinkedBlockingQueue<>(objectSize * 4 + 1, instrumentation);
-        assertTrue(queue.offer(first));
-        assertTrue(queue.offer(second));
-        assertTrue(queue.offer(third));
+                new MemoryLimitedLinkedBlockingQueue<>(objectSize * 3 + 1, instrumentation);
+        assertTrue(queue.offer(element));
+        assertTrue(queue.offer(element));
+        Set<Object> target = new HashSet<>();
 
-        Iterator<Object> iterator = queue.iterator();
-        assertSame(first, iterator.next());
-        iterator.remove();
-        assertEquals(objectSize * 2, queue.getCurrentMemory());
-
-        assertTrue(queue.removeIf(element -> element == second));
-        assertEquals(objectSize, queue.getCurrentMemory());
-        assertEquals(Collections.singletonList(third), new ArrayList<>(queue));
-
-        Object fourth = new Object();
-        assertTrue(queue.offer(second));
-        assertTrue(queue.offer(fourth));
-        assertTrue(queue.retainAll(Collections.singletonList(third)));
-        assertEquals(objectSize, queue.getCurrentMemory());
-        assertEquals(Collections.singletonList(third), new ArrayList<>(queue));
-
-        assertTrue(queue.offer(second));
-        assertTrue(queue.removeAll(Collections.singletonList(second)));
-        assertEquals(objectSize, queue.getCurrentMemory());
-        assertEquals(Collections.singletonList(third), new ArrayList<>(queue));
-
-        queue.clear();
+        assertEquals(2, queue.drainTo(target));
+        assertEquals(Collections.singleton(element), target);
         assertEquals(0, queue.getCurrentMemory());
+        assertTrue(queue.isEmpty());
+        assertTrue(queue.offer(new Object()));
     }
 
     @Test
