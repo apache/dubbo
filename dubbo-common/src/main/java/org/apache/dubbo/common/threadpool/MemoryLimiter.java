@@ -29,7 +29,7 @@ public class MemoryLimiter {
 
     private final Instrumentation inst;
 
-    private long memoryLimit;
+    private volatile long memoryLimit;
 
     private final LongAdder memory = new LongAdder();
 
@@ -58,6 +58,7 @@ public class MemoryLimiter {
             throw new IllegalArgumentException();
         }
         this.memoryLimit = memoryLimit;
+        signalNotLimitedAll();
     }
 
     public long getMemoryLimit() {
@@ -85,6 +86,15 @@ public class MemoryLimiter {
         acquireLock.lock();
         try {
             notLimited.signal();
+        } finally {
+            acquireLock.unlock();
+        }
+    }
+
+    private void signalNotLimitedAll() {
+        acquireLock.lock();
+        try {
+            notLimited.signalAll();
         } finally {
             acquireLock.unlock();
         }
