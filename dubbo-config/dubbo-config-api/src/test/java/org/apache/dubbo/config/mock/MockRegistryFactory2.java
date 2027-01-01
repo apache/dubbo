@@ -22,9 +22,11 @@ import org.apache.dubbo.registry.RegistryFactory;
 
 public class MockRegistryFactory2 implements RegistryFactory {
     public static Registry registry;
+    public static final java.util.Map<Integer, Registry> registriesByPort =
+            new java.util.concurrent.ConcurrentHashMap<>();
 
     @Override
     public Registry getRegistry(URL url) {
-        return registry;
+        return registriesByPort.getOrDefault(url.getPort(), registry);
     }
 }
