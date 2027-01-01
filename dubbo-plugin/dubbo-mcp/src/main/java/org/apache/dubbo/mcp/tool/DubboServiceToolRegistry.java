@@ -138,7 +138,10 @@ public class DubboServiceToolRegistry {
     }
 
     public void unregisterService(ProviderModel providerModel) {
-        String serviceKey = getServiceKey(providerModel);
+        unregisterServiceByKey(getServiceKey(providerModel));
+    }
+
+    public void unregisterServiceByKey(String serviceKey) {
         Set<String> toolNames = serviceToToolsMapping.remove(serviceKey);
 
         if (toolNames == null || toolNames.isEmpty()) {
@@ -164,10 +167,7 @@ public class DubboServiceToolRegistry {
         }
 
         if (unregisteredCount > 0) {
-            logger.info(
-                    "Unregistered {} MCP tools for service: {}",
-                    unregisteredCount,
-                    providerModel.getServiceModel().getInterfaceName());
+            logger.info("Unregistered {} MCP tools for service: {}", unregisteredCount, serviceKey);
         }
     }
 
