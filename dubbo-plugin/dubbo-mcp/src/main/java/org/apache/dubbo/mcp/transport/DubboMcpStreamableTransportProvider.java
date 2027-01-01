@@ -38,6 +38,7 @@ import org.apache.dubbo.rpc.RpcContext;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -418,24 +419,10 @@ public class DubboMcpStreamableTransportProvider implements McpStreamableServerT
 
             if (message instanceof McpSchema.JSONRPCResponse) {
                 session.accept((McpSchema.JSONRPCResponse) message).block();
-                response.setStatus(HttpStatus.ACCEPTED.getCode());
-                if (responseObserver != null) {
-                    responseObserver.onNext(ServerSentEvent.<byte[]>builder()
-                            .event("response")
-                            .data("{\"status\":\"accepted\"}".getBytes(StandardCharsets.UTF_8))
-                            .build());
-                    responseObserver.onCompleted();
-                }
+                acknowledgePost(response, responseObserver);
             } else if (message instanceof McpSchema.JSONRPCNotification) {
                 session.accept((McpSchema.JSONRPCNotification) message).block();
-                response.setStatus(HttpStatus.ACCEPTED.getCode());
-                if (responseObserver != null) {
-                    responseObserver.onNext(ServerSentEvent.<byte[]>builder()
-                            .event("response")
-                            .data("{\"status\":\"accepted\"}".getBytes(StandardCharsets.UTF_8))
-                            .build());
-                    responseObserver.onCompleted();
-                }
+                acknowledgePost(response, responseObserver);
             } else if (message instanceof McpSchema.JSONRPCRequest) {
                 // For streaming responses, we need to return SSE
                 response.setHeader(HttpHeaderNames.CONTENT_TYPE.getName(), MediaType.TEXT_EVENT_STREAM.getName());
@@ -482,6 +469,21 @@ public class DubboMcpStreamableTransportProvider implements McpStreamableServerT
                         .toPayload());
                 responseObserver.onCompleted();
             }
+        }
+    }
+
+    private static void acknowledgePost(
+            HttpResponse response, StreamObserver<ServerSentEvent<byte[]>> responseObserver) {
+        response.setStatus(HttpStatus.ACCEPTED.getCode());
+        if (responseObserver != null) {
+            // Triple maps the HttpResult payload to the HTTP status. An SSE event would send 200 instead.
+            // Clear the encoder's content type so clients do not wait for an event on an empty response.
+            responseObserver.onError(HttpResult.builder()
+                    .status(HttpStatus.ACCEPTED)
+                    .header(HttpHeaderNames.CONTENT_TYPE.getName(), Collections.emptyList())
+                    .build()
+                    .toPayload());
+            responseObserver.onCompleted();
         }
     }
 
