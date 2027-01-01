@@ -89,7 +89,7 @@ public class DubboOpenApiToolConverter {
 
                     McpSchema.Tool mcpTool = convertOperationToMcpTool(path, httpMethod, op, methodConfig);
                     mcpTools.put(opId, mcpTool);
-                    opCache.put(opId, op);
+                    opCache.put(mcpTool.name(), op);
                 }
             }
         }
