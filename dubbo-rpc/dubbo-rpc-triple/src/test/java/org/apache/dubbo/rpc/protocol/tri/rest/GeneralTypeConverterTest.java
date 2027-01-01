@@ -22,6 +22,7 @@ import org.apache.dubbo.rpc.protocol.tri.rest.argument.GeneralTypeConverter;
 import org.apache.dubbo.rpc.protocol.tri.rest.util.TypeUtils;
 
 import java.util.List;
+import java.util.Locale;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
@@ -51,5 +52,31 @@ class GeneralTypeConverterTest {
         Class<?> type = TypeUtils.getActualType(
                 GeneralTypeConverterTest.class.getField("items").getGenericType());
         logger.info(String.valueOf(type));
+    }
+
+    @Test
+    void convertsLocaleLanguageTagWithScript() {
+        GeneralTypeConverter converter = new GeneralTypeConverter(FrameworkModel.defaultModel());
+        Assertions.assertEquals(Locale.forLanguageTag("zh-Hant-TW"), converter.convert("zh-Hant-TW", Locale.class));
+    }
+
+    @Test
+    void convertsLegacyLocaleWithUnderscore() {
+        GeneralTypeConverter converter = new GeneralTypeConverter(FrameworkModel.defaultModel());
+        Assertions.assertEquals(Locale.US, converter.convert("en_US", Locale.class));
+    }
+
+    @Test
+    void convertsLegacyLocaleWithMixedSeparators() {
+        GeneralTypeConverter converter = new GeneralTypeConverter(FrameworkModel.defaultModel());
+        Assertions.assertEquals(Locale.forLanguageTag("en-US-POSIX"), converter.convert("en_US-POSIX", Locale.class));
+    }
+
+    @Test
+    void preservesLegacyLocaleVariant() {
+        GeneralTypeConverter converter = new GeneralTypeConverter(FrameworkModel.defaultModel());
+        Locale locale = converter.convert("en-US-WIN", Locale.class);
+        Assertions.assertEquals("WIN", locale.getVariant());
+        Assertions.assertEquals("US", locale.getCountry());
     }
 }

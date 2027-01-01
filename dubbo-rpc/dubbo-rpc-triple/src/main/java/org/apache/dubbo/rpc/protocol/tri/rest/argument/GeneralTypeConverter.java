@@ -72,6 +72,7 @@ import java.util.Date;
 import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.IllformedLocaleException;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -249,6 +250,13 @@ public class GeneralTypeConverter implements TypeConverter {
                 case "java.util.UUID":
                     return UUID.fromString(str);
                 case "java.util.Locale":
+                    if (str.indexOf('-') >= 0 && str.indexOf('_') < 0) {
+                        try {
+                            return new Locale.Builder().setLanguageTag(str).build();
+                        } catch (IllformedLocaleException ignored) {
+                            // Fall back to the legacy language-country-variant syntax.
+                        }
+                    }
                     String[] parts = StringUtils.tokenize(str, '-', '_');
                     switch (parts.length) {
                         case 2:
