@@ -196,6 +196,7 @@ final class NettyChannel extends AbstractChannel {
         boolean success = true;
         int timeout = 0;
         ByteBuf buf = null;
+        boolean enqueued = false;
         try {
             Object outputMessage = message;
             if (!encodeInIOThread) {
@@ -204,7 +205,10 @@ final class NettyChannel extends AbstractChannel {
                 codec.encode(this, buffer, message);
                 outputMessage = buf;
             }
-            ChannelFuture future = writeQueue.enqueue(outputMessage).addListener((ChannelFutureListener) f -> {
+            ChannelFuture future = writeQueue.enqueue(outputMessage);
+            // The queue, and later the outbound pipeline, now owns buf.
+            enqueued = true;
+            future.addListener((ChannelFutureListener) f -> {
                 if (!(message instanceof Request)) {
                     return;
                 }
@@ -232,8 +236,10 @@ final class NettyChannel extends AbstractChannel {
             }
         } catch (Throwable e) {
             removeChannelIfDisconnected(channel);
-            if (buf != null) {
-                // Release the ByteBuf if an exception occurs
+            if (buf != null && !enqueued) {
+                // Release the ByteBuf only if it was not handed to the write queue.
+                // After enqueue, the asynchronous write path owns it, and releasing
+                // it here would drop the reference count before the EventLoop writes it.
                 ReferenceCountUtil.safeRelease(buf);
             }
             throw new RemotingException(
