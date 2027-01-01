@@ -196,6 +196,9 @@ final class NettyChannel extends AbstractChannel {
         boolean success = true;
         int timeout = 0;
         ByteBuf buf = null;
+        // set to true only after the message has been handed over to the write queue; from that
+        // point on the write path owns the buffer and is responsible for releasing it
+        boolean ownershipTransferred = false;
         try {
             Object outputMessage = message;
             if (!encodeInIOThread) {
@@ -204,7 +207,10 @@ final class NettyChannel extends AbstractChannel {
                 codec.encode(this, buffer, message);
                 outputMessage = buf;
             }
-            ChannelFuture future = writeQueue.enqueue(outputMessage).addListener((ChannelFutureListener) f -> {
+            ChannelFuture future = writeQueue.enqueue(outputMessage);
+            // the write queue (and later the netty write path) now owns the buffer
+            ownershipTransferred = true;
+            future.addListener((ChannelFutureListener) f -> {
                 if (!(message instanceof Request)) {
                     return;
                 }
@@ -232,8 +238,8 @@ final class NettyChannel extends AbstractChannel {
             }
         } catch (Throwable e) {
             removeChannelIfDisconnected(channel);
-            if (buf != null) {
-                // Release the ByteBuf if an exception occurs
+            if (buf != null && !ownershipTransferred) {
+                // Release the ByteBuf only if ownership has not been transferred to the write queue
                 ReferenceCountUtil.safeRelease(buf);
             }
             throw new RemotingException(
