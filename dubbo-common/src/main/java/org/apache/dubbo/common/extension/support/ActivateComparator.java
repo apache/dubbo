@@ -108,16 +108,27 @@ public class ActivateComparator implements Comparator<Class<?>> {
                 }
             }
 
-            return a1.order > a2.order ? 1 : -1;
+            if (a1.order != a2.order) {
+                return a1.order > a2.order ? 1 : -1;
+            }
+            // Neither before/after constraint decides this pair and the orders are
+            // equal. Returning -1 here (as before) reported both classes as smaller
+            // than each other, which breaks the TreeMaps used to collect activated
+            // extensions: a class could be inserted twice instead of being
+            // de-duplicated. Compare names in reverse so that the relative order
+            // equal-order extensions have today is preserved while the comparison
+            // becomes antisymmetric.
+            return o2.getName().compareTo(o1.getName());
         }
 
         // In order to avoid the problem of inconsistency between the loading order of two filters
         // in different loading scenarios without specifying the order attribute of the filter,
-        // when the order is the same, compare its filterName
+        // when the order is the same, compare its filterName. The fully qualified name
+        // keeps distinct classes that share a simple name comparable as well.
         if (a1.order > a2.order) {
             return 1;
         } else if (a1.order == a2.order) {
-            return o1.getSimpleName().compareTo(o2.getSimpleName()) > 0 ? 1 : -1;
+            return o1.getName().compareTo(o2.getName());
         } else {
             return -1;
         }

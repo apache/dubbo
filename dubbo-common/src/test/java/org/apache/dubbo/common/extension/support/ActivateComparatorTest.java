@@ -19,8 +19,11 @@ package org.apache.dubbo.common.extension.support;
 import org.apache.dubbo.rpc.model.ApplicationModel;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
+import java.util.TreeMap;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
@@ -54,6 +57,50 @@ class ActivateComparatorTest {
         Assertions.assertEquals(f3.getClass(), filters.get(1));
         Assertions.assertEquals(f2.getClass(), filters.get(2));
         Assertions.assertEquals(f1.getClass(), filters.get(3));
+    }
+
+    @Test
+    void testCompareIsAntisymmetricForEqualOrderBeforeAfter() {
+        // Filter2 declares before = "_1" and Filter3 declares after = "_4"; neither
+        // constraint mentions the other, and both keep the default order. Comparing
+        // them must still give opposite signs in the two directions, otherwise the
+        // TreeMaps used to collect activated extensions cannot search or
+        // de-duplicate by class reliably.
+        List<Class<?>> filters = Arrays.asList(Filter1.class, Filter2.class, Filter3.class, Filter4.class);
+        for (Class<?> left : filters) {
+            for (Class<?> right : filters) {
+                if (left == right) {
+                    Assertions.assertEquals(0, activateComparator.compare(left, right));
+                } else {
+                    Assertions.assertEquals(
+                            Integer.signum(activateComparator.compare(left, right)),
+                            -Integer.signum(activateComparator.compare(right, left)),
+                            left.getSimpleName() + " vs " + right.getSimpleName());
+                    Assertions.assertNotEquals(0, activateComparator.compare(left, right));
+                }
+            }
+        }
+    }
+
+    @Test
+    void testTreeMapDeDuplicationForEqualOrderBeforeAfter() {
+        List<Class<?>> filters = Arrays.asList(Filter1.class, Filter2.class, Filter3.class, Filter4.class);
+        // Every insertion order, then re-put every class as a second module would
+        // when DefaultFilterChainBuilder de-duplicates filters across modules.
+        for (int shift = 0; shift < filters.size(); shift++) {
+            Map<Class<?>, Class<?>> map = new TreeMap<>(activateComparator);
+            for (int i = 0; i < filters.size(); i++) {
+                Class<?> filter = filters.get((i + shift) % filters.size());
+                map.putIfAbsent(filter, filter);
+            }
+            for (Class<?> filter : filters) {
+                map.putIfAbsent(filter, filter);
+            }
+            Assertions.assertEquals(filters.size(), map.size(), "shift=" + shift + ", map=" + map.keySet());
+            for (Class<?> filter : filters) {
+                Assertions.assertTrue(map.containsKey(filter), "shift=" + shift + ", missing " + filter);
+            }
+        }
     }
 
     @Test
