@@ -126,7 +126,9 @@ public final class Http2TripleClientStream extends AbstractTripleClientStream {
             return;
         }
         try {
-            connection.local().flowController().consumeBytes(stream, numBytes);
+            if (connection.local().flowController().consumeBytes(stream, numBytes)) {
+                parent.flush();
+            }
         } catch (Exception e) {
             LOGGER.warn(PROTOCOL_FAILED_RESPONSE, "", "", "Failed to consumeBytes for stream " + streamId, e);
         }
