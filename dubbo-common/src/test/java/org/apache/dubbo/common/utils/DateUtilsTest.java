@@ -17,7 +17,9 @@
 package org.apache.dubbo.common.utils;
 
 import java.time.Instant;
+import java.time.LocalTime;
 import java.time.OffsetDateTime;
+import java.time.ZoneId;
 import java.util.Date;
 import java.util.TimeZone;
 
@@ -33,6 +35,8 @@ class DateUtilsTest {
     @ParameterizedTest
     @CsvSource({
         "UTC, 2025-01-09, 2025-01-09T00:00:00Z",
+        "UTC, 20250109, 2025-01-09T00:00:00Z",
+        "UTC, 1736426096000, 2025-01-09T12:34:56Z",
         "UTC, 2025-01-09 12:34, 2025-01-09T12:34:00Z",
         "UTC, Thu Jan 9 12:34:56 2025, 2025-01-09T12:34:56Z",
         "UTC, Fri Jan 10 12:34:56 2025, 2025-01-10T12:34:56Z",
@@ -68,6 +72,27 @@ class DateUtilsTest {
     @CsvSource({"2025-01-09T12:34:56.123Z", "2025-01-09T12:34:56.123000Z", "2025-01-09T12:34:56.123000000Z"})
     void parsePreservesIsoFractionalSeconds(String timestamp) {
         assertEquals(Instant.parse(timestamp), DateUtils.parse(timestamp).toInstant());
+    }
+
+    @ParameterizedTest
+    @CsvSource({"12:34:56.1, 12:34:56.100", "12:34:56.1234567, 12:34:56.123"})
+    void parseIsoLocalTimeWithFractionalSeconds(String input, String expected) {
+        Instant instant = DateUtils.parse(input).toInstant();
+        assertEquals(
+                LocalTime.parse(expected),
+                instant.atZone(ZoneId.systemDefault()).toLocalTime());
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+        "12:34:56-04:00, 16:34:56",
+        "12:34:56+04:00, 08:34:56",
+        "12:34:56.1+05:30, 07:04:56.100",
+        "23:15:30.1234-04:00, 03:15:30.123"
+    })
+    void parseIsoTimeWithOffset(String input, String expectedUtc) {
+        Instant instant = DateUtils.parse(input).toInstant();
+        assertEquals(LocalTime.parse(expectedUtc), instant.atZone(DateUtils.UTC).toLocalTime());
     }
 
     @ParameterizedTest
