@@ -29,7 +29,6 @@ import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.io.OutputStreamWriter;
-import java.io.PrintWriter;
 import java.io.Reader;
 import java.io.StringReader;
 import java.io.StringWriter;
@@ -209,9 +208,10 @@ public class IOUtils {
      * @throws IOException If an I/O error occurs
      */
     public static void writeLines(OutputStream os, String[] lines) throws IOException {
-        try (PrintWriter writer = new PrintWriter(new OutputStreamWriter(os))) {
+        try (Writer writer = new OutputStreamWriter(os)) {
             for (String line : lines) {
-                writer.println(line);
+                writer.write(String.valueOf(line));
+                writer.write(System.lineSeparator());
             }
             writer.flush();
         }

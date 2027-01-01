@@ -19,6 +19,7 @@ package org.apache.dubbo.common.utils;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
+import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.io.Reader;
@@ -35,6 +36,8 @@ import org.junit.jupiter.api.io.TempDir;
 
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.equalTo;
+import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
 class IOUtilsTest {
 
@@ -104,9 +107,37 @@ class IOUtilsTest {
 
     @Test
     void testWriteLines() throws Exception {
-        IOUtils.writeLines(os, new String[] {TEXT});
+        IOUtils.writeLines(os, new String[] {TEXT, null});
         ByteArrayOutputStream bos = (ByteArrayOutputStream) os;
-        assertThat(new String(bos.toByteArray()), equalTo(TEXT + System.lineSeparator()));
+        assertThat(
+                new String(bos.toByteArray()),
+                equalTo(TEXT + System.lineSeparator() + "null" + System.lineSeparator()));
+    }
+
+    @Test
+    void testWriteLinesPropagatesWriteFailure() {
+        OutputStream failing = new OutputStream() {
+            @Override
+            public void write(int b) throws IOException {
+                throw new IOException("write failed");
+            }
+        };
+
+        IOException error = assertThrows(IOException.class, () -> IOUtils.writeLines(failing, new String[] {TEXT}));
+        assertThat(error.getMessage(), equalTo("write failed"));
+    }
+
+    @Test
+    void testWriteLinesPropagatesCloseFailure() {
+        IOException failure = new IOException("close failed");
+        OutputStream failing = new ByteArrayOutputStream() {
+            @Override
+            public void close() throws IOException {
+                throw failure;
+            }
+        };
+
+        assertSame(failure, assertThrows(IOException.class, () -> IOUtils.writeLines(failing, new String[] {TEXT})));
     }
 
     @Test
