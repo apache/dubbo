@@ -17,6 +17,7 @@
 package org.apache.dubbo.mcp.tool;
 
 import org.apache.dubbo.common.URL;
+import org.apache.dubbo.mcp.annotations.McpToolParam;
 import org.apache.dubbo.mcp.core.McpServiceFilter;
 import org.apache.dubbo.rpc.model.ProviderModel;
 import org.apache.dubbo.rpc.model.ServiceDescriptor;
@@ -29,8 +30,11 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import io.modelcontextprotocol.server.McpAsyncServer;
 import io.modelcontextprotocol.server.McpServerFeatures;
+import io.modelcontextprotocol.server.McpServerFeatures.AsyncToolSpecification;
 import io.modelcontextprotocol.spec.McpSchema;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -120,6 +124,30 @@ class DubboServiceToolRegistryTest {
 
         assertTrue(result > 0);
         verify(mcpServer, atLeastOnce()).addTool(any());
+    }
+
+    interface BatchService {
+        void submit(@McpToolParam(name = "groups", required = true) List<Integer>... values);
+    }
+
+    @Test
+    void testRegisteredToolPreservesGenericVarargsSchema() {
+        setupValidProviderModel();
+        doReturn(BatchService.class).when(serviceDescriptor).getServiceInterfaceClass();
+        when(mcpServiceFilter.shouldExposeMethodAsMcpTool(any(), any())).thenReturn(true);
+        when(mcpServiceFilter.getMcpToolConfig(any(), any())).thenReturn(createMockToolConfig());
+        when(mcpServer.addTool(any())).thenReturn(Mono.empty());
+
+        assertEquals(1, registry.registerService(providerModel));
+
+        ArgumentCaptor<AsyncToolSpecification> spec = ArgumentCaptor.forClass(AsyncToolSpecification.class);
+        verify(mcpServer).addTool(spec.capture());
+        JsonNode schema = new ObjectMapper().valueToTree(spec.getValue().tool().inputSchema());
+        assertEquals("groups", schema.at("/required/0").asText());
+        JsonNode groups = schema.at("/properties/groups");
+        assertEquals("array", groups.path("type").asText());
+        assertEquals("array", groups.at("/items/type").asText());
+        assertEquals("integer", groups.at("/items/items/type").asText());
     }
 
     @Test

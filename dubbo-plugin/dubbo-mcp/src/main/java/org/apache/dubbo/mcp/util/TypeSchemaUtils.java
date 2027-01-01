@@ -42,8 +42,10 @@ public final class TypeSchemaUtils {
         }
 
         if (javaType.isArray()) {
-            TypeSchemaInfo itemSchema =
-                    resolveTypeSchema(javaType.getComponentType(), javaType.getComponentType(), "Array item");
+            Type componentType = genericType instanceof GenericArrayType arrayType
+                    ? arrayType.getGenericComponentType()
+                    : javaType.getComponentType();
+            TypeSchemaInfo itemSchema = resolveTypeSchema(javaType.getComponentType(), componentType, "Array item");
             return builder.type(JsonSchemaType.ARRAY_SCHEMA.getJsonSchemaType())
                     .items(itemSchema)
                     .build();
