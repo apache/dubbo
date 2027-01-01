@@ -67,6 +67,12 @@ class GeneralTypeConverterTest {
     }
 
     @Test
+    void convertsLegacyLocaleWithMixedSeparators() {
+        GeneralTypeConverter converter = new GeneralTypeConverter(FrameworkModel.defaultModel());
+        Assertions.assertEquals(Locale.forLanguageTag("en-US-POSIX"), converter.convert("en_US-POSIX", Locale.class));
+    }
+
+    @Test
     void preservesLegacyLocaleVariant() {
         GeneralTypeConverter converter = new GeneralTypeConverter(FrameworkModel.defaultModel());
         Locale locale = converter.convert("en-US-WIN", Locale.class);
