@@ -202,12 +202,13 @@ public class MemoryLimitedLinkedBlockingQueue<E> extends LinkedBlockingQueue<E> 
 
             @Override
             public void remove() {
-                delegate.remove();
-                if (canRemove) {
-                    memoryLimiter.release(lastReturned);
-                    lastReturned = null;
-                    canRemove = false;
+                if (!canRemove) {
+                    throw new IllegalStateException();
                 }
+                final E e = lastReturned;
+                lastReturned = null;
+                canRemove = false;
+                MemoryLimitedLinkedBlockingQueue.this.remove(e);
             }
 
             @Override

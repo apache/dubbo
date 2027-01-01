@@ -194,6 +194,29 @@ class MemoryLimitedLinkedBlockingQueueTest {
     }
 
     @Test
+    void testIteratorRemoveDoesNotReleaseMemoryTwiceWhenAlreadyRemoved() {
+        final Instrumentation instrumentation = instrumentation();
+        Object first = new Object();
+        Object second = new Object();
+        long objectSize = instrumentation.getObjectSize(first);
+        MemoryLimitedLinkedBlockingQueue<Object> queue =
+                new MemoryLimitedLinkedBlockingQueue<>(objectSize * 3 + 1, instrumentation);
+        assertTrue(queue.offer(first));
+        assertTrue(queue.offer(second));
+
+        java.util.Iterator<Object> it = queue.iterator();
+        assertSame(first, it.next());
+        assertSame(first, queue.poll());
+        assertEquals(objectSize, queue.getCurrentMemory());
+
+        it.remove();
+
+        assertEquals(objectSize, queue.getCurrentMemory());
+        assertEquals(1, queue.size());
+        assertSame(second, queue.peek());
+    }
+
+    @Test
     void testBulkRemovalsReleaseMemory() {
         final Instrumentation instrumentation = instrumentation();
         Object first = new Object();
