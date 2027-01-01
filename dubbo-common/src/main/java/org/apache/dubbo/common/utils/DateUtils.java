@@ -182,10 +182,11 @@ public final class DateUtils {
         }
         DateTimeFormatter formatter = null;
         if (isIso) {
-            if (hasDate) {
-                formatter = hasTime ? DateTimeFormatter.ISO_DATE_TIME : DateTimeFormatter.ISO_DATE;
-            } else if (hasTime) {
-                formatter = DateTimeFormatter.ISO_TIME;
+            if (hasTime) {
+                // A time starting with HH:mm can contain a minus sign in its offset.
+                formatter = str.indexOf(':') == 2 ? DateTimeFormatter.ISO_TIME : DateTimeFormatter.ISO_DATE_TIME;
+            } else if (hasDate) {
+                formatter = DateTimeFormatter.ISO_DATE;
             }
         }
         if (isNumeric) {
@@ -196,7 +197,7 @@ public final class DateUtils {
             formatter = DateTimeFormatter.BASIC_ISO_DATE;
         }
         // ISO timestamps can have the same length as legacy date formats.
-        if (formatter != DateTimeFormatter.ISO_DATE_TIME) {
+        if (formatter != DateTimeFormatter.ISO_DATE_TIME && formatter != DateTimeFormatter.ISO_TIME) {
             switch (len) {
                 case 10:
                     formatter = DATE_FORMAT;
