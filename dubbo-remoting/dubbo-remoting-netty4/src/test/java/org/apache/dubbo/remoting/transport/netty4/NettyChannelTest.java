@@ -23,6 +23,8 @@ import org.apache.dubbo.remoting.RemotingException;
 
 import java.net.InetSocketAddress;
 
+import io.netty.buffer.ByteBuf;
+import io.netty.buffer.ByteBufAllocator;
 import io.netty.buffer.PooledByteBufAllocator;
 import io.netty.channel.Channel;
 import io.netty.channel.ChannelPromise;
@@ -137,5 +139,42 @@ class NettyChannelTest {
         NettyChannel nettyChannel2 = NettyChannel.getOrAddChannel(channel2, url, channelHandler);
         Assertions.assertEquals(nettyChannel, nettyChannel);
         Assertions.assertNotEquals(nettyChannel, nettyChannel2);
+    }
+
+    @Test
+    void testSendInterruptAfterEnqueueKeepsQueuedByteBuf() throws Exception {
+        Mockito.when(channel.eventLoop()).thenReturn(Mockito.mock(EventLoop.class));
+        java.util.List<ByteBuf> allocated = new java.util.ArrayList<>();
+        ByteBufAllocator delegate = PooledByteBufAllocator.DEFAULT;
+        ByteBufAllocator allocator = Mockito.mock(ByteBufAllocator.class);
+        Mockito.when(allocator.buffer()).thenAnswer(inv -> {
+            ByteBuf b = delegate.buffer();
+            allocated.add(b);
+            return b;
+        });
+        Mockito.when(allocator.buffer(Mockito.anyInt())).thenAnswer(inv -> {
+            ByteBuf b = delegate.buffer((Integer) inv.getArgument(0));
+            allocated.add(b);
+            return b;
+        });
+        Mockito.when(allocator.buffer(Mockito.anyInt(), Mockito.anyInt())).thenAnswer(inv -> {
+            ByteBuf b = delegate.buffer((Integer) inv.getArgument(0), (Integer) inv.getArgument(1));
+            allocated.add(b);
+            return b;
+        });
+        Mockito.when(channel.alloc()).thenReturn(allocator);
+        NettyChannel nettyChannel = NettyChannel.getOrAddChannel(channel, url, channelHandler);
+        ChannelPromise future = Mockito.mock(ChannelPromise.class);
+        Mockito.when(channel.newPromise()).thenReturn(future);
+        Mockito.when(future.addListener(Mockito.any())).thenReturn(future);
+        // The caller is interrupted while waiting for the already-enqueued write.
+        Mockito.when(future.await(Mockito.anyLong())).thenThrow(new InterruptedException("interrupted"));
+
+        Assertions.assertThrows(RemotingException.class, () -> nettyChannel.send("msg", true));
+
+        Assertions.assertFalse(allocated.isEmpty(), "expected an encoded ByteBuf");
+        for (ByteBuf b : allocated) {
+            Assertions.assertTrue(b.refCnt() > 0, "queued ByteBuf was released before the write");
+        }
     }
 }
