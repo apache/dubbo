@@ -100,27 +100,32 @@ public class InjvmInvoker<T> extends AbstractInvoker<T> {
 
     @Override
     public Result doInvoke(Invocation invocation) throws Throwable {
-        if (exporter == null) {
-            exporter = InjvmProtocol.getExporter(exporterMap, getUrl());
-            if (exporter == null) {
-                throw new RpcException("Service [" + key + "] not found.");
-            }
+        // Resolve the exporter on every call so that a re-exported local service
+        // (same service key, new exporter) is picked up by existing references
+        // instead of dispatching to the replaced, possibly destroyed, exporter.
+        Exporter<?> currentExporter = InjvmProtocol.getExporter(exporterMap, getUrl());
+        if (currentExporter == null) {
+            throw new RpcException("Service [" + key + "] not found.");
+        }
+        if (currentExporter != exporter) {
+            exporter = currentExporter;
+            consumerUrl = null;
         }
         // Solve local exposure, the server opens the token, and the client call fails.
-        Invoker<?> invoker = exporter.getInvoker();
+        Invoker<?> invoker = currentExporter.getInvoker();
         URL serverURL = invoker.getUrl();
         boolean serverHasToken = serverURL.hasParameter(Constants.TOKEN_KEY);
         if (serverHasToken) {
             invocation.setAttachment(Constants.TOKEN_KEY, serverURL.getParameter(Constants.TOKEN_KEY));
         }
-        if (consumerUrl == null) {
-            // no need to sync, multi-objects is acceptable and will be gc-ed.
-            consumerUrl =
-                    new DubboServiceAddressURL(serverURL.getUrlAddress(), serverURL.getUrlParam(), getUrl(), null);
-        }
+        // no need to sync, multi-objects is acceptable and will be gc-ed.
+        final URL currentConsumerUrl = consumerUrl != null
+                ? consumerUrl
+                : new DubboServiceAddressURL(serverURL.getUrlAddress(), serverURL.getUrlParam(), getUrl(), null);
+        consumerUrl = currentConsumerUrl;
 
-        int timeout =
-                RpcUtils.calculateTimeout(consumerUrl, invocation, RpcUtils.getMethodName(invocation), DEFAULT_TIMEOUT);
+        int timeout = RpcUtils.calculateTimeout(
+                currentConsumerUrl, invocation, RpcUtils.getMethodName(invocation), DEFAULT_TIMEOUT);
         if (timeout <= 0) {
             return AsyncRpcResult.newDefaultAsyncResult(
                     new RpcException(
@@ -134,7 +139,7 @@ public class InjvmInvoker<T> extends AbstractInvoker<T> {
         String desc = ReflectUtils.getDesc(invocation.getParameterTypes());
 
         // recreate invocation ---> deep copy parameters
-        Invocation copiedInvocation = recreateInvocation(invocation, invoker, desc);
+        Invocation copiedInvocation = recreateInvocation(invocation, invoker, desc, currentConsumerUrl);
 
         if (isAsync(invoker.getUrl(), getUrl())) {
             ((RpcInvocation) copiedInvocation).setInvokeMode(InvokeMode.ASYNC);
@@ -154,7 +159,7 @@ public class InjvmInvoker<T> extends AbstractInvoker<T> {
                                 appResponse.setObjectAttachments(new HashMap<>(result.getObjectAttachments()));
                                 return appResponse;
                             } else {
-                                rebuildValue(invocation, invoker, result);
+                                rebuildValue(invocation, invoker, result, currentConsumerUrl);
                                 AppResponse appResponse = new AppResponse(result.getValue());
                                 appResponse.setObjectAttachments(new HashMap<>(result.getObjectAttachments()));
                                 return appResponse;
@@ -192,7 +197,7 @@ public class InjvmInvoker<T> extends AbstractInvoker<T> {
                         if (r.hasException()) {
                             rpcResult.setException(r.getException());
                         } else {
-                            Object rebuildValue = rebuildValue(invocation, invoker, r.getValue());
+                            Object rebuildValue = rebuildValue(invocation, invoker, r.getValue(), currentConsumerUrl);
                             rpcResult.setValue(rebuildValue);
                         }
                     }
@@ -203,7 +208,7 @@ public class InjvmInvoker<T> extends AbstractInvoker<T> {
                 if (result.hasException()) {
                     rpcResult.setException(result.getException());
                 } else {
-                    Object rebuildValue = rebuildValue(invocation, invoker, result.getValue());
+                    Object rebuildValue = rebuildValue(invocation, invoker, result.getValue(), currentConsumerUrl);
                     rpcResult.setValue(rebuildValue);
                 }
                 rpcResult.setObjectAttachments(new HashMap<>(result.getObjectAttachments()));
@@ -224,7 +229,7 @@ public class InjvmInvoker<T> extends AbstractInvoker<T> {
         return null;
     }
 
-    private Invocation recreateInvocation(Invocation invocation, Invoker<?> invoker, String desc) {
+    private Invocation recreateInvocation(Invocation invocation, Invoker<?> invoker, String desc, URL consumerUrl) {
         ClassLoader originClassLoader = Thread.currentThread().getContextClassLoader();
 
         ServiceModel providerServiceModel = invoker.getUrl().getServiceModel();
@@ -313,7 +318,7 @@ public class InjvmInvoker<T> extends AbstractInvoker<T> {
                 || shouldSkip;
     }
 
-    private Object rebuildValue(Invocation invocation, Invoker<?> invoker, Object originValue) {
+    private Object rebuildValue(Invocation invocation, Invoker<?> invoker, Object originValue, URL consumerUrl) {
         if (isSkipCopy(invocation, invoker)) {
             return originValue;
         }

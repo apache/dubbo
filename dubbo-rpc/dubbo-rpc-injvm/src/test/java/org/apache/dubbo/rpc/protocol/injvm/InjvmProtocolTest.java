@@ -199,4 +199,40 @@ class InjvmProtocolTest {
         assertEquals("127.0.0.1:0", service.getRemoteAddress());
         assertNull(RpcContext.getServiceContext().getRemoteAddress());
     }
+
+    @Test
+    void testReExportReplacesExporterForExistingReference() {
+        URL url = URL.valueOf("injvm://127.0.0.1/TestService")
+                .addParameter(INTERFACE_KEY, DemoService.class.getName())
+                .setScopeModel(ApplicationModel.defaultModel().getDefaultModule());
+        DemoService first = new DemoServiceImpl() {
+            @Override
+            public String echo(String text) {
+                return "first:" + text;
+            }
+        };
+        Exporter<?> firstExporter = protocol.export(proxy.getInvoker(first, DemoService.class, url));
+        exporters.add(firstExporter);
+
+        Invoker<DemoService> refer = protocol.refer(DemoService.class, url);
+        DemoService service = proxy.getProxy(refer);
+        assertEquals("first:x", service.echo("x"));
+
+        // Refresh the local service: export the replacement under the same key,
+        // then unexport the old exporter.
+        DemoService second = new DemoServiceImpl() {
+            @Override
+            public String echo(String text) {
+                return "second:" + text;
+            }
+        };
+        Exporter<?> secondExporter = protocol.export(proxy.getInvoker(second, DemoService.class, url));
+        exporters.add(secondExporter);
+        firstExporter.unexport();
+
+        assertTrue(refer.isAvailable());
+        assertTrue(
+                InjvmProtocol.getInjvmProtocol(FrameworkModel.defaultModel()).isInjvmRefer(url.setProtocol("dubbo")));
+        assertEquals("second:x", service.echo("x"));
+    }
 }
