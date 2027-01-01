@@ -156,4 +156,33 @@ class DubboMethodMatchTest {
                     10, "sayHello", false
                 })));
     }
+
+    @Test
+    void argIndexOutOfRangeIsNotAMatch() {
+        // A rule written for a longer overload must not break routing of a
+        // shorter overload of the same method: it simply does not match, so
+        // the router can fall through to the next route detail.
+        DubboMethodMatch dubboMethodMatch = new DubboMethodMatch();
+        List<DubboMethodArg> args = new ArrayList<>();
+
+        DubboMethodArg outOfRange = new DubboMethodArg();
+        outOfRange.setIndex(2);
+        BoolMatch boolMatch = new BoolMatch();
+        boolMatch.setExact(true);
+        outOfRange.setBool_value(boolMatch);
+        args.add(outOfRange);
+        dubboMethodMatch.setArgs(args);
+
+        assertFalse(dubboMethodMatch.isMatch(
+                new RpcInvocation(null, "test", "", "", new Class[] {String.class}, new Object[] {"sayHello"})));
+
+        DubboMethodArg negative = new DubboMethodArg();
+        negative.setIndex(-1);
+        negative.setBool_value(boolMatch);
+        args.clear();
+        args.add(negative);
+
+        assertFalse(dubboMethodMatch.isMatch(
+                new RpcInvocation(null, "test", "", "", new Class[] {String.class}, new Object[] {"sayHello"})));
+    }
 }

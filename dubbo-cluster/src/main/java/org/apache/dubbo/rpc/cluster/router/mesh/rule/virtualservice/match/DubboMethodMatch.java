@@ -119,8 +119,13 @@ public class DubboMethodMatch {
 
             for (DubboMethodArg dubboMethodArg : args) {
                 int index = dubboMethodArg.getIndex();
-                if (index >= arguments.length) {
-                    throw new IndexOutOfBoundsException("DubboMethodArg index >= parameters.length");
+                if (index < 0 || index >= arguments.length) {
+                    // The rule refers to an argument this invocation does not
+                    // have (for example a longer overload of the same method),
+                    // so it cannot match. Returning false lets the router fall
+                    // through to the next route detail instead of failing the
+                    // whole call.
+                    return false;
                 }
                 if (!dubboMethodArg.isMatch(arguments[index])) {
                     return false;
