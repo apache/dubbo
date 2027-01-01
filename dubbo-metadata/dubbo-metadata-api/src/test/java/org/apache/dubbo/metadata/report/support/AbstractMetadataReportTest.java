@@ -308,11 +308,8 @@ class AbstractMetadataReportTest {
 
         assertEquals(0, abstractMetadataReport.store.size());
 
-        long completedTaskCount4 = reportCacheExecutor.getCompletedTaskCount();
         abstractMetadataReport.publishAll();
-        await().until(() -> reportCacheExecutor.getCompletedTaskCount() > completedTaskCount4);
-
-        assertEquals(3, abstractMetadataReport.store.size());
+        await().untilAsserted(() -> assertEquals(3, abstractMetadataReport.store.size()));
 
         String v = abstractMetadataReport.store.get(providerMetadataIdentifier1.getUniqueKey(KeyTypeEnum.UNIQUE_KEY));
         FullServiceDefinition data = JsonUtils.toJavaObject(v, FullServiceDefinition.class);
