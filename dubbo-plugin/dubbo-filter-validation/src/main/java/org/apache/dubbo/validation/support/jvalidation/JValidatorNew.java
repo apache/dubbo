@@ -35,6 +35,7 @@ import java.util.Arrays;
 import java.util.Collection;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -226,7 +227,7 @@ public class JValidatorNew implements Validator {
     }
 
     private static String toUpperMethodName(String methodName) {
-        return methodName.substring(0, 1).toUpperCase() + methodName.substring(1);
+        return methodName.substring(0, 1).toUpperCase(Locale.ROOT) + methodName.substring(1);
     }
 
     // Copy from javassist.bytecode.annotation.Annotation.createMemberValue(ConstPool, CtClass);
