@@ -173,6 +173,55 @@ class MemoryLimitedLinkedBlockingQueueTest {
     }
 
     @Test
+    void testIteratorRemoveReleasesMemory() {
+        final Instrumentation instrumentation = instrumentation();
+        Object first = new Object();
+        Object second = new Object();
+        long objectSize = instrumentation.getObjectSize(first);
+        MemoryLimitedLinkedBlockingQueue<Object> queue =
+                new MemoryLimitedLinkedBlockingQueue<>(objectSize * 3 + 1, instrumentation);
+        assertTrue(queue.offer(first));
+        assertTrue(queue.offer(second));
+        assertEquals(objectSize * 2, queue.getCurrentMemory());
+
+        java.util.Iterator<Object> it = queue.iterator();
+        assertSame(first, it.next());
+        it.remove();
+        assertEquals(objectSize, queue.getCurrentMemory());
+        assertEquals(1, queue.size());
+        assertThrows(IllegalStateException.class, it::remove);
+        assertEquals(objectSize, queue.getCurrentMemory());
+    }
+
+    @Test
+    void testBulkRemovalsReleaseMemory() {
+        final Instrumentation instrumentation = instrumentation();
+        Object first = new Object();
+        Object second = new Object();
+        Object third = new Object();
+        long objectSize = instrumentation.getObjectSize(first);
+        MemoryLimitedLinkedBlockingQueue<Object> queue =
+                new MemoryLimitedLinkedBlockingQueue<>(objectSize * 4 + 1, instrumentation);
+        assertTrue(queue.offer(first));
+        assertTrue(queue.offer(second));
+        assertTrue(queue.offer(third));
+
+        assertTrue(queue.removeIf(e -> e == first));
+        assertEquals(objectSize * 2, queue.getCurrentMemory());
+        assertFalse(queue.removeIf(e -> e == first));
+
+        assertTrue(queue.removeAll(Collections.singleton(second)));
+        assertEquals(objectSize, queue.getCurrentMemory());
+
+        assertFalse(queue.retainAll(Collections.singleton(third)));
+        assertEquals(objectSize, queue.getCurrentMemory());
+        assertTrue(queue.retainAll(Collections.emptySet()));
+        assertEquals(0, queue.getCurrentMemory());
+        assertTrue(queue.isEmpty());
+        assertTrue(queue.offer(new Object()));
+    }
+
+    @Test
     void testCollectionConstructorAccountsForInitialElements() {
         final Instrumentation instrumentation = instrumentation();
         Object first = new Object();
