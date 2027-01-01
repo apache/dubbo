@@ -40,6 +40,6 @@ public class InjvmExporter<T> extends AbstractExporter<T> {
 
     @Override
     public void afterUnExport() {
-        exporterMap.remove(key);
+        exporterMap.remove(key, this);
     }
 }
