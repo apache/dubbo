@@ -154,10 +154,16 @@ public abstract class ListenableStateRouter<T> extends AbstractStateRouter<T> im
 
     private void generateConditions(AbstractRouterRule rule) {
         if (rule == null || !rule.isValid()) {
+            // An invalid update (for example cleared conditions, which the parser marks
+            // invalid) replaces the previous rule, so its routers must stop routing
+            // instead of surviving the update.
+            this.conditionRouters = Collections.emptyList();
+            this.multiDestConditionRouters = Collections.emptyList();
             return;
         }
 
         if (rule instanceof ConditionRouterRule) {
+            this.multiDestConditionRouters = Collections.emptyList();
             this.conditionRouters = ((ConditionRouterRule) rule)
                     .getConditions().stream()
                             .map(condition ->
@@ -168,6 +174,7 @@ public abstract class ListenableStateRouter<T> extends AbstractStateRouter<T> im
                 conditionRouter.setNextRouter(TailStateRouter.getInstance());
             }
         } else if (rule instanceof MultiDestConditionRouterRule) {
+            this.conditionRouters = Collections.emptyList();
             this.multiDestConditionRouters = ((MultiDestConditionRouterRule) rule)
                     .getConditions().stream()
                             .map(condition -> new MultiDestConditionRouter<T>(

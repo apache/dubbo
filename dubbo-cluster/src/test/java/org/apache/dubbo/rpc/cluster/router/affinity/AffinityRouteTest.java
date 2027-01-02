@@ -286,4 +286,36 @@ public class AffinityRouteTest {
 
         assertEquals(filtered.size(), res.size());
     }
+
+    @Test
+    void testInvalidRuleUpdateStopsPreviousRouting() {
+        String config = "configVersion: v3.1\n"
+                + "scope: service\n"
+                + "key: service.apache.com\n"
+                + "enabled: true\n"
+                + "runtime: true\n"
+                + "affinityAware:\n"
+                + "  key: region\n"
+                + "  ratio: 20\n";
+        AffinityServiceStateRouter<String> affinityRoute = new AffinityServiceStateRouter<>(
+                URL.valueOf("consumer://127.0.0.1/com.foo.BarService?env=gray&region=beijing"));
+        affinityRoute.process(new ConfigChangedEvent("com.foo.BarService", "", config, ConfigChangeType.ADDED));
+
+        RpcInvocation invocation = new RpcInvocation();
+        invocation.setMethodName("getComment");
+        URL consumerUrl = URL.valueOf("consumer://127.0.0.1/com.foo.BarService?env=gray&region=beijing");
+        BitList<Invoker<String>> routed =
+                affinityRoute.route(invokers.clone(), consumerUrl, invocation, false, new Holder<>());
+        assertEquals(
+                filtrate(new ArrayList<String>(providerUrls), "region=beijing").size(), routed.size());
+
+        // An out-of-range ratio makes the parser mark the rule invalid; the previous
+        // affinity routing must stop instead of surviving the update.
+        String invalidConfig = config.replace("ratio: 20", "ratio: 200");
+        affinityRoute.process(
+                new ConfigChangedEvent("com.foo.BarService", "", invalidConfig, ConfigChangeType.MODIFIED));
+        BitList<Invoker<String>> afterInvalid =
+                affinityRoute.route(invokers.clone(), consumerUrl, invocation, false, new Holder<>());
+        assertEquals(invokers.size(), afterInvalid.size());
+    }
 }
