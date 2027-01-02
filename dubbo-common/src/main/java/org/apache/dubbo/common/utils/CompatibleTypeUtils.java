@@ -51,6 +51,7 @@ public class CompatibleTypeUtils {
      * <li> String -> char, enum, Date
      * <li> byte, short, int, long -> byte, short, int, long
      * <li> float, double -> float, double
+     * <li> Number -> boolean (zero and NaN are false)
      * </ul>
      */
     @SuppressWarnings({"unchecked", "rawtypes"})
@@ -195,7 +196,14 @@ public class CompatibleTypeUtils {
                 return new Date(number.longValue());
             }
             if (type == boolean.class || type == Boolean.class) {
-                return 0 != number.intValue();
+                if (number instanceof BigDecimal) {
+                    return ((BigDecimal) number).signum() != 0;
+                }
+                if (number instanceof BigInteger) {
+                    return ((BigInteger) number).signum() != 0;
+                }
+                double numericValue = number.doubleValue();
+                return numericValue != 0 && !Double.isNaN(numericValue);
             }
         }
         if (value instanceof Collection) {

@@ -31,6 +31,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
@@ -59,6 +60,22 @@ class CompatibleTypeUtilsTest {
         assertEquals(
                 new BigInteger("9223372036854775808"),
                 PojoUtils.realize(new BigDecimal("9223372036854775808.75"), BigInteger.class));
+    }
+
+    @Test
+    void testRealizeNonZeroNumericBooleanArguments() {
+        Object[] values = {1L << 32, BigInteger.ONE.shiftLeft(64), new BigDecimal("-1E-400"), 0.25f, -0.5d};
+        Class<?>[] types = {boolean.class, Boolean.class, boolean.class, Boolean.class, boolean.class};
+
+        assertArrayEquals(new Object[] {true, true, true, true, true}, PojoUtils.realize(values, types));
+    }
+
+    @Test
+    void testRealizeZeroAndNaNAsFalse() {
+        Object[] values = {0L, BigInteger.ZERO, new BigDecimal("0.00"), -0.0f, 0.0d, Double.NaN};
+        Class<?>[] types = {Boolean.class, boolean.class, Boolean.class, boolean.class, Boolean.class, boolean.class};
+
+        assertArrayEquals(new Object[] {false, false, false, false, false, false}, PojoUtils.realize(values, types));
     }
 
     @Test
