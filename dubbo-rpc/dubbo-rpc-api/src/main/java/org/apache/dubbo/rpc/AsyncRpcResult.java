@@ -175,7 +175,7 @@ public class AsyncRpcResult implements Result {
                 return responseFuture.get();
             }
         } catch (Exception e) {
-            if (e instanceof ExecutionException && invocation.get(TimeoutCountDown.CALL_ATTRIBUTE) != null) {
+            if (e instanceof ExecutionException) {
                 Throwable cause = e.getCause();
                 while (cause instanceof CompletionException && cause.getCause() != null) {
                     cause = cause.getCause();
