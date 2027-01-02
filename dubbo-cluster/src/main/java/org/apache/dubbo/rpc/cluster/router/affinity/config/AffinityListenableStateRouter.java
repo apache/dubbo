@@ -132,6 +132,10 @@ public abstract class AffinityListenableStateRouter<T> extends AbstractStateRout
 
     private void generateConditions(AbstractRouterRule rule) {
         if (rule == null || !rule.isValid()) {
+            // An invalid update (for example an out-of-range ratio, which the parser
+            // marks invalid) replaces the previous rule, so its router must stop
+            // routing instead of surviving the update.
+            this.affinityRouter = null;
             return;
         }
         AffinityRouterRule affinityRule = (AffinityRouterRule) rule;

@@ -461,4 +461,50 @@ public class ConditionStateRouterTestV31 {
         Assertions.assertNotNull(actualDistribution.get(2));
         assertEquals(sum, 1000);
     }
+
+    @Test
+    public void testInvalidRuleUpdateStopsPreviousRouting() {
+        String rawRule = "configVersion: v3.1\n" + "scope: service\n"
+                + "key: com.foo.BarService\n"
+                + "force: false\n"
+                + "runtime: true\n"
+                + "enabled: true\n"
+                + "conditions:\n"
+                + "  - from:\n"
+                + "      match: env=gray\n"
+                + "    to:\n"
+                + "      - match: env!=gray\n"
+                + "        weight: 100";
+        ServiceStateRouter<String> router = new ServiceStateRouter<>(
+                URL.valueOf("consumer://127.0.0.1/com.foo.BarService?env=gray&region=beijing"));
+        router.process(new ConfigChangedEvent("com.foo.BarService", "", rawRule, ConfigChangeType.ADDED));
+
+        RpcInvocation invocation = new RpcInvocation();
+        invocation.setMethodName("getComment");
+        URL consumerUrl = URL.valueOf("consumer://127.0.0.1/com.foo.BarService?env=gray&region=beijing");
+        BitList<Invoker<String>> routed =
+                router.route(invokers.clone(), consumerUrl, invocation, false, new Holder<>());
+        Assertions.assertTrue(routed.size() < invokers.size());
+
+        // Clearing the conditions makes the parser mark the rule invalid; the previous
+        // subset routing must stop instead of surviving the update.
+        String clearedRule = "configVersion: v3.1\n" + "scope: service\n"
+                + "key: com.foo.BarService\n"
+                + "force: false\n"
+                + "runtime: true\n"
+                + "enabled: true\n"
+                + "conditions: []";
+        router.process(new ConfigChangedEvent("com.foo.BarService", "", clearedRule, ConfigChangeType.MODIFIED));
+        BitList<Invoker<String>> afterClear =
+                router.route(invokers.clone(), consumerUrl, invocation, false, new Holder<>());
+        assertEquals(invokers.size(), afterClear.size());
+
+        // An explicit valid: false update must stop routing the same way.
+        router.process(new ConfigChangedEvent("com.foo.BarService", "", rawRule, ConfigChangeType.MODIFIED));
+        String invalidRule = rawRule.replace("enabled: true", "enabled: true\nvalid: false");
+        router.process(new ConfigChangedEvent("com.foo.BarService", "", invalidRule, ConfigChangeType.MODIFIED));
+        BitList<Invoker<String>> afterInvalid =
+                router.route(invokers.clone(), consumerUrl, invocation, false, new Holder<>());
+        assertEquals(invokers.size(), afterInvalid.size());
+    }
 }
