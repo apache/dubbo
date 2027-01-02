@@ -76,6 +76,45 @@ class AsyncRpcResultTest {
     }
 
     @Test
+    void syncRecreateRethrowsOriginalRpcExceptionWithItsCode() {
+        try {
+            RpcInvocation invocation = new RpcInvocation();
+            invocation.setInvokeMode(InvokeMode.SYNC);
+            RpcException bizException = new RpcException(RpcException.BIZ_EXCEPTION, "biz failed");
+            AppResponse response = new AppResponse(invocation);
+            response.setException(bizException);
+            AsyncRpcResult result = new AsyncRpcResult(CompletableFuture.completedFuture(response), invocation);
+            // Mirrors RpcExceptionFilter, which rethrows a result's RpcException on the consumer side.
+            result.whenCompleteWithContext((r, t) -> {
+                if (r != null && r.hasException() && r.getException() instanceof RpcException) {
+                    throw (RpcException) r.getException();
+                }
+            });
+            RpcException thrown = assertThrows(RpcException.class, result::recreate);
+            assertSame(bizException, thrown);
+            assertEquals(RpcException.BIZ_EXCEPTION, thrown.getCode());
+            assertTrue(thrown.isBiz());
+        } finally {
+            RpcContext.removeContext();
+        }
+    }
+
+    @Test
+    void syncRecreateStillWrapsNonRpcException() {
+        try {
+            RpcInvocation invocation = new RpcInvocation();
+            invocation.setInvokeMode(InvokeMode.SYNC);
+            CompletableFuture<AppResponse> source = new CompletableFuture<>();
+            source.completeExceptionally(new IllegalStateException("failed"));
+            AsyncRpcResult result = new AsyncRpcResult(source, invocation);
+            RpcException thrown = assertThrows(RpcException.class, result::recreate);
+            assertEquals(RpcException.UNKNOWN_EXCEPTION, thrown.getCode());
+        } finally {
+            RpcContext.removeContext();
+        }
+    }
+
+    @Test
     void recoverWithContextReplacesFutureAndCompatibleFuture() throws Exception {
         try {
             RpcInvocation invocation = new RpcInvocation();
