@@ -58,6 +58,17 @@ class ChannelBufferStreamTest {
     }
 
     @Test
+    void testReadDoesNotCrossLengthBoundary() throws IOException {
+        ChannelBuffer buf = ChannelBuffers.dynamicBuffer();
+        buf.writeBytes(new byte[] {1, 2, 3});
+        ChannelBufferInputStream in = new ChannelBufferInputStream(buf, 1);
+        assertEquals(1, in.read());
+        assertEquals(-1, in.read());
+        assertEquals(1, buf.readerIndex());
+        assertEquals(0, in.available());
+    }
+
+    @Test
     void testChannelBufferWriteOutAndReadIn() {
         ChannelBuffer buf = ChannelBuffers.dynamicBuffer();
         testChannelBufferOutputStream(buf);

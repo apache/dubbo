@@ -67,7 +67,7 @@ public class ChannelBufferInputStream extends InputStream {
 
     @Override
     public int read() throws IOException {
-        if (!buffer.readable()) {
+        if (available() <= 0) {
             return -1;
         }
         return buffer.readByte() & 0xff;
@@ -76,7 +76,7 @@ public class ChannelBufferInputStream extends InputStream {
     @Override
     public int read(byte[] b, int off, int len) throws IOException {
         int available = available();
-        if (available == 0) {
+        if (available <= 0) {
             return -1;
         }
 
